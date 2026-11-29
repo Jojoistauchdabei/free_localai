@@ -161,8 +161,7 @@ void main() {
 
     // Headless mesh node for multi-instance tests: PRIVATELM_CLUSTER=1 turns
     // the mesh on, PRIVATELM_AUTOLOAD=<path> loads a GGUF right away.
-    if (Platform.environment['PRIVATELM_CLUSTER'] == '1' &&
-        Get.isRegistered<MeshClusterService>()) {
+    if (_isPairingModeRequested() && Get.isRegistered<MeshClusterService>()) {
       unawaited(() async {
         final mesh = Get.find<MeshClusterService>();
         await mesh.enableCluster();
@@ -205,6 +204,11 @@ void main() {
       parent.print(zone, line);
     },
   ));
+}
+
+bool _isPairingModeRequested() {
+  final value = Platform.environment['PRIVATELM_CLUSTER']?.trim().toLowerCase();
+  return value == '1' || value == 'true' || value == 'yes' || value == 'on';
 }
 
 /// Validates that remembered models still exist on disk.

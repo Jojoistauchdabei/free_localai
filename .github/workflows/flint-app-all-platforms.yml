@@ -19,11 +19,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with: { submodules: recursive }
+        with:
+          submodules: recursive
       - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '21', cache: gradle }
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
       - uses: subosito/flutter-action@v2
-        with: { flutter-version: ${{ env.FLUTTER_VERSION }}, channel: stable, cache: true }
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
       - run: flutter pub get
       - run: flutter build apk --debug
       - run: flutter build appbundle --release || echo "appbundle needs signing key.properties; skipped"
@@ -31,16 +38,20 @@ jobs:
         with:
           name: android-apk
           path: build/app/outputs/flutter-apk/*.apk
-      # NOTE: release appbundle needs android/key.properties + keystore (never commit); use PrivateLM release.yml for signed releases.
+      # NOTE: release appbundle needs android/key.properties + keystore (never commit); use release.yml for signed releases.
 
   ios:
     name: iOS (unsigned IPA)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-        with: { submodules: recursive }
+        with:
+          submodules: recursive
       - uses: subosito/flutter-action@v2
-        with: { flutter-version: ${{ env.FLUTTER_VERSION }}, channel: stable, cache: true }
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
       - run: flutter pub get
       - run: flutter build ios --release --no-codesign
       - name: package unsigned IPA
@@ -50,7 +61,10 @@ jobs:
           cp -R "$APP" build/ipa/Payload/Runner.app
           ( cd build/ipa && zip -qry ../PrivateLM-ios-unsigned.ipa Payload )
       - uses: actions/upload-artifact@v4
-        with: { name: ios-unsigned-ipa, path: build/PrivateLM-ios-unsigned.ipa, if-no-files-found: error }
+        with:
+          name: ios-unsigned-ipa
+          path: build/PrivateLM-ios-unsigned.ipa
+          if-no-files-found: error
       # installing needs re-signing (Sideloadly / AltStore / Apple ID); bundle com.orailnoor.privatelm
 
   macos:
@@ -58,9 +72,13 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-        with: { submodules: recursive }
+        with:
+          submodules: recursive
       - uses: subosito/flutter-action@v2
-        with: { flutter-version: ${{ env.FLUTTER_VERSION }}, channel: stable, cache: true }
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
       - run: flutter pub get
       - run: flutter build macos --release
       - name: zip .app
@@ -68,7 +86,10 @@ jobs:
           set -e; mkdir -p build/out
           ( cd build/macos/Build/Products/Release && zip -qry "$OLDPWD/build/out/macos-app.zip" . )
       - uses: actions/upload-artifact@v4
-        with: { name: macos-app, path: build/out/macos-app.zip, if-no-files-found: error }
+        with:
+          name: macos-app
+          path: build/out/macos-app.zip
+          if-no-files-found: error
       # macOS release distribution needs codesigning + notarization (not done here).
 
   windows:
@@ -76,9 +97,13 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-        with: { submodules: recursive }
+        with:
+          submodules: recursive
       - uses: subosito/flutter-action@v2
-        with: { flutter-version: ${{ env.FLUTTER_VERSION }}, channel: stable, cache: true }
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
       - run: flutter pub get
       - run: flutter build windows --release
       - name: zip bundle
@@ -87,20 +112,27 @@ jobs:
           $dst = "build\out"; New-Item -ItemType Directory -Force -Path $dst | Out-Null
           Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "$dst\windows-app.zip" -Force
       - uses: actions/upload-artifact@v4
-        with: { name: windows-app, path: build/out/windows-app.zip, if-no-files-found: error }
+        with:
+          name: windows-app
+          path: build/out/windows-app.zip
+          if-no-files-found: error
 
   linux:
     name: Linux (bundle)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with: { submodules: recursive }
+        with:
+          submodules: recursive
       - name: install GTK/Ninja toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev
       - uses: subosito/flutter-action@v2
-        with: { flutter-version: ${{ env.FLUTTER_VERSION }}, channel: stable, cache: true }
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
       - run: flutter pub get
       - run: flutter build linux --release
       - name: tar bundle
@@ -108,7 +140,10 @@ jobs:
           mkdir -p build/out
           tar -C build/linux/x64/release/bundle -czf build/out/linux-app.tar.gz .
       - uses: actions/upload-artifact@v4
-        with: { name: linux-app, path: build/out/linux-app.tar.gz, if-no-files-found: error }
+        with:
+          name: linux-app
+          path: build/out/linux-app.tar.gz
+          if-no-files-found: error
 
   # Local AI: register the laptop's Flint server inside the app.
   #   ./tool/register_flint_server.sh   (this repo)

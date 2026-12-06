@@ -39,6 +39,8 @@ typedef _GpuCountC = Int32 Function();
 typedef _GpuNameC = Pointer<ffi.Utf8> Function(Int32);
 typedef _GpuMemoryC = Uint64 Function(Int32);
 typedef _GpuSpeedC = Double Function(Int32);
+typedef _GpuCheckSpeedC = Double Function(Int32);
+typedef _GpuErrorC = Int32 Function(Int32);
 typedef _GpuIsIgpuC = Int32 Function(Int32);
 typedef _GpuSelectionC = Void Function(Pointer<Int32>, Int32);
 typedef _ProgressNative = Void Function(Float);
@@ -81,6 +83,8 @@ typedef _GpuCountD = int Function();
 typedef _GpuNameD = Pointer<ffi.Utf8> Function(int);
 typedef _GpuMemoryD = int Function(int);
 typedef _GpuSpeedD = double Function(int);
+typedef _GpuCheckSpeedD = double Function(int);
+typedef _GpuErrorD = int Function(int);
 typedef _GpuIsIgpuD = int Function(int);
 typedef _GpuSelectionD = void Function(Pointer<Int32>, int);
 typedef _LoadStartD = int Function(Pointer<ffi.Utf8>, Pointer<ffi.Utf8>, int,
@@ -138,6 +142,11 @@ class PlmBridge {
       _dylib.lookupFunction<_GpuMemoryC, _GpuMemoryD>('plm_gpu_total_memory');
   static _GpuSpeedD gpuMemorySpeed =
       _dylib.lookupFunction<_GpuSpeedC, _GpuSpeedD>('plm_gpu_memory_speed');
+  static _GpuCheckSpeedD gpuCheckSpeed =
+      _dylib.lookupFunction<_GpuCheckSpeedC, _GpuCheckSpeedD>(
+          'plm_gpu_memory_check_speed');
+  static _GpuErrorD gpuError =
+      _dylib.lookupFunction<_GpuErrorC, _GpuErrorD>('plm_gpu_memory_error');
   static _GpuIsIgpuD gpuIsIgpu =
       _dylib.lookupFunction<_GpuIsIgpuC, _GpuIsIgpuD>('plm_gpu_is_igpu');
   static _GpuSelectionD setGpuSelection = _dylib
@@ -293,6 +302,20 @@ class LinuxLlamaEngine {
   static List<double> get gpuMemorySpeeds => [
         for (var i = 0; i < PlmBridge.gpuCount(); i++)
           PlmBridge.gpuMemorySpeed(i),
+      ];
+
+  /// Readback ("check") bandwidth per device in GB/s — the device -> host
+  /// half of the memory stress test, mirroring memtest_vulkan's checked speed.
+  static List<double> get gpuCheckMemorySpeeds => [
+        for (var i = 0; i < PlmBridge.gpuCount(); i++)
+          PlmBridge.gpuCheckSpeed(i),
+      ];
+
+  /// True when the memory stress test failed for this device (allocation
+  /// failure or readback verification mismatch).
+  static List<bool> get gpuMemoryErrors => [
+        for (var i = 0; i < PlmBridge.gpuCount(); i++)
+          PlmBridge.gpuError(i) == 1,
       ];
 
   /// true per device when it is an integrated GPU: its "VRAM" is really
@@ -601,6 +624,7 @@ class LinuxLlamaEngine {
     _genTimer?.cancel();
     _loadTimer = null;
     _genTimer = null;
+    unawaited(_progressController.close());
     try {
       PlmBridge.free();
     } catch (_) {}

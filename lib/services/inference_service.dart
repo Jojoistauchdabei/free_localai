@@ -45,6 +45,14 @@ class InferenceService extends GetxService {
   final loadedModelRuntime = ''.obs;
   final loadedBackend = ''.obs;
 
+  @override
+  void onClose() {
+    super.onClose();
+    // Release the native engine / loaded model when the GetX service is torn
+    // down — never hold a multi-GB llama.cpp model for the process lifetime.
+    unawaited(unloadModel());
+  }
+
   /// Whether the current platform supports local inference.
   bool get supportsLocalInference => platform.supportsLocalInference;
 
@@ -121,8 +129,9 @@ class InferenceService extends GetxService {
           ) ??
           AppConstants.defaultContextSize;
 
-      final finalContextSize =
-          isLiteRt ? contextSize.clamp(512, 4096) : contextSize;
+      final finalContextSize = isLiteRt
+          ? contextSize.clamp(512, AppConstants.liteRtMaxContextSize)
+          : contextSize.clamp(512, AppConstants.ggufContextSizeSteps.last);
 
       final lastLoadedContext =
           _hive.getSetting<int>('last_loaded_context_size') ?? 0;

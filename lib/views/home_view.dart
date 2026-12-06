@@ -3,6 +3,7 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../controllers/home_controller.dart';
 import '../widgets/chat_drawer.dart';
+import 'agent_view.dart';
 import 'chat_view.dart';
 import 'model_view.dart';
 import 'server_view.dart';
@@ -29,6 +30,10 @@ class HomeView extends GetView<HomeController> {
         icon: Icons.settings_outlined,
         activeIcon: Icons.settings,
         label: 'Settings'),
+    _NavItem(
+        icon: Icons.smart_toy_outlined,
+        activeIcon: Icons.smart_toy_rounded,
+        label: 'Agent'),
   ];
 
   bool get _isWide {
@@ -50,11 +55,14 @@ class HomeView extends GetView<HomeController> {
           body: Obx(() {
             final content = IndexedStack(
               index: controller.currentTab.value,
-              children: const [
-                ChatView(),
-                ModelView(),
-                ServerView(),
-                SettingsView()
+              children: [
+                const ChatView(),
+                const ModelView(),
+                const ServerView(),
+                const SettingsView(),
+                controller.agentReady.value
+                    ? const AgentView()
+                    : const SizedBox.shrink(),
               ],
             );
             if (_isWide) {

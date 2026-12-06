@@ -57,6 +57,10 @@ static void my_application_activate(GApplication* application) {
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
+  // Skia instead of the new desktop Impeller backends: more battle-tested
+  // on Linux/NVIDIA. (Flutter 3.50 also shipped a separate presentation
+  // regression — see run.sh for the SDK pin that works around it.)
+  fl_dart_project_set_enable_impeller(project, FALSE);
 
   FlView* view = fl_view_new(project);
   GdkRGBA background_color;

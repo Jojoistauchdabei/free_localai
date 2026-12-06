@@ -50,6 +50,12 @@ import 'cluster_service.dart';
 import 'hive_service.dart';
 import 'inference_service.dart';
 import 'mesh/mesh_logic.dart';
+import '../models/node_metrics.dart';
+import '../models/cluster_task.dart';
+import '../models/resource_lock.dart';
+import 'resources/lock_store.dart';
+import 'resources/metrics_collector.dart';
+import 'shared_storage_service.dart';
 /// One logged network event between mesh devices.
 class MeshNetEvent {
   final int tsMs;
@@ -162,6 +168,11 @@ class MeshClusterService extends GetxService {
   /// The node that currently hosts the model, if any (null: nobody known).
   final modelHost = Rxn<MeshNodeInfo>();
 
+  /// Advisory resource-lock lease store ("Ressourcen-Lock"). Not OS-enforced.
+  final lockStore = LockStore();
+
+  MetricsCollector? _metrics;
+
   /// True while this device is hosting (being master and holding the model).
   bool get selfHostsModel {
     if (!Get.isRegistered<InferenceService>()) return false;
@@ -253,6 +264,22 @@ class MeshClusterService extends GetxService {
       _rebuildNodes();
     }
     _refreshLinks();
+    _metrics = MetricsCollector(
+      nodeId: nodeId,
+      name: nodeName,
+      kind: _selfKind(),
+      role: selfIsMaster ? 'master' : 'worker',
+    );
+    // Dart lock persistence: restore + save on every change (Hive).
+    final savedLocks = _hive.getSetting<List>('mesh_locks') ?? const [];
+    for (final e in savedLocks.whereType<Map>()) {
+      lockStore.restore(ResourceLock.fromMap(e));
+    }
+    lockStore.onChange = () {
+      lockStore.sweep();
+      unawaited(_hive.setSetting('mesh_locks',
+          [for (final l in lockStore.list()) l.toMap()]));
+    };
   }
 
   @override
@@ -1100,6 +1127,18 @@ class MeshClusterService extends GetxService {
           await _handleLoad(request);
         case '/mesh/chat':
           await _handleChat(request);
+        case '/mesh/metrics':
+          await _json(request, await _metricsJson());
+        case '/mesh/tasks':
+          await _json(request, {'tasks': [for (final t in _tasks()) t.toMap()]});
+        case '/mesh/locks':
+          await _json(request, {'locks': [for (final l in _effectiveLocks()) l.toMap()]});
+        case '/mesh/lock':
+          await _handleLockAcquire(request);
+        case '/mesh/unlock':
+          await _handleUnlock(request);
+        case '/mesh/lock-renew':
+          await _handleLockRenew(request);
         default:
           await _json(request, {'error': 'not found'},
               status: HttpStatus.notFound);
@@ -1139,6 +1178,11 @@ class MeshClusterService extends GetxService {
       // it after a master failover to reload the model on their side (works
       // on a shared disk, or as a hint for "Models on LAN").
       'modelPath': _modelPath(),
+      // ── Resource dashboard extensions ────────────────────────────────
+      'kind': _selfKind().name,
+      'tasks': [for (final t in _tasks()) t.toMap()],
+      'locks': [for (final l in _effectiveLocks()) l.toMap()],
+      'storage': _storageSummary(),
     };
   }
 
@@ -1356,6 +1400,193 @@ class MeshClusterService extends GetxService {
     } finally {
       _busyServing.value = false;
     }
+  }
+
+  // ── Resource dashboard ────────────────────────────────────────────────
+
+  NodeKind _selfKind() {
+    if (kIsWeb) return NodeKind.unknown;
+    if (Platform.isAndroid || Platform.isIOS) return NodeKind.phone;
+    return NodeKind.pc;
+  }
+
+  /// Locally-known running tasks (also used by the UI).
+  List<ClusterTask> tasksLocal() => _tasks();
+
+  List<ClusterTask> _tasks() {
+    final tasks = <ClusterTask>[];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final inference =
+        Get.isRegistered<InferenceService>() ? Get.find<InferenceService>() : null;
+    final cluster = Get.find<ClusterService>();
+    final modelName = inference?.loadedModelName.value ?? '';
+
+    if (inference != null && inference.isGenerating.value) {
+      tasks.add(ClusterTask(
+        taskId: 'inference',
+        nodeId: nodeId,
+        kind: TaskKind.inference,
+        title: modelName.isEmpty ? 'inference' : modelName,
+        startedAtMs: now,
+      ));
+    }
+    if (cluster.worker.value.running) {
+      tasks.add(ClusterTask(
+        taskId: 'clusterShard',
+        nodeId: nodeId,
+        kind: TaskKind.clusterShard,
+        title: 'model shard on this device',
+        startedAtMs: now,
+        heldMb: cluster.worker.value.heldMb,
+        resources: TaskResources(vramMb: cluster.worker.value.heldMb),
+      ));
+    }
+    return tasks;
+  }
+
+  List<ResourceLock> _effectiveLocks() {
+    lockStore.sweep();
+    final explicit = lockStore.list();
+    final implicit = <ResourceLock>[];
+    final inference =
+        Get.isRegistered<InferenceService>() ? Get.find<InferenceService>() : null;
+    final cluster = Get.find<ClusterService>();
+    final modelName = inference?.loadedModelName.value ?? '';
+
+    if (inference != null && inference.isModelLoaded.value) {
+      implicit.add(ResourceLock(
+        lockId: 'implicit:model',
+        resource: 'model:${modelName.isEmpty ? 'loaded' : modelName}',
+        kind: ResourceKind.model,
+        holder: LockHolder(nodeId: nodeId, taskId: 'inference'),
+        mode: LockMode.exclusive,
+        acquiredAtMs: 0,
+        expiresAtMs: 1 << 62, // does not expire
+        purpose: 'inference',
+      ));
+    }
+    if (cluster.worker.value.running && cluster.worker.value.heldMb > 0) {
+      implicit.add(ResourceLock(
+        lockId: 'implicit:clusterShard',
+        resource: 'vram:$nodeId',
+        kind: ResourceKind.vram,
+        holder: LockHolder(nodeId: nodeId, taskId: 'clusterShard'),
+        mode: LockMode.exclusive,
+        acquiredAtMs: 0,
+        expiresAtMs: 1 << 62,
+        amount: cluster.worker.value.heldMb,
+        purpose: 'cluster_shard',
+      ));
+    }
+    return [...explicit, ...implicit];
+  }
+
+  Map<String, dynamic> _storageSummary() {
+    final cluster = Get.find<ClusterService>();
+    final shares = Get.isRegistered<SharedStorageService>()
+        ? Get.find<SharedStorageService>().shares
+        : const <String, String>{};
+    return {
+      'freeStorageBytes': cluster.freeStorageBytes.value,
+      'shares': [
+        for (final e in shares.entries) {'name': e.key, 'path': e.value},
+      ],
+    };
+  }
+
+  Future<Map<String, dynamic>> _metricsJson() async {
+    final collector = _metrics ??
+        MetricsCollector(
+            nodeId: nodeId, name: nodeName, kind: _selfKind());
+    final base = await collector.collect();
+    final inference =
+        Get.isRegistered<InferenceService>() ? Get.find<InferenceService>() : null;
+    final cluster = Get.find<ClusterService>();
+    final map = base.toMap();
+    map['role'] = selfIsMaster ? 'master' : 'worker';
+    map['kind'] = _selfKind().name;
+    map['modelLoaded'] = inference?.isModelLoaded.value ?? false;
+    map['modelName'] = inference?.loadedModelName.value ?? '';
+    map['generating'] = inference?.isGenerating.value ?? false;
+    map['splitSummary'] = cluster.splitSummary;
+    map['taskCount'] = _tasks().length;
+    map['lockCount'] = _effectiveLocks().length;
+    // Prefer the cluster's own (already-subtracting-iGPU) CPU/RAM reading.
+    final cpu = cluster.localCpuDevice.value;
+    if (cpu != null) {
+      map['ram'] = {
+        'totalMb': cpu.totalMemoryBytes ~/ (1024 * 1024),
+        'freeMb': cpu.usableMemoryBytes ~/ (1024 * 1024),
+        'usedMb':
+            (cpu.totalMemoryBytes - cpu.freeMemoryBytes) ~/ (1024 * 1024),
+        'integratedGpuMb': cpu.integratedGpuMemoryBytes ~/ (1024 * 1024),
+      };
+      map['cpu'] = {
+        ...(map['cpu'] as Map).cast<String, dynamic>(),
+        'model': cpu.name,
+        'cores': cpu.logicalCores,
+        'allocatedCores': cpu.allocatedCores,
+      };
+    }
+    return map;
+  }
+
+  Future<void> _handleLockAcquire(HttpRequest request) async {
+    final body = await _readJson(request);
+    final resource = body['resource'] as String?;
+    if (resource == null || resource.isEmpty) {
+      await _json(request, {'error': 'resource required'},
+          status: HttpStatus.badRequest);
+      return;
+    }
+    try {
+      final lock = lockStore.acquire(
+        resource: resource,
+        kind: resourceKindFromString(body['kind'] as String?),
+        holderNodeId: (body['holderNodeId'] as String?) ?? nodeId,
+        holderTaskId: body['holderTaskId'] as String?,
+        mode: lockModeFromString(body['mode'] as String?),
+        amount: (body['amount'] as num?)?.toInt(),
+        purpose: body['purpose'] as String?,
+        ttlMs: (body['ttlMs'] as num?)?.toInt() ?? 30000,
+      );
+      await _json(request, lock.toMap());
+    } on LockConflict catch (e) {
+      await _json(request, {'error': e.message, 'conflict': true},
+          status: HttpStatus.conflict);
+    }
+  }
+
+  Future<void> _handleUnlock(HttpRequest request) async {
+    final body = await _readJson(request);
+    final lockId = body['lockId'] as String?;
+    if (lockId != null) {
+      final ok = lockStore.release(lockId);
+      await _json(request, {'ok': ok});
+      return;
+    }
+    final nodeId = body['holderNodeId'] as String? ?? this.nodeId;
+    final released = lockStore.releaseAllFor(nodeId,
+        taskId: body['holderTaskId'] as String?);
+    await _json(request, {'ok': true, 'released': released});
+  }
+
+  Future<void> _handleLockRenew(HttpRequest request) async {
+    final body = await _readJson(request);
+    final lockId = body['lockId'] as String?;
+    if (lockId == null) {
+      await _json(request, {'error': 'lockId required'},
+          status: HttpStatus.badRequest);
+      return;
+    }
+    final lock = lockStore.renew(lockId,
+        ttlMs: (body['ttlMs'] as num?)?.toInt() ?? 30000);
+    if (lock == null) {
+      await _json(request, {'error': 'unknown or expired lock'},
+          status: HttpStatus.notFound);
+      return;
+    }
+    await _json(request, lock.toMap());
   }
 
   Future<Map<String, dynamic>> _readJson(HttpRequest request) async {

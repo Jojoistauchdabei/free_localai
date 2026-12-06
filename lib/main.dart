@@ -29,6 +29,7 @@ import 'services/local_image_service.dart';
 import 'services/app_log_service.dart';
 import 'services/crash_reporting_service.dart';
 import 'services/lan_model_share_service.dart';
+import 'services/shared_storage_service.dart';
 import 'services/image_generation_notification_service.dart';
 import 'services/runtimes/runtime_manager.dart';
 import 'services/t3_agent_service.dart';
@@ -104,6 +105,7 @@ void main() {
     Get.put(T3AgentService());
     Get.put(DownloadService());
     Get.put(LanModelShareService(), permanent: true);
+    Get.put(SharedStorageService(), permanent: true);
     if (UpdateService.isSupported) Get.put(UpdateService(), permanent: true);
     Get.put(LocalImageService());
     final crashReporting =

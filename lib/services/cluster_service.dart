@@ -610,7 +610,14 @@ class ClusterService extends GetxService {
 
   Future<void> refreshWorkerStatus() async {
     if (isDesktopBridge) {
-      worker.value = const ClusterWorkerStatus(state: 'stopped');
+      // The desktop RPC worker runs in-process: report its real state so
+      // the mesh/cluster view sees this device's worker as connected.
+      worker.value = ClusterWorkerStatus(
+        state: LinuxLlamaEngine.workerRunning ? 'running' : 'stopped',
+        ramMb: _linuxAvailableRamMb().round(),
+        bandwidth: 4.0,
+        id: 'desktop-${deviceName.hashCode}',
+      );
       return;
     }
     try {

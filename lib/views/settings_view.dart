@@ -13,6 +13,7 @@ import '../services/device_info_native.dart' as platform_info;
 import '../ffi/sd_ffi_bindings.dart';
 import '../services/cluster_service.dart';
 import 'cluster_view.dart';
+import 'resources_view.dart';
 import 'log_view.dart';
 import 'debug_dashboard_view.dart';
 import '../core/haptics.dart';
@@ -129,6 +130,13 @@ class SettingsView extends GetView<SettingsController> {
                           AppTokens.of(context).caption.copyWith(fontSize: 14)),
                   chevron: true,
                   onTap: () => Get.to(() => const ClusterView()),
+                ),
+              if (Get.isRegistered<ClusterService>())
+                AppRow(
+                  icon: Icons.memory_rounded,
+                  title: 'Ressourcen',
+                  chevron: true,
+                  onTap: () => Get.to(() => const ResourcesView()),
                 ),
             ]),
             const SectionHeader('About'),

@@ -6,16 +6,16 @@ import 't3_agent_service.dart';
 /// Real channel on native platforms, built on `dart:io` WebSocket.
 class RealT3WsChannel implements T3WsChannel {
   RealT3WsChannel(Uri url) {
-    _socket = WebSocket.connect(url.toString());
+    final connecting = WebSocket.connect(url.toString());
+    _socket = connecting;
     _ready = Completer<void>();
     _controller = StreamController<String>.broadcast();
-    _socket.then((socket) {
-      _socket = socket;
-      _ready!.complete();
+    connecting.then((socket) {
+      if (!_ready!.isCompleted) _ready!.complete();
       socket.cast<String>().listen((message) => _controller!.add(message),
           onDone: _closed);
     }, onError: (Object e) {
-      _ready?.completeError(e);
+      if (!_ready!.isCompleted) _ready!.completeError(e);
       _closed();
     });
   }

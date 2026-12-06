@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:get/Get.dart';
+import 'package:get/get.dart';
 
-import '../../services/local_image_service.dart';
+import '../../local_image_service.dart';
 import '../runtime_engine.dart';
 
 class SdCppEngine extends RuntimeEngine {

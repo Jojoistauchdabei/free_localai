@@ -1,9 +1,9 @@
 import 'dart:io';
 
-import 'package:get/Get.dart';
+import 'package:get/get.dart';
 
-import '../../services/download_service.dart';
-import '../../services/inference_service.dart';
+import '../../download_service.dart';
+import '../../inference_service.dart';
 import '../runtime_engine.dart';
 
 class LlamaCppEngine extends RuntimeEngine {

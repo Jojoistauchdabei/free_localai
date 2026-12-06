@@ -2,9 +2,9 @@ import 'dart:io' show File, Platform;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_litert_lm/flutter_litert_lm.dart';
-import 'package:get/Get.dart';
+import 'package:get/get.dart';
 
-import '../../services/download_service.dart';
+import '../../download_service.dart';
 import '../runtime_engine.dart';
 
 class LiteRtmEngine extends RuntimeEngine {

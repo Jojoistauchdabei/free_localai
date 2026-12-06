@@ -54,7 +54,7 @@ class _FakeEngine implements RuntimeEngine {
       );
 
   @override
-  Future<List<CrashHost>> getCrashedHosts() async => const [
+  Future<List<CrashHost>> getCrashedHosts() async => [
         CrashHost(
           host: '10.0.0.2:50052',
           name: 'Gone',

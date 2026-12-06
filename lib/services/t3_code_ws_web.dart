@@ -5,7 +5,7 @@ import 't3_agent_service.dart';
 
 @JS()
 extension type _JSWebSocket(JSObject _) {
-  external _JSWebSocket(String url);
+  external _JSWebSocket.fromUrl(String url);
   external void send(JSString data);
   external void close();
   external void addEventListener(JSString type, JSFunction? callback);
@@ -19,22 +19,23 @@ extension type _JSWebSocketEvent(JSObject _) implements JSObject {
 /// Real channel on web, built on the browser WebSocket API.
 class RealT3WsChannel implements T3WsChannel {
   RealT3WsChannel(Uri url) {
-    _socket = _JSWebSocket(url.toString());
+    final socket = _JSWebSocket.fromUrl(url.toString());
+    _socket = socket;
     _ready = Completer<void>();
     _controller = StreamController<String>.broadcast();
-    _socket.addEventListener('open'.toJS, ((JSAny? _) {
+    socket.addEventListener('open'.toJS, ((JSAny? _) {
       if (!_ready!.isCompleted) _ready!.complete();
     }).toJS);
-    _socket.addEventListener('message'.toJS, ((JSAny? event) {
+    socket.addEventListener('message'.toJS, ((JSAny? event) {
       final data = (event as _JSWebSocketEvent?)?.data?.dartify();
       if (data is String) _controller!.add(data);
     }).toJS);
-    _socket.addEventListener('error'.toJS, ((JSAny? _) {
+    socket.addEventListener('error'.toJS, ((JSAny? _) {
       if (!_ready!.isCompleted) {
         _ready!.completeError(StateError('WebSocket error'));
       }
     }).toJS);
-    _socket.addEventListener('close'.toJS, ((JSAny? _) {
+    socket.addEventListener('close'.toJS, ((JSAny? _) {
       if (!_controller!.isClosed) _controller!.close();
     }).toJS);
   }

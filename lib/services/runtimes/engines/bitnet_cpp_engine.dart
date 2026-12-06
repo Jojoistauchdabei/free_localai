@@ -1,9 +1,9 @@
 import 'dart:io';
 
-import 'package:get/Get.dart';
+import 'package:get/get.dart';
 
-import '../../services/download_service.dart';
-import '../../services/gguf_metadata.dart';
+import '../../download_service.dart';
+import '../../gguf_metadata.dart';
 import '../runtime_engine.dart';
 import 'llama_cpp_engine.dart';
 

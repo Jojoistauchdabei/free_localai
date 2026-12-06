@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
+import '../services/runtimes/runtime_engine.dart';
 import '../services/runtimes/runtime_manager.dart';
 
 class DebugDashboardView extends StatefulWidget {
@@ -70,8 +71,7 @@ class _DebugDashboardViewState extends State<DebugDashboardView> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Debug-Dashboard'),
-        subtitle: const Text('Runtime-Manager'),
+        title: const Text('Debug-Dashboard – Runtime-Manager'),
         actions: [
           IconButton(
             icon: const Icon(Icons.all_inclusive_outlined),

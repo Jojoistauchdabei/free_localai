@@ -1,11 +1,11 @@
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:get/Get.dart';
+import 'package:get/get.dart';
 
 import 'package:llama_flutter_android/llama_flutter_android.dart'
     if (dart.library.html) 'exo_web_stub.dart';
 
-import '../../services/cluster_service.dart';
-import '../../services/inference_service.dart';
+import '../../cluster_service.dart';
+import '../../inference_service.dart';
 import '../runtime_engine.dart';
 
 class ExoEngine extends RuntimeEngine {

@@ -979,9 +979,17 @@ class InferenceEngine {
 
   /// Safety cap on a single generation. It scales with the token budget
   /// (allowing ~1 token/s) so slow phones aren't cut off mid-answer; the idle
-  /// timeouts already catch a model that has stopped producing tokens.
-  static Duration _hardTimeout(int maxTokens, {int minSeconds = 180}) =>
-      Duration(seconds: maxTokens > minSeconds ? maxTokens : minSeconds);
+  /// timeouts already catch a model that has stopped producing tokens. The
+  /// cap keeps absurdly large max-token budgets (1M context → long replies)
+  /// from scheduling year-long safety-net timers.
+  static const int _maxHardTimeoutSeconds = 3600;
+  static Duration _hardTimeout(int maxTokens, {int minSeconds = 180}) {
+    final seconds = maxTokens > minSeconds ? maxTokens : minSeconds;
+    return Duration(
+        seconds: seconds > _maxHardTimeoutSeconds
+            ? _maxHardTimeoutSeconds
+            : seconds);
+  }
 
   static const _timeLimitNote =
       '\n\nâš ï¸ Stopped: this reply hit the time limit for one response.';

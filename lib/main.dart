@@ -1,10 +1,11 @@
 import 'dart:async';
-import 'dart:io' show Platform;
-import 'dart:ui';
+import 'dart:io' show Platform, File;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 import 'package:get/get.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 // import 'firebase_options.dart';
@@ -121,7 +122,7 @@ void main() {
       );
       crashReporting.recordFlutterFatal(details);
     };
-    PlatformDispatcher.instance.onError = (error, stack) {
+    ui.PlatformDispatcher.instance.onError = (error, stack) {
       appLog.error(
         error.toString(),
         details: stack.toString(),
@@ -179,6 +180,7 @@ void main() {
     _validateLastModel();
 
     runApp(const PrivateLMApp());
+    unawaited(_debugAutoScreenshot());
 
     // Apply system UI after frame is rendered so Get.mediaQuery is available
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -205,6 +207,33 @@ void main() {
       parent.print(zone, line);
     },
   ));
+}
+
+/// Debug helper: when PRIVATELM_AUTO_SHOT is set to a file path, captures the
+/// rendered UI as a PNG shortly after the first frame. Used by automated runs
+/// on Wayland setups where no external screenshot tool can reach the app.
+Future<void> _debugAutoScreenshot() async {
+  if (!kDebugMode) return;
+  final path = Platform.environment['PRIVATELM_AUTO_SHOT'];
+  if (path == null || path.isEmpty) return;
+  try {
+    final binding = WidgetsBinding.instance;
+    await binding.endOfFrame;
+    await Future<void>.delayed(const Duration(seconds: 2));
+    await binding.endOfFrame;
+    final renderView = binding.renderViews.first;
+    final layer = renderView.debugLayer! as OffsetLayer;
+    final dpr = binding.platformDispatcher.views.first.devicePixelRatio;
+    final image =
+        await layer.toImage(renderView.paintBounds, pixelRatio: dpr);
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    if (bytes != null) {
+      await File(path).writeAsBytes(bytes.buffer.asUint8List(), flush: true);
+      debugPrint('[AutoShot] wrote $path');
+    }
+  } catch (e) {
+    debugPrint('[AutoShot] failed: $e');
+  }
 }
 
 /// Validates that remembered models still exist on disk.

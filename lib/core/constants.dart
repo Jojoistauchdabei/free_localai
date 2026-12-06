@@ -92,6 +92,65 @@ class AppConstants {
   static const double defaultTemperature = 0.7;
   static const int defaultMaxTokens = 1024;
   static const int defaultContextSize = 2048;
+
+  /// LiteRT models in this app are built with a 4096-token KV cache.
+  static const int liteRtMaxContextSize = 4096;
+
+  /// GGUF context stops, from the old slider floor up to a 1M window
+  /// (2^20). Powers of two keep the slider usable across that range.
+  static const List<int> ggufContextSizeSteps = [
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
+    131072,
+    262144,
+    524288,
+    1048576,
+  ];
+
+  static List<int> contextSizeSteps({required bool liteRt}) {
+    if (!liteRt) return ggufContextSizeSteps;
+    return ggufContextSizeSteps
+        .where((step) => step <= liteRtMaxContextSize)
+        .toList(growable: false);
+  }
+
+  /// Reply-length (max token) caps. Same step ladder as the context window,
+  /// so models with a large context (1M) can also produce long replies; LiteRT
+  /// stays capped at its 4096 context.
+  static List<int> maxTokensSteps({required bool liteRt}) =>
+      contextSizeSteps(liteRt: liteRt);
+
+  /// Nearest allowed stop. On a tie, the larger stop wins so a value
+  /// between two stops is not silently shrunk.
+  static int closestContextSize(int value, {required bool liteRt}) {
+    final steps = contextSizeSteps(liteRt: liteRt);
+    var best = steps.first;
+    for (final step in steps) {
+      final diff = (value - step).abs();
+      final bestDiff = (value - best).abs();
+      if (diff < bestDiff || (diff == bestDiff && step > best)) {
+        best = step;
+      }
+    }
+    return best;
+  }
+
+  static String formatContextTokens(int tokens) {
+    if (tokens >= 1048576 && tokens % 1048576 == 0) {
+      return '${tokens ~/ 1048576}M';
+    }
+    if (tokens >= 1024 && tokens % 1024 == 0) {
+      return '${tokens ~/ 1024}K';
+    }
+    return '$tokens';
+  }
+
   static const String defaultLiteRtPerformanceMode = 'auto_fast';
   static const int defaultImageSteps = 1;
   static const bool defaultImageGenForceCpu = true;

@@ -62,8 +62,10 @@ static std::vector<std::string> g_gpu_names;
 static std::vector<size_t> g_gpu_free;
 static std::vector<size_t> g_gpu_total;
 static std::vector<double> g_gpu_speed;
+static std::vector<double> g_gpu_check_speed;
 // true when the device is an integrated GPU (its memory is system RAM).
 static std::vector<bool> g_gpu_is_igpu;
+static std::vector<int> g_gpu_errors;
 static bool g_gpu_info_benchmarked = false;
 static std::mutex g_gpu_selection_mutex;
 static std::unordered_set<int> g_gpu_selection;
@@ -139,15 +141,42 @@ static std::vector<ggml_backend_dev_t> gpu_devices(bool respect_selection = fals
     return devices;
 }
 
-static double benchmark_gpu(ggml_backend_dev_t device) {
+// Result of a GPU memory stress test. write_bps is the host -> device write
+// throughput in GB/s, check_bps the device -> host readback ("check") in GB/s.
+// ok is false when the device failed the stress test (allocation failure or a
+// readback verification mismatch) — a broken memory reports no usable speed.
+struct GpuMemoryBenchmark {
+    double write_bps = 0.0;
+    double check_bps = 0.0;
+    bool ok = false;
+};
+
+static GpuMemoryBenchmark benchmark_gpu(ggml_backend_dev_t device) {
+    GpuMemoryBenchmark result{0.0, 0.0, false};
     auto backend = ggml_backend_dev_init(device, nullptr);
     auto buft = ggml_backend_dev_buffer_type(device);
-    if (!backend || !buft) return 0.0;
-    constexpr size_t bytes = 16 * 1024 * 1024;
-    auto buffer = ggml_backend_buft_alloc_buffer(buft, bytes);
+    if (!backend || !buft) return result;
+    // Try the usual big test allocations first and fall back to smaller ones —
+    // mirrors memtest_vulkan's retry-with-smaller-memory strategy.
+    const size_t candidates[] = {
+        2ull * 1024 * 1024 * 1024, // 2 GiB
+        1024ull * 1024 * 1024,     // 1 GiB
+        512ull * 1024 * 1024,      // 512 MiB
+        256ull * 1024 * 1024,      // 256 MiB
+        64ull * 1024 * 1024,       // 64 MiB
+    };
+    ggml_backend_buffer_t buffer = nullptr;
+    size_t bytes = 0;
+    for (const size_t size : candidates) {
+        buffer = ggml_backend_buft_alloc_buffer(buft, size);
+        if (buffer) {
+            bytes = size;
+            break;
+        }
+    }
     if (!buffer) {
         ggml_backend_free(backend);
-        return 0.0;
+        return result;
     }
     ggml_init_params init = {
         .mem_size = 1024 * 1024,
@@ -158,7 +187,7 @@ static double benchmark_gpu(ggml_backend_dev_t device) {
     if (!ctx) {
         ggml_backend_buffer_free(buffer);
         ggml_backend_free(backend);
-        return 0.0;
+        return result;
     }
     auto tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, bytes / sizeof(float));
     auto base = ggml_backend_buffer_get_base(buffer);
@@ -167,23 +196,54 @@ static double benchmark_gpu(ggml_backend_dev_t device) {
         ggml_free(ctx);
         ggml_backend_buffer_free(buffer);
         ggml_backend_free(backend);
-        return 0.0;
+        return result;
     }
-    std::vector<uint8_t> host(bytes, 0);
-    const auto start = std::chrono::steady_clock::now();
+    // Deterministic pseudo-random pattern: all-zero buffers would prove nothing
+    // about stuck bits or aliasing, and a flat fill would not catch them either.
+    std::vector<uint8_t> pattern(bytes, 0);
+    std::vector<uint8_t> readback(bytes, 0);
+    auto fill_pattern = [&]() {
+        uint32_t state = 0x12345678u;
+        for (size_t i = 0; i < bytes; ++i) {
+            state = state * 1664525u + 1013904223u;
+            pattern[i] = (uint8_t)(state >> 24);
+        }
+    };
     constexpr int rounds = 3;
+    double write_seconds = 0.0;
+    double check_seconds = 0.0;
+    int mismatches = 0;
     for (int i = 0; i < rounds; ++i) {
-        ggml_backend_tensor_set(tensor, host.data(), 0, bytes);
-        ggml_backend_tensor_get(tensor, host.data(), 0, bytes);
+        fill_pattern();
+        const auto write_start = std::chrono::steady_clock::now();
+        ggml_backend_tensor_set(tensor, pattern.data(), 0, bytes);
+        ggml_backend_synchronize(backend);
+        const auto write_end = std::chrono::steady_clock::now();
+        write_seconds += std::chrono::duration<double>(write_end - write_start)
+                            .count();
+        const auto check_start = std::chrono::steady_clock::now();
+        ggml_backend_tensor_get(tensor, readback.data(), 0, bytes);
+        ggml_backend_synchronize(backend);
+        const auto check_end = std::chrono::steady_clock::now();
+        check_seconds += std::chrono::duration<double>(check_end - check_start)
+                             .count();
+        if (std::memcmp(pattern.data(), readback.data(), bytes) != 0) {
+            mismatches++;
+        }
     }
-    ggml_backend_synchronize(backend);
-    const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-            .count();
     ggml_free(ctx);
     ggml_backend_buffer_free(buffer);
     ggml_backend_free(backend);
-    return seconds > 0.0 ? (double)(bytes * rounds * 2) / seconds / 1e9 : 0.0;
+    if (mismatches > 0) {
+        // Readback verification failed — the memory under test is broken.
+        return GpuMemoryBenchmark{0.0, 0.0, false};
+    }
+    result.write_bps = write_seconds > 0.0 ? (double)bytes / write_seconds / 1e9
+                                         : 0.0;
+    result.check_bps = check_seconds > 0.0 ? (double)bytes / check_seconds / 1e9
+                                          : 0.0;
+    result.ok = true;
+    return result;
 }
 
 static void refresh_gpu_info(bool benchmark) {
@@ -196,7 +256,9 @@ static void refresh_gpu_info(bool benchmark) {
     g_gpu_free.clear();
     g_gpu_total.clear();
     g_gpu_speed.clear();
+    g_gpu_check_speed.clear();
     g_gpu_is_igpu.clear();
+    g_gpu_errors.clear();
     g_gpu_info_benchmarked = false;
     for (auto device : gpu_devices()) {
         size_t free = 0;
@@ -209,7 +271,15 @@ static void refresh_gpu_info(bool benchmark) {
                                                : ggml_backend_dev_name(device));
         g_gpu_free.push_back(free);
         g_gpu_total.push_back(total);
-        g_gpu_speed.push_back(benchmark ? benchmark_gpu(device) : 0.0);
+        GpuMemoryBenchmark bench;
+        if (benchmark) {
+            bench = benchmark_gpu(device);
+        } else {
+            bench.ok = true; // probing only: no test run, nothing failed
+        }
+        g_gpu_speed.push_back(bench.ok ? bench.write_bps : 0.0);
+        g_gpu_check_speed.push_back(bench.ok ? bench.check_bps : 0.0);
+        g_gpu_errors.push_back(bench.ok ? 0 : 1);
         g_gpu_is_igpu.push_back(ggml_backend_dev_type(device) ==
                                 GGML_BACKEND_DEVICE_TYPE_IGPU);
     }
@@ -290,6 +360,25 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
             cluster_devices.push_back(nullptr);
             params.devices = cluster_devices.data();
             params.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : -1;
+            if (local_gpus.size() > 1) {
+                // Multi-GPU local load (e.g. integrated GPU + discrete GPU):
+                // split layers and the KV cache across the selected devices by
+                // free memory — the same strategy the cluster split uses, so a
+                // model that fits neither device alone can still be loaded.
+                params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                tensor_split.assign(llama_max_devices(), 0.0f);
+                size_t splitIndex = 0;
+                for (auto device : local_gpus) {
+                    size_t free = 0;
+                    size_t total = 0;
+                    ggml_backend_dev_memory(device, &free, &total);
+                    tensor_split[splitIndex++] = total > 0 ? (float)total : 1.0f;
+                }
+                while (splitIndex < llama_max_devices()) {
+                    tensor_split[splitIndex++] = 0.0f;
+                }
+                params.tensor_split = tensor_split.data();
+            }
         }
     }
 
@@ -575,6 +664,23 @@ double plm_gpu_memory_speed(int index) {
     return index >= 0 && (size_t)index < g_gpu_speed.size()
                ? g_gpu_speed[index]
                : 0.0;
+}
+
+double plm_gpu_memory_check_speed(int index) {
+    refresh_gpu_info(true);
+    std::lock_guard<std::mutex> lock(g_gpu_info_mutex);
+    return index >= 0 && (size_t)index < g_gpu_check_speed.size()
+               ? g_gpu_check_speed[index]
+               : 0.0;
+}
+
+int plm_gpu_memory_error(int index) {
+    refresh_gpu_info(true);
+    std::lock_guard<std::mutex> lock(g_gpu_info_mutex);
+    return index >= 0 && (size_t)index < g_gpu_errors.size() &&
+                   g_gpu_errors[index]
+               ? 1
+               : 0;
 }
 
 // 1 when the device is an integrated GPU whose memory comes out of system

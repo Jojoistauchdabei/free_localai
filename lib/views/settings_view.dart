@@ -125,7 +125,8 @@ class SettingsView extends GetView<SettingsController> {
                         ClusterRole.worker => 'Worker',
                         ClusterRole.off => 'Off',
                       },
-                      style: AppTokens.of(context).caption.copyWith(fontSize: 14)),
+                      style:
+                          AppTokens.of(context).caption.copyWith(fontSize: 14)),
                   chevron: true,
                   onTap: () => Get.to(() => const ClusterView()),
                 ),
@@ -670,7 +671,43 @@ class SettingsView extends GetView<SettingsController> {
     ]);
   }
 
+  double _safeStepIndex(List<int> steps, int safe) {
+    var index = 0;
+    for (var i = 0; i < steps.length; i++) {
+      if (steps[i] <= safe) index = i;
+    }
+    return index.toDouble();
+  }
+
+  double _contextSafeIndex(List<int> steps) =>
+      _safeStepIndex(steps, Get.find<DeviceInfoService>().maxSafeContextSize);
+
   Widget _buildModelParametersGroup(BuildContext context) {
+    final inference = Get.find<InferenceService>();
+    final savedRuntime = Get.find<HiveService>()
+            .getSetting<String>(AppConstants.keyLocalModelRuntime) ??
+        '';
+    final isLiteRtActive = (inference.isModelLoaded.value &&
+            inference.loadedModelRuntime.value == 'litert') ||
+        (!inference.isModelLoaded.value &&
+            savedRuntime.toLowerCase() == 'litert');
+    final tokenSteps = AppConstants.maxTokensSteps(liteRt: isLiteRtActive);
+    final tokenSnapped = AppConstants.closestContextSize(
+      controller.maxTokens.value,
+      liteRt: isLiteRtActive,
+    );
+    final tokenIndex = tokenSteps.indexOf(tokenSnapped).toDouble();
+    final tokenSafeIndex = _safeStepIndex(
+      tokenSteps,
+      Get.find<DeviceInfoService>().maxSafeTokens,
+    );
+
+    if (tokenSnapped != controller.maxTokens.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        controller.setMaxTokens(tokenSnapped);
+      });
+    }
+
     return AppGroup(children: [
       _modelParameterSlider(
         context,
@@ -686,48 +723,77 @@ class SettingsView extends GetView<SettingsController> {
       _modelParameterSlider(
         context,
         label: 'Max tokens',
-        value: controller.maxTokens.value.toDouble(),
-        min: 64,
-        max: 4096,
-        divisions: 63,
-        safeMax: Get.find<DeviceInfoService>().maxSafeTokens.toDouble(),
-        onChanged: (v) => controller.setMaxTokens(v.toInt()),
-        displayValue: controller.maxTokens.value.toString(),
-        warning: 'Your phone may crash with this value!',
+        value: tokenIndex,
+        min: 0,
+        max: (tokenSteps.length - 1).toDouble(),
+        divisions: tokenSteps.length - 1,
+        safeMax: tokenSafeIndex,
+        onChanged: (v) => controller.setMaxTokens(
+            tokenSteps[v.round().clamp(0, tokenSteps.length - 1)]),
+        displayValue: AppConstants.formatContextTokens(tokenSnapped),
+        recommendedLabel: AppConstants.formatContextTokens(
+            tokenSteps[tokenSafeIndex.round()]),
+        warning: isLiteRtActive
+            ? 'Context capped at 4096 to prevent driver memory crash for LiteRT models.'
+            : 'Context this large will eat all your RAM!',
+        below: [
+          Align(
+            alignment: Alignment.centerRight,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: PillButton(
+                label: 'Reset to default',
+                onPressed: () =>
+                    controller.setMaxTokens(AppConstants.defaultMaxTokens),
+              ),
+            ),
+          ),
+        ],
       ),
       (() {
-        final inference = Get.find<InferenceService>();
-        final savedRuntime = Get.find<HiveService>()
-                .getSetting<String>(AppConstants.keyLocalModelRuntime) ??
-            '';
-        final isLiteRtActive = (inference.isModelLoaded.value &&
-                inference.loadedModelRuntime.value == 'litert') ||
-            (!inference.isModelLoaded.value &&
-                savedRuntime.toLowerCase() == 'litert');
-        final maxContext = isLiteRtActive ? 4096.0 : 8192.0;
-        final divisions = isLiteRtActive ? 7 : 15;
-        final currentValue =
-            controller.contextSize.value.toDouble().clamp(512.0, maxContext);
+        final steps = AppConstants.contextSizeSteps(liteRt: isLiteRtActive);
+        final snapped = AppConstants.closestContextSize(
+          controller.contextSize.value,
+          liteRt: isLiteRtActive,
+        );
+        final index = steps.indexOf(snapped).toDouble();
+        final safeIndex = _contextSafeIndex(steps);
 
-        if (currentValue != controller.contextSize.value.toDouble()) {
+        if (snapped != controller.contextSize.value) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            controller.setContextSize(currentValue.toInt());
+            controller.setContextSize(snapped);
           });
         }
 
         return _modelParameterSlider(
           context,
           label: 'Context size',
-          value: currentValue,
-          min: 512,
-          max: maxContext,
-          divisions: divisions,
-          safeMax: Get.find<DeviceInfoService>().maxSafeContextSize.toDouble(),
-          onChanged: (v) => controller.setContextSize(v.toInt()),
-          displayValue: currentValue.toInt().toString(),
+          value: index,
+          min: 0,
+          max: (steps.length - 1).toDouble(),
+          divisions: steps.length - 1,
+          safeMax: safeIndex,
+          recommendedLabel:
+              AppConstants.formatContextTokens(steps[safeIndex.round()]),
+          onChanged: (v) => controller
+              .setContextSize(steps[v.round().clamp(0, steps.length - 1)]),
+          displayValue: AppConstants.formatContextTokens(snapped),
           warning: isLiteRtActive
               ? 'Context capped at 4096 to prevent driver memory crash for LiteRT models.'
               : 'Context this large will eat all your RAM!',
+          below: [
+            Align(
+              alignment: Alignment.centerRight,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: PillButton(
+                  label: 'Reset to default',
+                  onPressed: () =>
+                      controller.setContextSize(AppConstants.defaultContextSize),
+                ),
+              ),
+            ),
+          ],
         );
       })(),
     ]);
@@ -744,6 +810,8 @@ class SettingsView extends GetView<SettingsController> {
     required ValueChanged<double> onChanged,
     required String warning,
     String? displayValue,
+    String? recommendedLabel,
+    final List<Widget>? below,
   }) {
     final t = AppTokens.of(context);
     final isOver = value > safeMax;
@@ -762,7 +830,7 @@ class SettingsView extends GetView<SettingsController> {
       divisions: divisions,
       color: warnColor,
       caption: safeMax < max
-          ? 'Recommended max: ${safeMax.toInt() > 0 ? safeMax.toInt().toString() : safeMax.toStringAsFixed(1)}'
+          ? 'Recommended max: ${recommendedLabel ?? (safeMax.toInt() > 0 ? safeMax.toInt().toString() : safeMax.toStringAsFixed(1))}'
           : null,
       onChanged: (v) {
         if (v > safeMax && value <= safeMax) {
@@ -773,12 +841,13 @@ class SettingsView extends GetView<SettingsController> {
         }
         onChanged(v);
       },
-      below: [
-        if (isOver)
-          AppNotice(warning,
-              icon: Icons.warning_amber_rounded, color: warnColor),
-      ],
-    );
+      below: below ??
+          [
+            if (isOver)
+              AppNotice(warning,
+                  icon: Icons.warning_amber_rounded, color: warnColor),
+          ],
+        );
   }
 
   Widget _buildImageGenerationGroup(BuildContext context) {

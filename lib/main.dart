@@ -21,6 +21,7 @@ import 'services/inference_service.dart';
 import 'services/cluster_service.dart';
 import 'services/mesh_service.dart';
 import 'services/cloud_service.dart';
+import 'services/system_ai_service.dart';
 import 'services/t3_agent_service.dart';
 import 'services/download_service.dart';
 import 'services/update_service.dart';
@@ -102,6 +103,7 @@ void main() {
       Get.put(MeshClusterService(), permanent: true);
     }
     Get.put(CloudService());
+    Get.put(SystemAiService());
     Get.put(T3AgentService());
     Get.put(DownloadService());
     Get.put(LanModelShareService(), permanent: true);

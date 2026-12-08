@@ -7,6 +7,7 @@ import 'package:uuid/uuid.dart';
 import '../controllers/settings_controller.dart';
 import '../models/chat_message.dart';
 import '../services/cloud_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/execution_service.dart';
 import '../services/inference_service.dart';
 import '../services/unkernel_shell.dart';
@@ -63,6 +64,9 @@ Rules:
     _stopRequested = true;
     _generationSerial++;
     unawaited(Get.find<InferenceService>().stopGeneration());
+    if (Get.isRegistered<SystemAiService>()) {
+      unawaited(Get.find<SystemAiService>().cancel());
+    }
     super.onClose();
   }
 
@@ -124,6 +128,9 @@ Rules:
     _stopRequested = true;
     _generationSerial++;
     unawaited(Get.find<InferenceService>().stopGeneration());
+    if (Get.isRegistered<SystemAiService>()) {
+      unawaited(Get.find<SystemAiService>().cancel());
+    }
   }
 
   /// Dragging the message list up while streaming pauses auto-follow.
@@ -253,6 +260,19 @@ Rules:
         source: 'agent',
         maxTokens: maxTokens,
         stopSequences: stopSequences,
+        onToken: (token) {
+          if (generationId != _generationSerial || _stopRequested) return;
+          streamingResponse.value += token;
+          _scrollToBottom();
+        },
+      );
+    } else if (settings.inferenceMode.value == 'system') {
+      final systemAi = Get.find<SystemAiService>();
+      reply = await systemAi.generate(
+        prompt: lastUser['content'] ?? '',
+        systemPrompt: agentSystemPrompt,
+        conversationHistory: conversation,
+        maxTokens: maxTokens,
         onToken: (token) {
           if (generationId != _generationSerial || _stopRequested) return;
           streamingResponse.value += token;

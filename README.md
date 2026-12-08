@@ -16,6 +16,7 @@ _Generated on pixel 6 with 20 step_
 
 - **Local Inference on Android** — Download and run GGUF models directly on your phone using GPU-accelerated inference (Vulkan). No internet required after download.
 - **Cloud API Fallback** — Seamlessly switch to OpenAI, Anthropic, Google Gemini, or Kimi (Moonshot AI) when you need more power or are on unsupported platforms.
+- **System AI on mobile** — On supported phones and tablets, use the platform's own on-device model: Gemini Nano through Android AICore (ML Kit GenAI) or Apple Intelligence through Foundation Models on iPadOS/iOS 26+.
 - **Multimodal Chat** — Send text and images in conversations. Vision support works with both local models (Qwen2-VL) and cloud providers.
 - **Persistent Sessions** — All chats and settings are stored locally via Hive. Nothing leaves your device unless you explicitly choose cloud mode.
 - **Background Services** — Firebase Cloud Messaging integration for push updates and background task handling.
@@ -75,6 +76,22 @@ The app uses `llama_flutter_android`, a custom Flutter plugin wrapping `llama.cp
 
 Idle detection (5s) and hard timeouts (180s) keep the UX responsive even on underpowered hardware.
 
+### System AI (platform model)
+
+A third on-device option next to GGUF/LiteRT: the foundation model the OS
+already ships.
+
+- **Android** — Gemini Nano via the ML Kit GenAI Prompt API
+  (`com.google.mlkit:genai-prompt`), which talks to the AICore system service.
+  The device must support Gemini Nano (AICore), and the model can be
+  downloaded from the app when the platform reports it as downloadable.
+- **iPadOS/iOS** — Apple Intelligence via the Foundation Models framework
+  (`SystemLanguageModel` / `LanguageModelSession`). Requires iPadOS/iOS 26+
+  and Apple Intelligence enabled on an eligible iPad/iPhone.
+
+Select **System AI (built-in)** as the inference mode in Settings. Chat, the
+agent, the task planner and the runtime dashboard all use the same bridge.
+
 ### Cloud Inference
 
 `CloudService` normalizes four different API shapes into a single interface:
@@ -95,6 +112,40 @@ Local inference is conditionally compiled:
 - **iOS** → `inference_android.dart` (full llama.cpp engine via Metal GPU)
 
 The `InferenceService` exposes `supportsLocalInference` so the UI can hide local-model UI on unsupported platforms.
+
+---
+
+### App SDK (use PrivateLM as a chat provider)
+
+The app ships a Dart SDK at [`sdk/privatelm_sdk`](./sdk/privatelm_sdk) so other
+apps can use PrivateLM as their chat backend. Start the server in the app and
+point the SDK at it:
+
+```yaml
+dependencies:
+  privatelm_sdk:
+    path: ../free_localai/sdk/privatelm_sdk
+```
+
+```dart
+import 'package:privatelm_sdk/privatelm_sdk.dart';
+
+final client = PrivateLmClient(
+  config: PrivateLmConfig(baseUrl: 'http://127.0.0.1:8080'),
+);
+
+await for (final text in client.chatTextStream([
+  ChatMessage.user('Hello'),
+])) {
+  stdout.write(text);
+}
+```
+
+The SDK covers streaming, multimodal messages (text/image/audio), model and
+capability discovery, typed errors and a `ChatProvider` interface your UI can
+code against. Because the server is OpenAI-compatible, the official OpenAI SDKs
+and any OpenAI-compatible client work as well. See
+[`sdk/privatelm_sdk/README.md`](./sdk/privatelm_sdk/README.md) for details.
 
 ---
 

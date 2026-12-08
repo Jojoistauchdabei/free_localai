@@ -22,6 +22,7 @@ import '../services/hive_service.dart';
 import '../services/inference_service.dart';
 import '../services/mesh_service.dart';
 import '../services/cloud_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/t3_agent_service.dart';
 import '../services/local_image_service.dart';
 import '../services/app_log_service.dart';
@@ -457,7 +458,10 @@ class ChatController extends GetxController {
   String _fitToContext(String content) {
     var limit = 12000;
     final s = Get.find<SettingsController>();
-    if (s.inferenceMode.value == 'local') {
+    if (s.inferenceMode.value == 'system') {
+      // Gemini Nano and Apple's on-device model have small context windows.
+      limit = 8000;
+    } else if (s.inferenceMode.value == 'local') {
       final inf = Get.find<InferenceService>();
       final ctx = inf.contextTokensTotal.value > 0
           ? inf.contextTokensTotal.value
@@ -833,6 +837,21 @@ class ChatController extends GetxController {
             );
           }
         }
+      } else if (inferenceMode == 'system') {
+        final systemAi = Get.find<SystemAiService>();
+        rawResponse = await systemAi.generate(
+          prompt: effectiveText,
+          systemPrompt: _effectiveSystemPrompt,
+          conversationHistory: history,
+          maxTokens: Get.find<SettingsController>().maxTokens.value,
+          temperature: Get.find<SettingsController>().temperature.value,
+          onToken: (token) {
+            if (generationId != _generationSerial) return;
+            streamingResponse.value += token;
+            trackThoughtTiming();
+            _scrollToBottom();
+          },
+        );
       } else if (inferenceMode == 't3code') {
         final t3 = Get.find<T3AgentService>();
         rawResponse = await t3.sendMessage(
@@ -969,6 +988,7 @@ class ChatController extends GetxController {
     unawaited(Get.find<InferenceService>().stopGeneration());
     Get.find<LocalImageService>().cancelGeneration();
     Get.find<CloudService>().cancel();
+    unawaited(Get.find<SystemAiService>().cancel());
   }
 
   void _saveAssistantMessage({
@@ -1045,9 +1065,12 @@ class ChatController extends GetxController {
   String get _effectiveSystemPrompt {
     final settings = Get.find<SettingsController>();
     final inference = Get.find<InferenceService>();
-    final modelName = settings.inferenceMode.value == 'local'
+    final mode = settings.inferenceMode.value;
+    final modelName = mode == 'local'
         ? inference.loadedModelName.value
-        : settings.selectedCloudModelName;
+        : mode == 'system'
+            ? Get.find<SystemAiService>().platformEngineName
+            : settings.selectedCloudModelName;
     return settings.effectiveSystemPromptForModel(
       modelName,
     );

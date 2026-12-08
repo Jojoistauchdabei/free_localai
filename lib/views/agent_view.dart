@@ -476,9 +476,9 @@ class _AgentComposer extends StatelessWidget {
             children: [
               Expanded(
                 child: Obx(() {
-                  final noModel =
-                      Get.find<SettingsController>().inferenceMode.value !=
-                          'local';
+                  final mode =
+                      Get.find<SettingsController>().inferenceMode.value;
+                  final noModel = mode != 'local' && mode != 'system';
                   return TextField(
                     controller: controller.textController,
                     focusNode: controller.inputFocus,

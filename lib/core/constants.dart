@@ -9,7 +9,7 @@ class AppConstants {
 
   // Settings Keys
   static const String keyInferenceMode =
-      'inference_mode'; // 'local', 'cloud' or 't3code'
+      'inference_mode'; // 'local', 'cloud', 'system' or 't3code'
   static const String keyT3ServerUrl = 't3_server_url';
   static const String keyT3Token = 't3_token';
   static const String keyT3ThreadId = 't3_thread_id';

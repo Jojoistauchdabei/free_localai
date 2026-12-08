@@ -8,6 +8,7 @@ import '../controllers/settings_controller.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import '../services/cluster_service.dart';
 import '../services/inference_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/local_image_service.dart';
 import '../core/haptics.dart';
 
@@ -237,7 +238,7 @@ String _prettyModel(String name) => name.replaceAll(
 
 // ── Model card ──────────────────────────────────────────────────────────
 
-enum _ModelState { noModels, idle, loading, readyText, readyImage, cloud }
+enum _ModelState { noModels, idle, loading, readyText, readyImage, cloud, system }
 
 class _ModelCard extends StatelessWidget {
   final _HomeTokens t;
@@ -257,7 +258,9 @@ class _ModelCard extends StatelessWidget {
       final img = Get.find<LocalImageService>();
 
       final _ModelState state;
-      if (settings.inferenceMode.value != 'local') {
+      if (settings.inferenceMode.value == 'system') {
+        state = _ModelState.system;
+      } else if (settings.inferenceMode.value != 'local') {
         state = _ModelState.cloud;
       } else if (inf.isLoadingModel.value) {
         state = _ModelState.loading;
@@ -278,6 +281,16 @@ class _ModelCard extends StatelessWidget {
       Widget? action;
 
       switch (state) {
+        case _ModelState.system:
+          final systemAi = Get.find<SystemAiService>();
+          final availability = systemAi.availability.value;
+          final ready = availability?.available == true;
+          icon = Icons.auto_awesome_rounded;
+          title = systemAi.platformEngineName;
+          meta = ready
+              ? 'On-device · Ready'
+              : (availability?.label ?? 'Checking availability…');
+          dot = ready ? t.green : t.orange;
         case _ModelState.cloud:
           final m = settings.selectedCloudModelName;
           icon = Icons.cloud_outlined;

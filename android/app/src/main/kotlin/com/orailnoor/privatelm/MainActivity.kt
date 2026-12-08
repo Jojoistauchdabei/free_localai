@@ -38,6 +38,7 @@ class MainActivity : FlutterActivity() {
     private var pendingModelsDir: String? = null
     private val monitoredInAppDownloads = ConcurrentHashMap.newKeySet<Long>()
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var systemAiChannel: SystemAiChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -53,6 +54,7 @@ class MainActivity : FlutterActivity() {
             Log.w("MainActivity", "Multicast lock unavailable: ${e.message}")
         }
         importChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, importChannelName)
+        systemAiChannel = SystemAiChannel(flutterEngine.dartExecutor.binaryMessenger)
         importChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickAndImportModel" -> {
@@ -241,6 +243,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        systemAiChannel?.dispose()
+        systemAiChannel = null
         multicastLock?.let { lock ->
             try {
                 if (lock.isHeld) lock.release()

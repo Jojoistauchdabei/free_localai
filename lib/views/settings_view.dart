@@ -5,6 +5,7 @@ import '../core/constants.dart';
 import '../core/ui.dart';
 import '../widgets/home_empty_state.dart' show providerLabel;
 import '../services/inference_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/hive_service.dart';
 import '../services/local_image_service.dart';
 import '../services/update_service.dart';
@@ -66,6 +67,7 @@ class SettingsView extends GetView<SettingsController> {
                 value: switch (controller.inferenceMode.value) {
                   'local' => 'Local',
                   't3code' => 'T3 Code',
+                  'system' => 'System AI',
                   _ => 'Cloud',
                 },
                 builder: (ctx) => _buildInferenceGroup(ctx),
@@ -242,30 +244,60 @@ class SettingsView extends GetView<SettingsController> {
   }
 
   Widget _buildInferenceGroup(BuildContext context) {
-    return AppGroup(dividerIndent: 60, children: [
-      AppRow(
-        icon: Icons.phone_iphone_rounded,
-        title: 'Local (on-device)',
-        subtitle: _localSubtitle(),
-        selected: controller.inferenceMode.value == 'local',
-        onTap: () => controller.setInferenceMode('local'),
-      ),
-      AppRow(
-                  icon: Icons.cloud_outlined,
-                  title: 'Cloud API',
-                  subtitle: providerLabel(controller),
-                  selected: controller.inferenceMode.value == 'cloud',
-                  onTap: () => controller.setInferenceMode('cloud'),
-                ),
-                AppRow(
-                  icon: Icons.terminal_rounded,
-                  title: 'T3 Code',
-                  subtitle: _t3CodeSubtitle(),
-                  selected: controller.inferenceMode.value == 't3code',
-                  onTap: () => controller.setInferenceMode('t3code'),
-                ),
-              ]);
-      }
+    return Obx(() => AppGroup(dividerIndent: 60, children: [
+          AppRow(
+            icon: Icons.phone_iphone_rounded,
+            title: 'Local (on-device)',
+            subtitle: _localSubtitle(),
+            selected: controller.inferenceMode.value == 'local',
+            onTap: () => controller.setInferenceMode('local'),
+          ),
+          AppRow(
+            icon: Icons.cloud_outlined,
+            title: 'Cloud API',
+            subtitle: providerLabel(controller),
+            selected: controller.inferenceMode.value == 'cloud',
+            onTap: () => controller.setInferenceMode('cloud'),
+          ),
+          AppRow(
+            icon: Icons.auto_awesome_rounded,
+            title: 'System AI (built-in)',
+            subtitle: _systemAiSubtitle(),
+            selected: controller.inferenceMode.value == 'system',
+            onTap: () {
+              controller.setInferenceMode('system');
+              // Downloads Gemini Nano when Android reports it as downloadable.
+              Get.find<SystemAiService>().prepare();
+            },
+          ),
+          AppRow(
+            icon: Icons.terminal_rounded,
+            title: 'T3 Code',
+            subtitle: _t3CodeSubtitle(),
+            selected: controller.inferenceMode.value == 't3code',
+            onTap: () => controller.setInferenceMode('t3code'),
+          ),
+        ]));
+  }
+
+  String _systemAiSubtitle() {
+    if (!Get.isRegistered<SystemAiService>()) return 'Not available';
+    final service = Get.find<SystemAiService>();
+    if (service.isGenerating.value) return 'Generating…';
+    final availability = service.availability.value;
+    if (availability == null) return 'Checking availability…';
+    final progress = service.downloadProgress.value;
+    if (availability.downloadable && progress > 0) {
+      return 'Downloading ${service.platformEngineName} · '
+          '${(progress * 100).round()}%';
+    }
+    if (availability.downloadable && service.downloadBytes.value > 0) {
+      final mb = service.downloadBytes.value / (1024 * 1024);
+      return 'Downloading ${service.platformEngineName} · '
+          '${mb.toStringAsFixed(0)} MB';
+    }
+    return availability.label;
+  }
 
   Widget _buildSystemPromptGroup(BuildContext context) {
     final t = AppTokens.of(context);

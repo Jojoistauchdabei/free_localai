@@ -22,6 +22,7 @@ import '../services/hive_service.dart';
 import '../services/inference_service.dart';
 import '../services/mesh_service.dart';
 import '../services/cloud_service.dart';
+import '../services/agent_mesh_service.dart';
 import '../services/t3_agent_service.dart';
 import '../services/local_image_service.dart';
 import '../services/app_log_service.dart';
@@ -844,6 +845,21 @@ class ChatController extends GetxController {
             _scrollToBottom();
           },
         );
+      } else if (inferenceMode == 'agentmesh') {
+        final mesh = Get.find<AgentMeshService>();
+        var agentName = mesh.activeAgentName.value ?? '';
+        if (agentName.isEmpty) {
+          final agents = await mesh.list();
+          if (agents.isEmpty) {
+            throw StateError(
+                'Agent Mesh: No agents found. Add a host in Settings > Agent Mesh.');
+          }
+          agentName =
+              agents.first.name.isNotEmpty ? agents.first.name : agents.first.id;
+          await mesh.setActiveAgent(agentName);
+        }
+        await mesh.send(agentName, effectiveText);
+        rawResponse = await mesh.capture(agentName);
       } else {
         final cloud = Get.find<CloudService>();
         final apiMessages = [

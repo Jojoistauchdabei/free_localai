@@ -13,6 +13,10 @@ import '../controllers/home_controller.dart';
 import '../services/cluster_service.dart';
 import '../services/inference_service.dart';
 import '../services/local_image_service.dart';
+import '../services/hive_service.dart';
+import '../services/t3_agent_service.dart';
+import '../services/agent_mesh_service.dart';
+import '../core/constants.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import '../utils/thought_parser.dart';
 import '../widgets/attachment_preview.dart';
@@ -232,6 +236,24 @@ class ChatView extends GetView<ChatController> {
     String pretty(String n) => n.replaceAll(
         RegExp(r'\.(gguf|litertlm|task|bin)$', caseSensitive: false), '');
 
+    if (settings.inferenceMode.value == 'agentmesh') {
+      final mesh = Get.find<AgentMeshService>();
+      final host = mesh.currentHost;
+      final agent = mesh.activeAgentName.value ?? '';
+      final String meta;
+      if (mesh.isConnected.value) {
+        meta = agent.isEmpty ? 'Connected' : 'Connected · $agent';
+      } else {
+        meta =
+            mesh.status.value == 'connecting' ? 'Connecting…' : 'Disconnected';
+      }
+      return (
+        name: host == null ? 'Agent Mesh' : host.host,
+        meta: meta,
+        dot: mesh.isConnected.value ? green : orange,
+        canUnload: false,
+      );
+    }
     if (settings.inferenceMode.value != 'local') {
       final m = settings.selectedCloudModelName;
       return (

@@ -29,6 +29,7 @@ dependencies:
   web: ^1.1.1
 
   # Networking
+  dartssh2: ^4.1.0
   dio: ^5.7.0
   http: ^1.2.0
 

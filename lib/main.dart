@@ -19,6 +19,7 @@ import 'services/hive_service.dart';
 import 'services/inference_service.dart';
 import 'services/cluster_service.dart';
 import 'services/mesh_service.dart';
+import 'services/agent_mesh_service.dart';
 import 'services/cloud_service.dart';
 import 'services/t3_agent_service.dart';
 import 'services/download_service.dart';
@@ -82,6 +83,7 @@ void main() {
           },
         ));
     Get.put(T3AgentService());
+    Get.put(AgentMeshService());
     await Get.putAsync(() => DeviceInfoService().init().timeout(
           const Duration(seconds: 10),
           onTimeout: () {

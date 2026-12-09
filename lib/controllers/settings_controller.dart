@@ -11,6 +11,8 @@ import '../core/ui.dart';
 import '../services/hive_service.dart';
 import '../services/app_log_service.dart';
 import '../services/local_image_service.dart';
+import '../services/agent_mesh_service.dart';
+import '../models/agent_mesh_host.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import 'package:sd_flutter_android/sd_flutter_android.dart';
 
@@ -61,6 +63,27 @@ class SettingsController extends GetxController {
   final hapticsEnabled = true.obs;
   final appVersion = ''.obs;
 
+  // ─── Agent Mesh ──────────────────────────────────
+
+  final agentMeshHosts = <AgentMeshHost>[].obs;
+  final agentMeshConnected = false.obs;
+  final agentMeshStatus = 'disconnected'.obs;
+
+  /// Pulls the Agent Mesh state from the service into [agentMeshHosts],
+  /// [agentMeshConnected] and [agentMeshStatus]. Called after service
+  /// mutations and on init.
+  void refreshAgentMesh() {
+    final mesh = Get.find<AgentMeshService>();
+    agentMeshHosts.value = mesh.hosts;
+    agentMeshConnected.value = mesh.isConnected.value;
+    agentMeshStatus.value = mesh.status.value;
+  }
+
+  void _bindAgentMesh() {
+    if (!Get.isRegistered<AgentMeshService>()) return;
+    refreshAgentMesh();
+  }
+
   // Persistent text controllers for settings fields
   final openaiKeyController = TextEditingController();
   final anthropicKeyController = TextEditingController();
@@ -96,6 +119,7 @@ class SettingsController extends GetxController {
   void onInit() {
     super.onInit();
     _loadSettings();
+    _bindAgentMesh();
     unawaited(_loadAppVersion());
   }
 
@@ -343,6 +367,38 @@ class SettingsController extends GetxController {
   Future<void> setInferenceMode(String mode) async {
     inferenceMode.value = mode;
     await _hive.setSetting(AppConstants.keyInferenceMode, mode);
+  }
+
+  // ─── Agent Mesh ──────────────────────────────────
+
+  Future<void> addAgentMeshHost({required AgentMeshHost host}) async {
+    await Get.find<AgentMeshService>().addHost(host);
+    refreshAgentMesh();
+  }
+
+  Future<void> removeAgentMeshHost(String id) async {
+    await Get.find<AgentMeshService>().removeHost(id);
+    refreshAgentMesh();
+  }
+
+  Future<void> connectAgentMeshHost(String id) async {
+    await Get.find<AgentMeshService>().connect(id);
+    refreshAgentMesh();
+  }
+
+  Future<void> disconnectAgentMesh() async {
+    await Get.find<AgentMeshService>().disconnect();
+    refreshAgentMesh();
+  }
+
+  Future<void> reconnectAgentMesh() async {
+    await Get.find<AgentMeshService>().reconnect();
+    refreshAgentMesh();
+  }
+
+  Future<void> setActiveAgentMesh(String? name) async {
+    await Get.find<AgentMeshService>().setActiveAgent(name);
+    refreshAgentMesh();
   }
 
   Future<void> setCloudProvider(String provider) async {

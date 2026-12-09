@@ -6,6 +6,7 @@ import 'engines/sd_cpp_engine.dart';
 import 'engines/exo_engine.dart';
 import 'engines/t3_code_engine.dart';
 import 'agent_mesh_engine.dart';
+import 'engines/system_ai_engine.dart';
 
 class RuntimeInfo {
   final String id;
@@ -68,6 +69,7 @@ class RuntimeManager {
     ExoEngine.new,
     T3CodeEngine.new,
     AgentMeshEngine.new,
+    SystemAiEngine.new,
   ];
 
   void _registerDefaults() {

@@ -54,6 +54,14 @@ class LocalGpuDevice {
   final double memorySpeedGbps;
   final bool selected;
 
+  /// Readback ("check") memory speed in GB/s — the device -> host half of the
+  /// GPU memory stress test. 0 when no benchmark ran / nothing measured.
+  final double memoryCheckSpeedGbps;
+
+  /// True when the GPU memory stress test failed for this device (allocation
+  /// failure or readback verification mismatch).
+  final bool memoryError;
+
   /// Integrated GPU: it doesn't have its own VRAM — its memory is system
   /// RAM, shown and planned separately from the CPU's share.
   final bool isIntegrated;
@@ -65,6 +73,8 @@ class LocalGpuDevice {
     required this.totalMemoryBytes,
     required this.memorySpeedGbps,
     this.selected = true,
+    this.memoryCheckSpeedGbps = 0,
+    this.memoryError = false,
     this.isIntegrated = false,
   });
 
@@ -75,6 +85,8 @@ class LocalGpuDevice {
         totalMemoryBytes: totalMemoryBytes,
         memorySpeedGbps: memorySpeedGbps,
         selected: selected ?? this.selected,
+        memoryCheckSpeedGbps: memoryCheckSpeedGbps,
+        memoryError: memoryError,
         isIntegrated: isIntegrated,
       );
 }
@@ -297,6 +309,10 @@ class ClusterService extends GetxService {
     final names = LinuxLlamaEngine.gpuNames;
     final speeds =
         benchmark ? LinuxLlamaEngine.gpuMemorySpeeds : <double>[];
+    final checkSpeeds =
+        benchmark ? LinuxLlamaEngine.gpuCheckMemorySpeeds : <double>[];
+    final errored =
+        benchmark ? LinuxLlamaEngine.gpuMemoryErrors : <bool>[];
     final integrated = LinuxLlamaEngine.gpuIntegrated;
     final savedSelection =
         _hive.getSetting<List>(AppConstants.keyClusterGpuSelection);
@@ -311,6 +327,8 @@ class ClusterService extends GetxService {
         freeMemoryBytes: LinuxLlamaEngine.gpuFreeMemoryBytes(i),
         totalMemoryBytes: LinuxLlamaEngine.gpuTotalMemory(i),
         memorySpeedGbps: speeds.length > i ? speeds[i] : 0,
+        memoryCheckSpeedGbps: checkSpeeds.length > i ? checkSpeeds[i] : 0,
+        memoryError: errored.isNotEmpty && errored[i],
         selected: old?.selected ??
             (selectedIndices == null || selectedIndices.contains(i)),
         isIntegrated: i < integrated.length && integrated[i],
@@ -592,7 +610,14 @@ class ClusterService extends GetxService {
 
   Future<void> refreshWorkerStatus() async {
     if (isDesktopBridge) {
-      worker.value = const ClusterWorkerStatus(state: 'stopped');
+      // The desktop RPC worker runs in-process: report its real state so
+      // the mesh/cluster view sees this device's worker as connected.
+      worker.value = ClusterWorkerStatus(
+        state: LinuxLlamaEngine.workerRunning ? 'running' : 'stopped',
+        ramMb: _linuxAvailableRamMb().round(),
+        bandwidth: 4.0,
+        id: 'desktop-${deviceName.hashCode}',
+      );
       return;
     }
     try {

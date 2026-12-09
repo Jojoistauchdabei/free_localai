@@ -398,6 +398,9 @@ class _ClusterViewState extends State<ClusterView> {
                   ' · ${gpu.totalMemoryBytes > 0 ? ((1 - gpu.freeMemoryBytes / gpu.totalMemoryBytes) * 100).round() : 0}% belegt',
                   if (gpu.memorySpeedGbps > 0)
                     '${gpu.memorySpeedGbps.toStringAsFixed(1)} GB/s',
+                  if (gpu.memoryCheckSpeedGbps > 0)
+                    'Check ${gpu.memoryCheckSpeedGbps.toStringAsFixed(1)} GB/s',
+                  if (gpu.memoryError) 'Speicherfehler',
                   if (gpu.isIntegrated) 'nutzt System-RAM',
                 ].join(' · '),
               ),

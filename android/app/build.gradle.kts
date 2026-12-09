@@ -35,7 +35,7 @@ if (file("google-services.json").exists()) {
 
 extensions.configure<ApplicationExtension> {
     namespace = "com.orailnoor.privatelm"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 38
     ndkVersion = flutter.ndkVersion
 
         packaging {
@@ -58,7 +58,7 @@ extensions.configure<ApplicationExtension> {
     defaultConfig {
         applicationId = "com.orailnoor.privatelm"
         minSdk = 28
-        targetSdk = flutter.targetSdkVersion
+        targetSdk = 38
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true
@@ -97,6 +97,9 @@ extensions.configure<ApplicationExtension> {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // Gemini Nano (AICore) access for the System AI inference mode.
+    implementation("com.google.mlkit:genai-prompt:1.0.0-beta5")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
 
 flutter {

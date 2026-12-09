@@ -30,6 +30,9 @@ class ChatBubble extends StatelessWidget {
 
     if (isUser) return _buildUser(context, isDark, visibleContent);
 
+    // Agent command turn: show the executed command + its output.
+    if (message.isCommand) return _buildCommand(context, isDark);
+
     final thoughtParts = splitThoughtTags(_cleanAssistantText(visibleContent));
     final answerContent = thoughtParts.answer.trim();
     return _buildAssistant(context, isDark, thoughtParts, answerContent);
@@ -101,6 +104,67 @@ class ChatBubble extends StatelessWidget {
             ),
           ),
       ]),
+    );
+  }
+
+  // ── Agent command turn: executed command + output ──
+  Widget _buildCommand(BuildContext context, bool isDark) {
+    final muted = Theme.of(context).hintColor;
+    final mono = GoogleFonts.firaCode(fontSize: 12.5);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
+      child: Container(
+        width: double.infinity,
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF0E0E10) : const Color(0xFFF0F0F2),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: isDark
+                ? Colors.white.withValues(alpha: 0.07)
+                : Colors.black.withValues(alpha: 0.06),
+            width: 0.5,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+              child: Row(
+                children: [
+                  Icon(Icons.terminal_rounded, size: 14, color: muted),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      message.content,
+                      style: mono.copyWith(color: muted),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (message.cmdOutput != null &&
+                message.cmdOutput!.trim().isNotEmpty) ...[
+              Container(
+                  height: 0.5,
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.07)
+                      : Colors.black.withValues(alpha: 0.06)),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+                child: Text(
+                  message.cmdOutput!,
+                  style: mono.copyWith(color: muted.withValues(alpha: 0.85)),
+                  maxLines: 6,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 

@@ -12,6 +12,7 @@ import '../controllers/model_controller.dart';
 import '../controllers/home_controller.dart';
 import '../services/cluster_service.dart';
 import '../services/inference_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/local_image_service.dart';
 import '../services/hive_service.dart';
 import '../services/t3_agent_service.dart';
@@ -251,6 +252,19 @@ class ChatView extends GetView<ChatController> {
         name: host == null ? 'Agent Mesh' : host.host,
         meta: meta,
         dot: mesh.isConnected.value ? green : orange,
+        canUnload: false,
+      );
+    }
+    if (settings.inferenceMode.value == 'system') {
+      final systemAi = Get.find<SystemAiService>();
+      final availability = systemAi.availability.value;
+      final ready = availability?.available == true;
+      return (
+        name: systemAi.platformEngineName,
+        meta: ready
+            ? 'On-device · Ready'
+            : 'On-device · ${availability?.reason ?? 'checking…'}',
+        dot: ready ? green : orange,
         canUnload: false,
       );
     }
@@ -852,6 +866,7 @@ class ChatView extends GetView<ChatController> {
                     final s = Get.find<SettingsController>();
                     final inf = Get.find<InferenceService>();
                     final isCloud = s.inferenceMode.value == 'cloud';
+                    final isSystem = s.inferenceMode.value == 'system';
                     // LiteRT vision models or GGUF models with a vision
                     // projector can take photos.
                     final isLocalVision = s.inferenceMode.value == 'local' &&
@@ -861,9 +876,12 @@ class ChatView extends GetView<ChatController> {
                         (isLocalVision &&
                             inf.loadedModelRuntime.value == 'litert');
                     // Any local text model can read documents: their text is
-                    // extracted and inlined into the prompt.
-                    final isLocalText = s.inferenceMode.value == 'local' &&
-                        inf.isModelLoaded.value;
+                    // extracted and inlined into the prompt. System AI is
+                    // text-only for now but can read documents the same way.
+                    final isLocalText =
+                        (s.inferenceMode.value == 'local' &&
+                                inf.isModelLoaded.value) ||
+                            isSystem;
                     if (!isCloud && !isLocalText) {
                       return const SizedBox.shrink();
                     }

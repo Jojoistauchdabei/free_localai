@@ -5,6 +5,7 @@ import '../core/constants.dart';
 import '../core/ui.dart';
 import '../widgets/home_empty_state.dart' show providerLabel;
 import '../services/inference_service.dart';
+import '../services/system_ai_service.dart';
 import '../services/hive_service.dart';
 import '../services/local_image_service.dart';
 import '../services/update_service.dart';
@@ -15,6 +16,7 @@ import '../services/cluster_service.dart';
 import '../services/agent_mesh_service.dart';
 import '../models/agent_mesh_host.dart';
 import 'cluster_view.dart';
+import 'resources_view.dart';
 import 'log_view.dart';
 import 'debug_dashboard_view.dart';
 import '../core/haptics.dart';
@@ -68,6 +70,7 @@ class SettingsView extends GetView<SettingsController> {
                   'local' => 'Local',
                   't3code' => 'T3 Code',
                   'agentmesh' => 'Agent Mesh',
+                  'system' => 'System AI',
                   _ => 'Cloud',
                 },
                 builder: (ctx) => _buildInferenceGroup(ctx),
@@ -128,9 +131,17 @@ class SettingsView extends GetView<SettingsController> {
                         ClusterRole.worker => 'Worker',
                         ClusterRole.off => 'Off',
                       },
-                      style: AppTokens.of(context).caption.copyWith(fontSize: 14)),
+                      style:
+                          AppTokens.of(context).caption.copyWith(fontSize: 14)),
                   chevron: true,
                   onTap: () => Get.to(() => const ClusterView()),
+                ),
+              if (Get.isRegistered<ClusterService>())
+                AppRow(
+                  icon: Icons.memory_rounded,
+                  title: 'Ressourcen',
+                  chevron: true,
+                  onTap: () => Get.to(() => const ResourcesView()),
                 ),
             ]),
             const SectionHeader('About'),
@@ -236,48 +247,79 @@ class SettingsView extends GetView<SettingsController> {
   }
 
   Widget _buildInferenceGroup(BuildContext context) {
-    return AppGroup(dividerIndent: 60, children: [
-      AppRow(
-        icon: Icons.phone_iphone_rounded,
-        title: 'Local (on-device)',
-        subtitle: _localSubtitle(),
-        selected: controller.inferenceMode.value == 'local',
-        onTap: () => controller.setInferenceMode('local'),
-      ),
-      AppRow(
-                  icon: Icons.cloud_outlined,
-                  title: 'Cloud API',
-                  subtitle: providerLabel(controller),
-                  selected: controller.inferenceMode.value == 'cloud',
-                  onTap: () => controller.setInferenceMode('cloud'),
-                ),
-                AppRow(
-                  icon: Icons.terminal_rounded,
-                  title: 'T3 Code',
-                  subtitle: _t3CodeSubtitle(),
-                  selected: controller.inferenceMode.value == 't3code',
-                  onTap: () => controller.setInferenceMode('t3code'),
-                ),
-                AppRow(
-                  icon: Icons.link_rounded,
-                  title: 'Agent Mesh',
-                  subtitle: Obx(() {
-                    final mesh = Get.find<AgentMeshService>();
-                    final host = mesh.currentHost;
-                    if (mesh.isConnected.value) {
-                      return host == null
-                          ? 'Connected'
-                          : 'Connected · ${host.host}:${host.port}';
-                    }
-                    return mesh.status.value == 'connecting'
-                        ? 'Connecting…'
-                        : 'No host connected';
-                  }),
-                  chevron: true,
-                  onTap: () => _showAgentMeshSheet(context),
-                ),
-              ]);
-      }
+    return Obx(() => AppGroup(dividerIndent: 60, children: [
+          AppRow(
+            icon: Icons.phone_iphone_rounded,
+            title: 'Local (on-device)',
+            subtitle: _localSubtitle(),
+            selected: controller.inferenceMode.value == 'local',
+            onTap: () => controller.setInferenceMode('local'),
+          ),
+          AppRow(
+            icon: Icons.cloud_outlined,
+            title: 'Cloud API',
+            subtitle: providerLabel(controller),
+            selected: controller.inferenceMode.value == 'cloud',
+            onTap: () => controller.setInferenceMode('cloud'),
+          ),
+          AppRow(
+            icon: Icons.auto_awesome_rounded,
+            title: 'System AI (built-in)',
+            subtitle: _systemAiSubtitle(),
+            selected: controller.inferenceMode.value == 'system',
+            onTap: () {
+              controller.setInferenceMode('system');
+              // Downloads Gemini Nano when Android reports it as downloadable.
+              Get.find<SystemAiService>().prepare();
+            },
+          ),
+          AppRow(
+            icon: Icons.terminal_rounded,
+            title: 'T3 Code',
+            subtitle: _t3CodeSubtitle(),
+            selected: controller.inferenceMode.value == 't3code',
+            onTap: () => controller.setInferenceMode('t3code'),
+          ),
+          AppRow(
+            icon: Icons.link_rounded,
+            title: 'Agent Mesh',
+            subtitle: _agentMeshSubtitle(),
+            chevron: true,
+            onTap: () => _showAgentMeshSheet(context),
+          ),
+        ]));
+  }
+
+  String _agentMeshSubtitle() {
+    if (!Get.isRegistered<AgentMeshService>()) return 'Not available';
+    final mesh = Get.find<AgentMeshService>();
+    final host = mesh.currentHost;
+    if (mesh.isConnected.value) {
+      return host == null ? 'Connected' : 'Connected · ${host.host}:${host.port}';
+    }
+    return mesh.status.value == 'connecting'
+        ? 'Connecting…'
+        : 'No host connected';
+  }
+
+  String _systemAiSubtitle() {
+    if (!Get.isRegistered<SystemAiService>()) return 'Not available';
+    final service = Get.find<SystemAiService>();
+    if (service.isGenerating.value) return 'Generating…';
+    final availability = service.availability.value;
+    if (availability == null) return 'Checking availability…';
+    final progress = service.downloadProgress.value;
+    if (availability.downloadable && progress > 0) {
+      return 'Downloading ${service.platformEngineName} · '
+          '${(progress * 100).round()}%';
+    }
+    if (availability.downloadable && service.downloadBytes.value > 0) {
+      final mb = service.downloadBytes.value / (1024 * 1024);
+      return 'Downloading ${service.platformEngineName} · '
+          '${mb.toStringAsFixed(0)} MB';
+    }
+    return availability.label;
+  }
 
   void _showAgentMeshSheet(BuildContext context) {
     Haptics.selectionClick();
@@ -697,7 +739,43 @@ class SettingsView extends GetView<SettingsController> {
     ]);
   }
 
+  double _safeStepIndex(List<int> steps, int safe) {
+    var index = 0;
+    for (var i = 0; i < steps.length; i++) {
+      if (steps[i] <= safe) index = i;
+    }
+    return index.toDouble();
+  }
+
+  double _contextSafeIndex(List<int> steps) =>
+      _safeStepIndex(steps, Get.find<DeviceInfoService>().maxSafeContextSize);
+
   Widget _buildModelParametersGroup(BuildContext context) {
+    final inference = Get.find<InferenceService>();
+    final savedRuntime = Get.find<HiveService>()
+            .getSetting<String>(AppConstants.keyLocalModelRuntime) ??
+        '';
+    final isLiteRtActive = (inference.isModelLoaded.value &&
+            inference.loadedModelRuntime.value == 'litert') ||
+        (!inference.isModelLoaded.value &&
+            savedRuntime.toLowerCase() == 'litert');
+    final tokenSteps = AppConstants.maxTokensSteps(liteRt: isLiteRtActive);
+    final tokenSnapped = AppConstants.closestContextSize(
+      controller.maxTokens.value,
+      liteRt: isLiteRtActive,
+    );
+    final tokenIndex = tokenSteps.indexOf(tokenSnapped).toDouble();
+    final tokenSafeIndex = _safeStepIndex(
+      tokenSteps,
+      Get.find<DeviceInfoService>().maxSafeTokens,
+    );
+
+    if (tokenSnapped != controller.maxTokens.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        controller.setMaxTokens(tokenSnapped);
+      });
+    }
+
     return AppGroup(children: [
       _modelParameterSlider(
         context,
@@ -713,48 +791,77 @@ class SettingsView extends GetView<SettingsController> {
       _modelParameterSlider(
         context,
         label: 'Max tokens',
-        value: controller.maxTokens.value.toDouble(),
-        min: 64,
-        max: 4096,
-        divisions: 63,
-        safeMax: Get.find<DeviceInfoService>().maxSafeTokens.toDouble(),
-        onChanged: (v) => controller.setMaxTokens(v.toInt()),
-        displayValue: controller.maxTokens.value.toString(),
-        warning: 'Your phone may crash with this value!',
+        value: tokenIndex,
+        min: 0,
+        max: (tokenSteps.length - 1).toDouble(),
+        divisions: tokenSteps.length - 1,
+        safeMax: tokenSafeIndex,
+        onChanged: (v) => controller.setMaxTokens(
+            tokenSteps[v.round().clamp(0, tokenSteps.length - 1)]),
+        displayValue: AppConstants.formatContextTokens(tokenSnapped),
+        recommendedLabel: AppConstants.formatContextTokens(
+            tokenSteps[tokenSafeIndex.round()]),
+        warning: isLiteRtActive
+            ? 'Context capped at 4096 to prevent driver memory crash for LiteRT models.'
+            : 'Context this large will eat all your RAM!',
+        below: [
+          Align(
+            alignment: Alignment.centerRight,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: PillButton(
+                label: 'Reset to default',
+                onPressed: () =>
+                    controller.setMaxTokens(AppConstants.defaultMaxTokens),
+              ),
+            ),
+          ),
+        ],
       ),
       (() {
-        final inference = Get.find<InferenceService>();
-        final savedRuntime = Get.find<HiveService>()
-                .getSetting<String>(AppConstants.keyLocalModelRuntime) ??
-            '';
-        final isLiteRtActive = (inference.isModelLoaded.value &&
-                inference.loadedModelRuntime.value == 'litert') ||
-            (!inference.isModelLoaded.value &&
-                savedRuntime.toLowerCase() == 'litert');
-        final maxContext = isLiteRtActive ? 4096.0 : 8192.0;
-        final divisions = isLiteRtActive ? 7 : 15;
-        final currentValue =
-            controller.contextSize.value.toDouble().clamp(512.0, maxContext);
+        final steps = AppConstants.contextSizeSteps(liteRt: isLiteRtActive);
+        final snapped = AppConstants.closestContextSize(
+          controller.contextSize.value,
+          liteRt: isLiteRtActive,
+        );
+        final index = steps.indexOf(snapped).toDouble();
+        final safeIndex = _contextSafeIndex(steps);
 
-        if (currentValue != controller.contextSize.value.toDouble()) {
+        if (snapped != controller.contextSize.value) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            controller.setContextSize(currentValue.toInt());
+            controller.setContextSize(snapped);
           });
         }
 
         return _modelParameterSlider(
           context,
           label: 'Context size',
-          value: currentValue,
-          min: 512,
-          max: maxContext,
-          divisions: divisions,
-          safeMax: Get.find<DeviceInfoService>().maxSafeContextSize.toDouble(),
-          onChanged: (v) => controller.setContextSize(v.toInt()),
-          displayValue: currentValue.toInt().toString(),
+          value: index,
+          min: 0,
+          max: (steps.length - 1).toDouble(),
+          divisions: steps.length - 1,
+          safeMax: safeIndex,
+          recommendedLabel:
+              AppConstants.formatContextTokens(steps[safeIndex.round()]),
+          onChanged: (v) => controller
+              .setContextSize(steps[v.round().clamp(0, steps.length - 1)]),
+          displayValue: AppConstants.formatContextTokens(snapped),
           warning: isLiteRtActive
               ? 'Context capped at 4096 to prevent driver memory crash for LiteRT models.'
               : 'Context this large will eat all your RAM!',
+          below: [
+            Align(
+              alignment: Alignment.centerRight,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: PillButton(
+                  label: 'Reset to default',
+                  onPressed: () =>
+                      controller.setContextSize(AppConstants.defaultContextSize),
+                ),
+              ),
+            ),
+          ],
         );
       })(),
     ]);
@@ -771,6 +878,8 @@ class SettingsView extends GetView<SettingsController> {
     required ValueChanged<double> onChanged,
     required String warning,
     String? displayValue,
+    String? recommendedLabel,
+    final List<Widget>? below,
   }) {
     final t = AppTokens.of(context);
     final isOver = value > safeMax;
@@ -789,7 +898,7 @@ class SettingsView extends GetView<SettingsController> {
       divisions: divisions,
       color: warnColor,
       caption: safeMax < max
-          ? 'Recommended max: ${safeMax.toInt() > 0 ? safeMax.toInt().toString() : safeMax.toStringAsFixed(1)}'
+          ? 'Recommended max: ${recommendedLabel ?? (safeMax.toInt() > 0 ? safeMax.toInt().toString() : safeMax.toStringAsFixed(1))}'
           : null,
       onChanged: (v) {
         if (v > safeMax && value <= safeMax) {
@@ -800,12 +909,13 @@ class SettingsView extends GetView<SettingsController> {
         }
         onChanged(v);
       },
-      below: [
-        if (isOver)
-          AppNotice(warning,
-              icon: Icons.warning_amber_rounded, color: warnColor),
-      ],
-    );
+      below: below ??
+          [
+            if (isOver)
+              AppNotice(warning,
+                  icon: Icons.warning_amber_rounded, color: warnColor),
+          ],
+        );
   }
 
   Widget _buildImageGenerationGroup(BuildContext context) {
@@ -985,7 +1095,8 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
           tone: ToastTone.error);
       return;
     }
-    await Get.find<SettingsController>().addAgentMeshHost(AgentMeshHost(
+    await Get.find<SettingsController>().addAgentMeshHost(
+        host: AgentMeshHost(
           id: '',
           host: host,
           port: int.tryParse(_portController.text.trim()) ?? 22,
@@ -1017,7 +1128,7 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
     final controller = Get.find<SettingsController>();
     return Obx(() {
       final mesh = Get.find<AgentMeshService>();
-      final hosts = controller.agentMeshHosts.value;
+      final hosts = controller.agentMeshHosts.toList();
       final currentId = mesh.currentHostId.value;
       final connected = controller.agentMeshConnected.value;
       final host = mesh.currentHost;

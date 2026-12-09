@@ -84,6 +84,21 @@ void main() {
         memorySpeedGbps: 400,
       );
       expect(dgpu.isIntegrated, isFalse);
+
+      // A device whose memory failed the stress test reports no speed and the
+      // error flag instead.
+      const broken = LocalGpuDevice(
+        index: 1,
+        name: 'Broken VRAM',
+        freeMemoryBytes: 0,
+        totalMemoryBytes: 8 << 30,
+        memorySpeedGbps: 0,
+        memoryError: true,
+      );
+      expect(broken.memoryError, isTrue);
+      expect(broken.memoryCheckSpeedGbps, 0);
+      expect(broken.copyWith(selected: false).memoryError, isTrue);
+      expect(broken.copyWith(selected: false).memoryCheckSpeedGbps, 0);
     });
   });
 }

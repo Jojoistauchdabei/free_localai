@@ -48,7 +48,8 @@ void main() {
     mesh = AgentMeshService(sshConnector: (host) async => fake);
     Get.put(mesh);
     await mesh.addHost(
-      AgentMeshHost(id: 'host-1', host: 'vm.lan', port: 22, user: 'root'),
+      host:
+          AgentMeshHost(id: 'host-1', host: 'vm.lan', port: 22, user: 'root'),
     );
     await mesh.connect('host-1');
   });

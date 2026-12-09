@@ -60,10 +60,21 @@ jobs:
       - name: Install Android NDK and shader compiler
         run: |
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" \
+          sdkmanager "platforms;android-38.0-beta1" "build-tools;36.0.0" \
             "ndk;27.0.12077973" "cmake;3.22.1"
           sudo apt-get update
           sudo apt-get install -y glslc
+
+      # AGP resolves compileSdk 38 to the Android 18 platform package
+      # (version 38.0). The beta ships under the id "platforms;android-38.0-beta1",
+      # so relocate it to the expected folder and fix the package metadata.
+      - name: Align Android 18 beta platform with AGP naming
+        run: |
+          if [ -d "$ANDROID_HOME/platforms/android-38.0-beta1" ]; then
+            mv "$ANDROID_HOME/platforms/android-38.0-beta1" "$ANDROID_HOME/platforms/android-38.0"
+            sed -i 's#platforms;android-38.0-beta1#platforms;android-38.0#' "$ANDROID_HOME/platforms/android-38.0/package.xml"
+            printf '%s\n' 'Pkg.Desc=Android SDK Platform 38.0' 'Pkg.UserSrc=false' 'Platform.Version=38.0' 'Platform.CodeName=' 'Pkg.Revision=1' 'AndroidVersion.ApiLevel=38' 'AndroidVersion.CodeName=' 'AndroidVersion.ExtensionLevel=25' 'AndroidVersion.IsBaseSdk=true' 'AndroidVersion.PreviewSdkInt=0' 'AndroidVersion.BetaVersion=0' 'Layoutlib.Api=15' 'Layoutlib.Revision=1' 'Platform.MinToolsRev=22' > "$ANDROID_HOME/platforms/android-38.0/source.properties"
+          fi
 
       - name: Build Android packages
         env:

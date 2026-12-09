@@ -1,8 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' as math;
 
-import 'package:get/Get.dart';
+import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
 
@@ -168,10 +167,8 @@ class T3AgentService extends GetxService {
   }
 
   void _scheduleReconnect() {
-    final delay = math.min(
-      _maxReconnectDelay,
-      _minReconnectDelay * (_reconnectAttempts + 1),
-    );
+    final backoff = _minReconnectDelay * (_reconnectAttempts + 1);
+    final delay = backoff > _maxReconnectDelay ? _maxReconnectDelay : backoff;
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
       if (!isConnected.value) unawaited(reconnect());
@@ -277,6 +274,17 @@ class T3AgentService extends GetxService {
     required String threadId,
     int? afterSequence,
     void Function(String token)? onToken,
+  }) =>
+      _subscribeSession(
+        threadId: threadId,
+        afterSequence: afterSequence,
+        onToken: onToken,
+      ).stream;
+
+  _StreamSession _subscribeSession({
+    required String threadId,
+    int? afterSequence,
+    void Function(String token)? onToken,
   }) {
     final session = _StreamSession(threadId: threadId, onToken: onToken);
     _sessions.add(session);
@@ -285,7 +293,7 @@ class T3AgentService extends GetxService {
       input['afterSequence'] = afterSequence;
     }
     _rpc!.requestStream('orchestration.subscribeThread', input);
-    return session.stream;
+    return session;
   }
 
   /// Sends [text] as a `message.dispatch` on the current thread and returns the
@@ -294,8 +302,8 @@ class T3AgentService extends GetxService {
       {required String text, void Function(String token)? onToken}) async {
     await connect();
     final threadId = await openThread();
-    final session =
-        subscribe(threadId: threadId, afterSequence: cachedSequence, onToken: onToken);
+    final session = _subscribeSession(
+        threadId: threadId, afterSequence: cachedSequence, onToken: onToken);
     try {
       await _rpc!.request('orchestration.dispatchCommand',
           _dispatchPayload(threadId: threadId, text: text));
@@ -424,22 +432,22 @@ class _StreamSession {
   final String threadId;
   final void Function(String)? _onToken;
   final _text = StringBuffer();
-  final _controller;
+  late final StreamController<String> _controller;
   final done = Completer<String>();
 
-  Stream<String> get stream => _controller!.stream;
+  Stream<String> get stream => _controller.stream;
 
   void emit(String delta) {
     _text.write(delta);
     _onToken?.call(delta);
-    if (!_controller!.isClosed) _controller!.add(delta);
+    if (!_controller.isClosed) _controller.add(delta);
   }
 
   void complete({String? text}) {
     if (done.isCompleted) return;
     final finalText = text != null && text.isNotEmpty ? text : _text.toString();
     done.complete(finalText);
-    if (!_controller!.isClosed) _controller!.close();
+    if (!_controller.isClosed) _controller.close();
   }
 }
 

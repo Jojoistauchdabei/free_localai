@@ -372,7 +372,7 @@ class SettingsController extends GetxController {
   // ─── Agent Mesh ──────────────────────────────────
 
   Future<void> addAgentMeshHost({required AgentMeshHost host}) async {
-    await Get.find<AgentMeshService>().addHost(host);
+    await Get.find<AgentMeshService>().addHost(host: host);
     refreshAgentMesh();
   }
 

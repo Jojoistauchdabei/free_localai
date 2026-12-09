@@ -85,7 +85,7 @@ class _ResourcesViewState extends State<ResourcesView> {
         uptimeMs: base.uptimeMs,
         platform: base.platform,
         cpu: base.cpu,
-        ram: cpu == null
+        ram: cpu == null || cpu.totalMemoryBytes <= 0
             ? base.ram
             : RamMetrics(
                 totalMb: cpu.totalMemoryBytes ~/ (1024 * 1024),
@@ -288,7 +288,9 @@ class _ResourcesViewState extends State<ResourcesView> {
       ],
       if (n.disks.isNotEmpty) ...[
         const SizedBox(height: 6),
-        for (final d in n.disks.take(6))
+        for (final d in (n.disks.toList()
+              ..sort((a, b) => b.totalMb.compareTo(a.totalMb)))
+            .take(6))
           Text('${d.kind} ${d.mount}: ${_gb(d.freeMb)} frei / ${_gb(d.totalMb)}',
               style: TextStyle(color: t.muted, fontSize: 12)),
       ],

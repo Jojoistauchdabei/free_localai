@@ -3,6 +3,9 @@
 
     <!-- Permissions for AI Chat -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android 17+: all LAN traffic (mesh, cluster worker, shared storage,
+         local servers) is gated behind this runtime permission. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- LAN model share: receive UDP discovery broadcasts -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />

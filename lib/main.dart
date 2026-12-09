@@ -185,6 +185,25 @@ void main() {
     // Keep last model as a quick-load option, but do not auto-load on startup.
     _validateLastModel();
 
+    // Debug hook: SYSTEM_AI_AUTO_PREPARE=true starts the Gemini Nano download
+    // on launch (used for automated device runs).
+    if (const bool.fromEnvironment('SYSTEM_AI_AUTO_PREPARE')) {
+      unawaited(() async {
+        try {
+          final service = Get.find<SystemAiService>();
+          final availability = await service.prepare();
+          appLog.info('[SystemAi] auto prepare → ${availability.label}');
+          if (availability.available) {
+            final reply = await service.generate(
+                prompt: 'Sag Hallo in einem kurzen Satz.');
+            appLog.info('[SystemAi] smoke test → $reply');
+          }
+        } catch (e) {
+          appLog.error('[SystemAi] auto prepare failed', details: e);
+        }
+      }());
+    }
+
     runApp(const PrivateLMApp());
     unawaited(_debugAutoScreenshot());
 

@@ -6,8 +6,10 @@ import android.app.DownloadManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import android.util.Log
@@ -39,6 +41,25 @@ class MainActivity : FlutterActivity() {
     private val monitoredInAppDownloads = ConcurrentHashMap.newKeySet<Long>()
     private var multicastLock: WifiManager.MulticastLock? = null
     private var systemAiChannel: SystemAiChannel? = null
+    private val localNetworkRequestCode = 4209
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requestLocalNetworkPermission()
+    }
+
+    /**
+     * Android 17 (API 37) gates all LAN traffic behind a runtime permission.
+     * Without it, NsdManager registration and multicast in the cluster worker
+     * process die with "Missing local network permission".
+     */
+    private fun requestLocalNetworkPermission() {
+        if (Build.VERSION.SDK_INT < 37) return
+        val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+        if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(permission), localNetworkRequestCode)
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)

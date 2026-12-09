@@ -30,7 +30,10 @@ class MetricsCollector {
     int Function()? nowMs,
   }) : _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
 
-  static bool get _isLinux => !kIsWeb && Platform.isLinux;
+  /// Android is Linux under the hood and exposes the same `/proc` data, but
+  /// `dart:io` reports it as its own operating system.
+  static bool get _hasProcFs =>
+      !kIsWeb && (Platform.isLinux || Platform.isAndroid);
 
   String get _platform {
     if (kIsWeb) return 'web';
@@ -76,7 +79,7 @@ class MetricsCollector {
     double? load1;
     double? temp;
 
-    if (_isLinux) {
+    if (_hasProcFs) {
       // model name from /proc/cpuinfo
       try {
         final cpuinfo = await File('/proc/cpuinfo').readAsString();
@@ -159,7 +162,7 @@ class MetricsCollector {
       }
     } catch (_) {}
 
-    if (_isLinux) {
+    if (_hasProcFs) {
       try {
         final info = parseMeminfo(await File('/proc/meminfo').readAsString());
         return (totalMb: info.totalMb, freeMb: info.effectiveFreeMb);
@@ -249,7 +252,7 @@ class MetricsCollector {
   }
 
   Future<int?> _uptimeMs() async {
-    if (_isLinux) {
+    if (_hasProcFs) {
       try {
         return parseUptimeMs(await File('/proc/uptime').readAsString());
       } catch (_) {}

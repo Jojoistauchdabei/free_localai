@@ -4,7 +4,11 @@ import android.util.Log
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
 import com.google.mlkit.genai.prompt.Generation
+import com.google.mlkit.genai.prompt.GenerationConfig
 import com.google.mlkit.genai.prompt.GenerativeModel
+import com.google.mlkit.genai.prompt.ModelConfig
+import com.google.mlkit.genai.prompt.ModelReleaseStage
+import com.google.mlkit.genai.prompt.ModelPreference
 import com.google.mlkit.genai.prompt.TextPart
 import com.google.mlkit.genai.prompt.generateContentRequest
 import io.flutter.plugin.common.BinaryMessenger
@@ -49,7 +53,53 @@ class SystemAiChannel(messenger: BinaryMessenger) :
     }
 
     private fun model(): GenerativeModel =
-        model ?: Generation.getClient().also { model = it }
+        model ?: Generation.getClient(defaultGenerationConfig()).also { model = it }
+
+    private data class ModelChoice(val label: String, val config: GenerationConfig)
+
+    /**
+     * The AICore feature that backs a [ModelConfig] differs per device and per
+     * ML Kit version, and unprovisioned features make checkStatus() throw
+     * GenAiException 606-FEATURE_NOT_FOUND instead of returning UNAVAILABLE
+     * (see googlesamples/mlkit#1062). Try the variants in order and keep the
+     * first one the device actually knows about.
+     */
+    private fun modelChoices(): List<ModelChoice> = listOf(
+        ModelChoice(
+            "preview+full",
+            generationConfig(ModelReleaseStage.PREVIEW, ModelPreference.FULL),
+        ),
+        ModelChoice(
+            "preview+fast",
+            generationConfig(ModelReleaseStage.PREVIEW, ModelPreference.FAST),
+        ),
+        ModelChoice(
+            "stable+full",
+            generationConfig(ModelReleaseStage.STABLE, ModelPreference.FULL),
+        ),
+        ModelChoice(
+            "stable+fast",
+            generationConfig(ModelReleaseStage.STABLE, ModelPreference.FAST),
+        ),
+    )
+
+    private fun generationConfig(releaseStage: Int, preference: Int): GenerationConfig {
+        val modelConfig = ModelConfig.builder().apply {
+            this.releaseStage = releaseStage
+            this.preference = preference
+        }.build()
+        return GenerationConfig.builder().apply {
+            this.modelConfig = modelConfig
+        }.build()
+    }
+
+    private fun defaultGenerationConfig(): GenerationConfig =
+        generationConfig(ModelReleaseStage.STABLE, ModelPreference.FULL)
+
+    private fun replaceModel(client: GenerativeModel) {
+        runCatching { model?.close() }
+        model = client
+    }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
@@ -71,26 +121,74 @@ class SystemAiChannel(messenger: BinaryMessenger) :
 
     private fun availability(result: MethodChannel.Result) {
         scope.launch {
-            var payload: Map<String, Any?>
-            try {
-                val status = model().checkStatus()
-                payload = mapOf(
-                    "available" to (status == FeatureStatus.AVAILABLE),
-                    "downloadable" to (status == FeatureStatus.DOWNLOADABLE),
-                    "engineName" to "Gemini Nano",
-                    "status" to statusName(status),
-                    "reason" to statusReason(status),
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "Gemini Nano availability check failed", e)
-                payload = mapOf(
-                    "available" to false,
-                    "downloadable" to false,
-                    "engineName" to "Gemini Nano",
-                    "status" to "error",
-                    "reason" to (e.message ?: e.toString()),
-                )
+            var availableStatus: Int? = null
+            var availableLabel: String? = null
+            var downloadableModel: GenerativeModel? = null
+            var downloadableLabel: String? = null
+            var downloadableStatus: Int? = null
+            var lastStatus: Int? = null
+            var lastLabel: String? = null
+            var error: String? = null
+            for (choice in modelChoices()) {
+                val client = Generation.getClient(choice.config)
+                try {
+                    val current = client.checkStatus()
+                    Log.i(TAG, "checkStatus(${choice.label}) = $current")
+                    when (current) {
+                        FeatureStatus.AVAILABLE -> {
+                            availableStatus = current
+                            availableLabel = choice.label
+                            replaceModel(client)
+                            break
+                        }
+                        FeatureStatus.DOWNLOADABLE, FeatureStatus.DOWNLOADING -> {
+                            if (downloadableModel == null) {
+                                downloadableModel = client
+                                downloadableLabel = choice.label
+                                downloadableStatus = current
+                            } else {
+                                runCatching { client.close() }
+                            }
+                            lastStatus = current
+                            lastLabel = choice.label
+                        }
+                        else -> {
+                            lastStatus = current
+                            lastLabel = choice.label
+                            runCatching { client.close() }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "checkStatus(${choice.label}) failed", e)
+                    error = e.message ?: e.toString()
+                    runCatching { client.close() }
+                }
             }
+            val status: Int?
+            val label: String?
+            if (availableStatus != null) {
+                status = availableStatus
+                label = availableLabel
+            } else if (downloadableModel != null) {
+                replaceModel(downloadableModel)
+                status = downloadableStatus
+                label = downloadableLabel
+            } else {
+                // Nothing usable: keep a default client so generate() and
+                // download() still surface the platform's own error.
+                replaceModel(Generation.getClient(defaultGenerationConfig()))
+                status = lastStatus
+                label = lastLabel
+            }
+            val payload = mapOf(
+                "available" to (status == FeatureStatus.AVAILABLE),
+                "downloadable" to (status == FeatureStatus.DOWNLOADABLE),
+                "engineName" to "Gemini Nano",
+                "status" to (status?.let { statusName(it) } ?: "error"),
+                "reason" to (status?.let { statusReason(it) } ?: error
+                    ?: "Gemini Nano is not available"),
+                "modelConfig" to label,
+            )
             result.success(payload)
         }
     }

@@ -298,6 +298,7 @@ class SystemAiChannel(messenger: BinaryMessenger) :
                         channel.invokeMethod("onToken", text)
                     }
                 }
+                Log.i(TAG, "Gemini Nano replied (${fullResponse.length} chars)")
                 result.success(fullResponse.toString())
             } catch (e: CancellationException) {
                 // The user stopped the generation: hand back what was produced.

@@ -1,4 +1,4 @@
-import 'package:get/Get.dart';
+import 'package:get/get.dart';
 
 import 'runtime_engine.dart';
 import '../agent_mesh_service.dart';

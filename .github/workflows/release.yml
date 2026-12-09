@@ -71,9 +71,9 @@ jobs:
       - name: Align Android 18 beta platform with AGP naming
         run: |
           if [ -d "$ANDROID_HOME/platforms/android-38.0-beta1" ]; then
-            mv "$ANDROID_HOME/platforms/android-38.0-beta1" "$ANDROID_HOME/platforms/android/38.0"
-            sed -i 's#platforms;android-38.0-beta1#platforms;android-38.0#' "$ANDROID_HOME/platforms/android/38.0/package.xml"
-            printf '%s\n' 'Pkg.Desc=Android SDK Platform 38.0' 'Pkg.UserSrc=false' 'Platform.Version=38.0' 'Platform.CodeName=' 'Pkg.Revision=1' 'AndroidVersion.ApiLevel=38' 'AndroidVersion.CodeName=' 'AndroidVersion.ExtensionLevel=25' 'AndroidVersion.IsBaseSdk=true' 'AndroidVersion.PreviewSdkInt=0' 'AndroidVersion.BetaVersion=0' 'Layoutlib.Api=15' 'Layoutlib.Revision=1' 'Platform.MinToolsRev=22' > "$ANDROID_HOME/platforms/android/38.0/source.properties"
+            mv "$ANDROID_HOME/platforms/android-38.0-beta1" "$ANDROID_HOME/platforms/android-38.0"
+            sed -i 's#platforms;android-38.0-beta1#platforms;android-38.0#' "$ANDROID_HOME/platforms/android-38.0/package.xml"
+            printf '%s\n' 'Pkg.Desc=Android SDK Platform 38.0' 'Pkg.UserSrc=false' 'Platform.Version=38.0' 'Platform.CodeName=' 'Pkg.Revision=1' 'AndroidVersion.ApiLevel=38' 'AndroidVersion.CodeName=' 'AndroidVersion.ExtensionLevel=25' 'AndroidVersion.IsBaseSdk=true' 'AndroidVersion.PreviewSdkInt=0' 'AndroidVersion.BetaVersion=0' 'Layoutlib.Api=15' 'Layoutlib.Revision=1' 'Platform.MinToolsRev=22' > "$ANDROID_HOME/platforms/android-38.0/source.properties"
           fi
 
       - name: Build Android packages

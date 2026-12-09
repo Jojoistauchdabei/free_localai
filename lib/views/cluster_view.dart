@@ -212,6 +212,8 @@ class _ClusterViewState extends State<ClusterView> {
               if (node.latencyMs != null) '${node.latencyMs} ms',
               _linkLabel(node.linkType),
               if (node.modelLoaded) 'hosts model',
+              if (node.systemModels.isNotEmpty)
+                'offers ${node.systemModels.join(' + ')}',
               if (node.id != mesh.nodeId && node.rpcEndpoint != null)
                 node.rpcEndpoint!,
             ].join(' · '),

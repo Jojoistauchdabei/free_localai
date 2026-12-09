@@ -50,6 +50,7 @@ import 'cluster_service.dart';
 import 'hive_service.dart';
 import 'inference_service.dart';
 import 'mesh/mesh_logic.dart';
+import 'system_ai_service.dart';
 import '../models/node_metrics.dart';
 import '../models/cluster_task.dart';
 import '../models/resource_lock.dart';
@@ -464,6 +465,7 @@ class MeshClusterService extends GetxService {
               inference.loadedModelName.value.isEmpty
           ? null
           : inference.loadedModelName.value,
+      systemModels: _localSystemModels(),
       state: NodeState.online,
       linkType: localLink.value,
       sinceMs: _sinceMs(),
@@ -702,6 +704,10 @@ class MeshClusterService extends GetxService {
         if (info['modelLoaded'] == true) node.modelLoaded = true;
         if (info['modelName'] is String) node.modelName = info['modelName'];
         if (info['modelPath'] is String) node.modelPath = info['modelPath'];
+        final systemAi = info['systemAi'];
+        if (systemAi is Map && systemAi['models'] is List) {
+          node.systemModels = [for (final m in systemAi['models'] as List) '$m'];
+        }
         _rememberAnnounced(
             (info['id'] as String?) ?? node.id,
             (info['name'] as String?) ?? node.name,
@@ -1243,10 +1249,32 @@ class MeshClusterService extends GetxService {
       'modelPath': _modelPath(),
       // ── Resource dashboard extensions ────────────────────────────────
       'kind': _selfKind().name,
+      'systemAi': _systemAiJson(),
       'tasks': [for (final t in _tasks()) t.toMap()],
       'locks': [for (final l in _effectiveLocks()) l.toMap()],
       'storage': _storageSummary(),
     };
+  }
+
+  /// The platform's built-in models this device offers to the mesh
+  /// (Gemini Nano on Android, Apple Intelligence on Apple devices).
+  Map<String, dynamic>? _systemAiJson() {
+    if (!Get.isRegistered<SystemAiService>()) return null;
+    final service = Get.find<SystemAiService>();
+    if (!service.isSupportedPlatform) return null;
+    final availability = service.availability.value;
+    return {
+      'engine': service.platformEngineName,
+      'available': availability?.available ?? false,
+      'downloadable': availability?.downloadable ?? false,
+      'status': availability?.status ?? 'unknown',
+      'models': [service.platformEngineName],
+    };
+  }
+
+  List<String> _localSystemModels() {
+    final models = _systemAiJson()?['models'];
+    return models is List ? [for (final m in models) '$m'] : const [];
   }
 
   String? _modelPath() {
@@ -1406,6 +1434,13 @@ class MeshClusterService extends GetxService {
 
   /// Streaming chat for other mesh nodes: ndjson token chunks.
   Future<void> _handleChat(HttpRequest request) async {
+    final body = await _readJson(request);
+    // Peers can explicitly ask for this device's built-in system model
+    // (Gemini Nano / Apple Intelligence) instead of the loaded GGUF.
+    if ((body['mode'] ?? '').toString() == 'system') {
+      await _handleSystemChat(request, body);
+      return;
+    }
     final inference = Get.find<InferenceService>();
     if (!inference.isModelLoaded.value) {
       await _json(request, {'error': 'no model loaded'},
@@ -1416,7 +1451,6 @@ class MeshClusterService extends GetxService {
       await _json(request, {'error': 'model busy'}, status: 429);
       return;
     }
-    final body = await _readJson(request);
     final history = [
       for (final m in (body['history'] as List?) ?? const [])
         if (m is Map)
@@ -1454,6 +1488,74 @@ class MeshClusterService extends GetxService {
       } catch (_) {}
       _log('chat',
           message: 'Served a mesh prompt from ${_name(nodeId)}');
+    } catch (e) {
+      try {
+        request.response.add(utf8.encode(
+            '${jsonEncode({'error': '$e'})}\n'));
+        await request.response.close();
+      } catch (_) {}
+    } finally {
+      _busyServing.value = false;
+    }
+  }
+
+  /// Serves a prompt with this device's built-in system model so mesh peers
+  /// can use it like any other model (Body: `mode: "system"`).
+  Future<void> _handleSystemChat(
+      HttpRequest request, Map<String, dynamic> body) async {
+    if (!Get.isRegistered<SystemAiService>()) {
+      await _json(request, {'error': 'no system AI on this device'},
+          status: HttpStatus.serviceUnavailable);
+      return;
+    }
+    final service = Get.find<SystemAiService>();
+    final availability =
+        service.availability.value ?? await service.refreshAvailability();
+    if (!availability.available) {
+      await _json(request, {'error': availability.label},
+          status: HttpStatus.serviceUnavailable);
+      return;
+    }
+    if (service.isGenerating.value || _busyServing.value) {
+      await _json(request, {'error': 'model busy'}, status: 429);
+      return;
+    }
+    final history = [
+      for (final m in (body['history'] as List?) ?? const [])
+        if (m is Map)
+          {
+            'role': (m['role'] ?? 'user').toString(),
+            'content': (m['content'] ?? '').toString(),
+          },
+    ];
+    final prompt = (body['prompt'] ?? '').toString();
+    final systemPrompt = body['systemPrompt']?.toString();
+    final maxTokens = (body['maxTokens'] as num?)?.toInt();
+
+    request.response.headers.contentType = ContentType('application', 'json');
+    request.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+    _busyServing.value = true;
+    try {
+      final text = await service.generate(
+        prompt: prompt,
+        systemPrompt: systemPrompt,
+        conversationHistory: history,
+        maxTokens: maxTokens,
+        onToken: (token) {
+          try {
+            request.response
+                .add(utf8.encode('${jsonEncode({'t': token})}\n'));
+          } catch (_) {}
+        },
+      );
+      try {
+        request.response.add(utf8
+            .encode('${jsonEncode({'done': true, 'text': text})}\n'));
+        await request.response.close();
+      } catch (_) {}
+      _log('chat',
+          message:
+              'Served a ${service.platformEngineName} prompt from ${_name(nodeId)}');
     } catch (e) {
       try {
         request.response.add(utf8.encode(

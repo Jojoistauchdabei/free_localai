@@ -35,6 +35,10 @@ class MeshNodeInfo {
   bool modelLoaded;
   String? modelName;
 
+  /// System AI models this node offers (e.g. "Gemini Nano" on Android,
+  /// "Apple Intelligence" on Apple devices). Advertised over /mesh/info.
+  List<String> systemModels;
+
   /// Where this node's selected model file lives (used after a master
   /// failover so another node can reload the model).
   String? modelPath;
@@ -54,6 +58,7 @@ class MeshNodeInfo {
     this.modelLoaded = false,
     this.modelName,
     this.modelPath,
+    this.systemModels = const [],
     this.state = NodeState.unknown,
     this.linkType = LinkType.unknown,
     this.latencyMs,
@@ -70,6 +75,7 @@ class MeshNodeInfo {
     bool? isMaster,
     bool? modelLoaded,
     String? modelName,
+    List<String>? systemModels,
     NodeState? state,
     LinkType? linkType,
     int? latencyMs,
@@ -84,6 +90,7 @@ class MeshNodeInfo {
         modelLoaded: modelLoaded ?? this.modelLoaded,
         modelName: modelName ?? this.modelName,
         modelPath: modelPath ?? this.modelPath,
+        systemModels: systemModels ?? this.systemModels,
         state: state ?? this.state,
         linkType: linkType ?? this.linkType,
         latencyMs: latencyMs ?? this.latencyMs,

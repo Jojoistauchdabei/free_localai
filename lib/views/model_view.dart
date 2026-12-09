@@ -10,6 +10,7 @@ import '../models/ai_model.dart';
 import '../services/download_service.dart';
 import '../services/inference_service.dart';
 import '../services/local_image_service.dart';
+import '../services/system_ai_service.dart';
 
 const _tabular = [FontFeature.tabularFigures()];
 
@@ -1750,9 +1751,56 @@ class ModelView extends GetView<ModelController> {
           _sortAction(),
         ]),
       ),
+      ..._buildSystemModels(context),
       ...group('Chat', chat),
       ...group('Vision', vision),
       ...group('Image', image),
+    ];
+  }
+
+  /// The platform's built-in models (Gemini Nano on Android, Apple
+  /// Intelligence on iPadOS/iOS). They are advertised to every device in the
+  /// mesh and can serve prompts through it.
+  List<Widget> _buildSystemModels(BuildContext context) {
+    if (!Get.isRegistered<SystemAiService>()) return const [];
+    final service = Get.find<SystemAiService>();
+    if (!service.isSupportedPlatform) return const [];
+    return [
+      SectionHeader('System models',
+          padding: const EdgeInsets.fromLTRB(4, 14, 0, 8)),
+      Obx(() {
+        final availability = service.availability.value;
+        final ready = availability?.available ?? false;
+        final downloadable = availability?.downloadable ?? false;
+        return AppGroup(children: [
+          AppRow(
+            icon: Icons.auto_awesome_rounded,
+            title: service.platformEngineName,
+            subtitle: availability?.label ?? 'Checking availability…',
+            trailing: Icon(
+              ready
+                  ? Icons.check_circle_rounded
+                  : downloadable
+                      ? Icons.download_rounded
+                      : Icons.error_outline_rounded,
+              size: 20,
+            ),
+            onTap: () async {
+              Get.find<SettingsController>().setInferenceMode('system');
+              if (downloadable) {
+                await service.prepare();
+              }
+              showToast(
+                'System AI',
+                ready
+                    ? '${service.platformEngineName} is used for chat now.'
+                    : 'Switch to System AI in the chat settings to use it.',
+                tone: ToastTone.success,
+              );
+            },
+          ),
+        ]);
+      }),
     ];
   }
 

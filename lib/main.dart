@@ -22,6 +22,7 @@ import 'services/cluster_service.dart';
 import 'services/mesh_service.dart';
 import 'services/cloud_service.dart';
 import 'services/system_ai_service.dart';
+import 'services/system_ai_notification_service.dart';
 import 'services/t3_agent_service.dart';
 import 'services/download_service.dart';
 import 'services/update_service.dart';
@@ -144,6 +145,7 @@ void main() {
       appLog.error('[Notifications] Init failed', details: e);
     }
     appLog.info('Notifications initialized');
+    Get.put(SystemAiNotificationService());
     Get.put(ServerController(), permanent: true);
     Get.put(ModelController());
     Get.put(RuntimeManager.instance);

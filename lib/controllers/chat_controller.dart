@@ -23,6 +23,7 @@ import '../services/inference_service.dart';
 import '../services/mesh_service.dart';
 import '../services/cloud_service.dart';
 import '../services/system_ai_service.dart';
+import '../services/system_ai_notification_service.dart';
 import '../services/t3_agent_service.dart';
 import '../services/local_image_service.dart';
 import '../services/app_log_service.dart';
@@ -839,6 +840,10 @@ class ChatController extends GetxController {
         }
       } else if (inferenceMode == 'system') {
         final systemAi = Get.find<SystemAiService>();
+        final systemAiNotifications =
+            Get.find<SystemAiNotificationService>();
+        final generatedAt = DateTime.now();
+        systemAiNotifications.start(engineName: systemAi.platformEngineName);
         rawResponse = await systemAi.generate(
           prompt: effectiveText,
           systemPrompt: _effectiveSystemPrompt,
@@ -847,11 +852,25 @@ class ChatController extends GetxController {
           temperature: Get.find<SettingsController>().temperature.value,
           onToken: (token) {
             if (generationId != _generationSerial) return;
+            // Keep the live notification in sync with the streamed answer.
+            final elapsedSeconds =
+                DateTime.now().difference(generatedAt).inSeconds;
+            systemAiNotifications.update(
+              body:
+                  'Generating… ${(streamingResponse.value.length / 4).round()} tokens · ${elapsedSeconds}s',
+            );
             streamingResponse.value += token;
             trackThoughtTiming();
             _scrollToBottom();
           },
         );
+        if (generationId == _generationSerial) {
+          if (rawResponse.startsWith('ERROR:')) {
+            systemAiNotifications.failed(reason: rawResponse);
+          } else if (rawResponse.trim().isNotEmpty) {
+            systemAiNotifications.complete();
+          }
+        }
       } else if (inferenceMode == 't3code') {
         final t3 = Get.find<T3AgentService>();
         rawResponse = await t3.sendMessage(
@@ -989,6 +1008,7 @@ class ChatController extends GetxController {
     Get.find<LocalImageService>().cancelGeneration();
     Get.find<CloudService>().cancel();
     unawaited(Get.find<SystemAiService>().cancel());
+    unawaited(Get.find<SystemAiNotificationService>().cancel());
   }
 
   void _saveAssistantMessage({

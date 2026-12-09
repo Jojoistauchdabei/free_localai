@@ -35,7 +35,7 @@ if (file("google-services.json").exists()) {
 
 extensions.configure<ApplicationExtension> {
     namespace = "com.orailnoor.privatelm"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 38
     ndkVersion = flutter.ndkVersion
 
         packaging {
@@ -58,7 +58,7 @@ extensions.configure<ApplicationExtension> {
     defaultConfig {
         applicationId = "com.orailnoor.privatelm"
         minSdk = 28
-        targetSdk = flutter.targetSdkVersion
+        targetSdk = 38
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true

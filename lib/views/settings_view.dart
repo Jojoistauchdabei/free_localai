@@ -13,6 +13,8 @@ import '../services/device_info_service.dart';
 import '../services/device_info_native.dart' as platform_info;
 import '../ffi/sd_ffi_bindings.dart';
 import '../services/cluster_service.dart';
+import '../services/agent_mesh_service.dart';
+import '../models/agent_mesh_host.dart';
 import 'cluster_view.dart';
 import 'resources_view.dart';
 import 'log_view.dart';
@@ -67,6 +69,7 @@ class SettingsView extends GetView<SettingsController> {
                 value: switch (controller.inferenceMode.value) {
                   'local' => 'Local',
                   't3code' => 'T3 Code',
+                  'agentmesh' => 'Agent Mesh',
                   'system' => 'System AI',
                   _ => 'Cloud',
                 },
@@ -277,7 +280,26 @@ class SettingsView extends GetView<SettingsController> {
             selected: controller.inferenceMode.value == 't3code',
             onTap: () => controller.setInferenceMode('t3code'),
           ),
+          AppRow(
+            icon: Icons.link_rounded,
+            title: 'Agent Mesh',
+            subtitle: _agentMeshSubtitle(),
+            chevron: true,
+            onTap: () => _showAgentMeshSheet(context),
+          ),
         ]));
+  }
+
+  String _agentMeshSubtitle() {
+    if (!Get.isRegistered<AgentMeshService>()) return 'Not available';
+    final mesh = Get.find<AgentMeshService>();
+    final host = mesh.currentHost;
+    if (mesh.isConnected.value) {
+      return host == null ? 'Connected' : 'Connected · ${host.host}:${host.port}';
+    }
+    return mesh.status.value == 'connecting'
+        ? 'Connecting…'
+        : 'No host connected';
   }
 
   String _systemAiSubtitle() {
@@ -297,6 +319,12 @@ class SettingsView extends GetView<SettingsController> {
           '${mb.toStringAsFixed(0)} MB';
     }
     return availability.label;
+  }
+
+  void _showAgentMeshSheet(BuildContext context) {
+    Haptics.selectionClick();
+    showAppSheet(
+        context, title: 'Agent Mesh', builder: (ctx) => _AgentMeshSheet());
   }
 
   Widget _buildSystemPromptGroup(BuildContext context) {
@@ -1033,4 +1061,190 @@ class _SettingsPage extends StatelessWidget {
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         children: [const SizedBox(height: 8), builder(context)],
       );
+}
+
+// ── Agent Mesh Sheet ────────────────────────────────────────────────────────
+
+class _AgentMeshSheet extends StatefulWidget {
+  const _AgentMeshSheet({super.key});
+
+  @override
+  State<_AgentMeshSheet> createState() => _AgentMeshSheetState();
+}
+
+class _AgentMeshSheetState extends State<_AgentMeshSheet> {
+  final _hostController = TextEditingController();
+  final _portController = TextEditingController(text: '22');
+  final _userController = TextEditingController();
+  final _passwordController = TextEditingController();
+  final _showPassword = false.obs;
+
+  @override
+  void dispose() {
+    _hostController.dispose();
+    _portController.dispose();
+    _userController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveHost() async {
+    final host = _hostController.text.trim();
+    if (host.isEmpty) {
+      showToast('Enter host', 'Enter the SSH host address.',
+          tone: ToastTone.error);
+      return;
+    }
+    await Get.find<SettingsController>().addAgentMeshHost(
+        host: AgentMeshHost(
+          id: '',
+          host: host,
+          port: int.tryParse(_portController.text.trim()) ?? 22,
+          user: _userController.text.trim(),
+          password: _passwordController.text.trim().isEmpty
+              ? null
+              : _passwordController.text,
+        ));
+    _hostController.clear();
+    _portController.text = '22';
+    _userController.clear();
+    _passwordController.clear();
+    showToast('Saved', 'Host added: $host', tone: ToastTone.success);
+  }
+
+  Future<void> _connect(String id) async {
+    await Get.find<SettingsController>().connectAgentMeshHost(id);
+    showToast('Connected', 'Connected.', tone: ToastTone.success);
+  }
+
+  Future<void> _remove(String id) async {
+    await Get.find<SettingsController>().removeAgentMeshHost(id);
+    showToast('Removed', 'Host removed.', tone: ToastTone.success);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    final controller = Get.find<SettingsController>();
+    return Obx(() {
+      final mesh = Get.find<AgentMeshService>();
+      final hosts = controller.agentMeshHosts.toList();
+      final currentId = mesh.currentHostId.value;
+      final connected = controller.agentMeshConnected.value;
+      final host = mesh.currentHost;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (hosts.isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              child: Text(
+                  'No hosts yet. Add one to connect an SSH host that runs '
+                  'tmux agents via agentctl.',
+                  style: t.small),
+            ),
+          if (hosts.isNotEmpty)
+            AppGroup(dividerIndent: 60, children: [
+              for (final h in hosts)
+                AppRow(
+                  icon: Icons.link_rounded,
+                  title: h.host,
+                  subtitle: '${h.host}:${h.port} · ${h.user}',
+                  selected: currentId == h.id,
+                  trailing: IconButton(
+                    tooltip: 'Remove',
+                    icon: Icon(Icons.delete_outline_rounded,
+                        size: 18, color: t.red),
+                    onPressed: () => _remove(h.id),
+                  ),
+                  onTap: () => _connect(h.id),
+                ),
+            ]),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+            child: Row(children: [
+              Expanded(
+                child: Text(
+                  connected && host != null
+                      ? 'Connected to ${host.host}:${host.port}'
+                      : 'No host connected',
+                  style: t.caption,
+                ),
+              ),
+              if (connected)
+                PillButton(
+                    label: 'Disconnect',
+                    onPressed: controller.disconnectAgentMesh),
+              const SizedBox(width: 8),
+              if (currentId != null && currentId.isNotEmpty)
+                PillButton(
+                    label: 'Connect',
+                    primary: true,
+                    onPressed: () => _connect(currentId)),
+            ]),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AppField(
+                  label: 'Host (SSH)',
+                  child: TextField(
+                    controller: _hostController,
+                    textCapitalization: TextCapitalization.none,
+                    decoration: appInputDecoration(context, hint: 'vm.lan'),
+                  ),
+                ),
+                AppField(
+                  label: 'Port',
+                  child: TextField(
+                    controller: _portController,
+                    decoration: appInputDecoration(context, hint: '22'),
+                  ),
+                ),
+                AppField(
+                  label: 'User',
+                  child: TextField(
+                    controller: _userController,
+                    decoration: appInputDecoration(context, hint: 'root'),
+                  ),
+                ),
+                AppField(
+                  label: 'Password (optional)',
+                  helper: 'Used only when the host asks for a password.',
+                  child: TextField(
+                    controller: _passwordController,
+                    obscureText: !_showPassword.value,
+                    decoration: appInputDecoration(
+                      context,
+                      suffix: IconButton(
+                        tooltip: _showPassword.value
+                            ? 'Hide password'
+                            : 'Show password',
+                        onPressed: () =>
+                            _showPassword.value = !_showPassword.value,
+                        icon: Icon(
+                          _showPassword.value
+                              ? Icons.visibility_off_rounded
+                              : Icons.visibility_rounded,
+                          size: 18,
+                          color: t.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                PillButton(
+                    label: 'Save host', primary: true, onPressed: _saveHost),
+              ],
+            ),
+          ),
+        ],
+      );
+    });
+  }
 }

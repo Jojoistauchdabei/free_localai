@@ -20,6 +20,7 @@ import 'services/hive_service.dart';
 import 'services/inference_service.dart';
 import 'services/cluster_service.dart';
 import 'services/mesh_service.dart';
+import 'services/agent_mesh_service.dart';
 import 'services/cloud_service.dart';
 import 'services/system_ai_service.dart';
 import 'services/system_ai_notification_service.dart';
@@ -34,7 +35,6 @@ import 'services/lan_model_share_service.dart';
 import 'services/shared_storage_service.dart';
 import 'services/image_generation_notification_service.dart';
 import 'services/runtimes/runtime_manager.dart';
-import 'services/t3_agent_service.dart';
 import 'core/constants.dart';
 
 void main() {
@@ -86,6 +86,7 @@ void main() {
           },
         ));
     Get.put(T3AgentService());
+    Get.put(AgentMeshService());
     await Get.putAsync(() => DeviceInfoService().init().timeout(
           const Duration(seconds: 10),
           onTimeout: () {
@@ -168,8 +169,7 @@ void main() {
 
     // Headless mesh node for multi-instance tests: PRIVATELM_CLUSTER=1 turns
     // the mesh on, PRIVATELM_AUTOLOAD=<path> loads a GGUF right away.
-    if (Platform.environment['PRIVATELM_CLUSTER'] == '1' &&
-        Get.isRegistered<MeshClusterService>()) {
+    if (_isPairingModeRequested() && Get.isRegistered<MeshClusterService>()) {
       unawaited(() async {
         final mesh = Get.find<MeshClusterService>();
         await mesh.enableCluster();
@@ -232,6 +232,11 @@ void main() {
       parent.print(zone, line);
     },
   ));
+}
+
+bool _isPairingModeRequested() {
+  final value = Platform.environment['PRIVATELM_CLUSTER']?.trim().toLowerCase();
+  return value == '1' || value == 'true' || value == 'yes' || value == 'on';
 }
 
 /// Debug helper: when PRIVATELM_AUTO_SHOT is set to a file path, captures the

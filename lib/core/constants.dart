@@ -87,6 +87,9 @@ class AppConstants {
   static const String keyFontScale = 'font_scale';
   static const String keyBatchModeWarningAccepted =
       'batch_mode_warning_accepted';
+  static const String keyAgentMeshCurrentHost = 'agent_mesh_current_host';
+  static const String keyAgentMeshActiveAgent = 'agent_mesh_active_agent';
+  static const String agentMeshHostsBox = 'agent_mesh_hosts';
 
   // Default Model Config
   static const double defaultTemperature = 0.7;

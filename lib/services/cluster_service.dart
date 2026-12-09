@@ -256,6 +256,7 @@ class ClusterService extends GetxService {
     final saved =
         _hive.getSetting<List>(AppConstants.keyClusterWorkers) ?? const [];
     workers.assignAll(saved.whereType<Map>().map(ClusterWorker.fromMap));
+    if (isSupported) unawaited(_pruneSelfWorkers());
     scheduleMode.value =
         _hive.getSetting<String>(AppConstants.keyClusterScheduleMode) ??
             'smart';
@@ -744,6 +745,9 @@ class ClusterService extends GetxService {
   }
 
   Future<String?> _add(ClusterWorker worker) async {
+    if ((await _selfHosts()).contains(worker.host)) {
+      return 'That is this device (${worker.endpoint}) — add another device.';
+    }
     if (!await _probe(worker.endpoint)) {
       return 'Can\'t reach ${worker.endpoint}. Check that the phone is a worker '
           'and on the same Wi-Fi.';
@@ -775,22 +779,41 @@ class ClusterService extends GetxService {
         return;
       }
       final list = await LlamaCluster.discover();
-      // A device's own advertisement shows up in its own browse result:
-      // never offer ourselves as a nearby worker.
-      final selfHosts = <String>{'127.0.0.1', '::1'};
-      final wifi = wifiAddress.value;
-      if (wifi != null && wifi.isNotEmpty) selfHosts.add(wifi);
-      try {
-        for (final iface in await NetworkInterface.list()) {
-          for (final addr in iface.addresses) {
-            selfHosts.add(addr.address);
-          }
-        }
-      } catch (_) {}
+      final selfHosts = await _selfHosts();
       found.assignAll(
           list.where((w) => !isAdded(w) && !selfHosts.contains(w.host)));
     } finally {
       isScanning.value = false;
+    }
+  }
+
+  /// Addresses that belong to this device: a worker on one of them is
+  /// ourselves, not another device.
+  Future<Set<String>> _selfHosts() async {
+    final hosts = <String>{'127.0.0.1', '::1', 'localhost'};
+    final wifi = wifiAddress.value;
+    if (wifi != null && wifi.isNotEmpty) hosts.add(wifi);
+    try {
+      for (final iface in await NetworkInterface.list()) {
+        for (final addr in iface.addresses) {
+          hosts.add(addr.address);
+        }
+      }
+    } catch (_) {}
+    return hosts;
+  }
+
+  /// Drops saved workers that are really this device (added from the nearby
+  /// list before it filtered itself out).
+  Future<void> _pruneSelfWorkers() async {
+    final selfHosts = await _selfHosts();
+    final before = workers.length;
+    workers.removeWhere((w) => selfHosts.contains(w.host));
+    if (workers.length != before) {
+      await _save();
+      Get.find<AppLogService>().info(
+          'Phone cluster: removed ${before - workers.length} worker(s) '
+          'pointing at this device');
     }
   }
 

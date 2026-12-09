@@ -775,7 +775,20 @@ class ClusterService extends GetxService {
         return;
       }
       final list = await LlamaCluster.discover();
-      found.assignAll(list.where((w) => !isAdded(w)));
+      // A device's own advertisement shows up in its own browse result:
+      // never offer ourselves as a nearby worker.
+      final selfHosts = <String>{'127.0.0.1', '::1'};
+      final wifi = wifiAddress.value;
+      if (wifi != null && wifi.isNotEmpty) selfHosts.add(wifi);
+      try {
+        for (final iface in await NetworkInterface.list()) {
+          for (final addr in iface.addresses) {
+            selfHosts.add(addr.address);
+          }
+        }
+      } catch (_) {}
+      found.assignAll(
+          list.where((w) => !isAdded(w) && !selfHosts.contains(w.host)));
     } finally {
       isScanning.value = false;
     }

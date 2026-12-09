@@ -148,6 +148,10 @@ class MeshClusterService extends GetxService {
   /// device contributes what it can and takes part in master election.
   final clusterEnabled = false.obs;
 
+  /// Autoconnect: while the mesh is on, keep looking for devices advertising
+  /// the PrivateLM worker service and join them without manual pairing.
+  final autoconnect = false.obs;
+
   /// Every node this device knows about, including itself.
   final nodes = <MeshNodeInfo>[].obs;
 
@@ -200,6 +204,7 @@ class MeshClusterService extends GetxService {
   HttpServer? _controlServer;
   Timer? _heartbeatTimer;
   Timer? _rebalanceTimer;
+  Timer? _autoconnectTimer;
   final _offlineMisses = <String, int>{};
   final _busyServing = false.obs;
   DateTime? _lastRebalanceAt;
@@ -258,6 +263,7 @@ class MeshClusterService extends GetxService {
         _hive.getSetting<bool>('mesh_cluster_enabled') ??
             _hive.getSetting<bool>(AppConstants.keyClusterEnabled) ??
             false;
+    autoconnect.value = _hive.getSetting<bool>('mesh_autoconnect') ?? false;
     if (wasEnabled) {
       unawaited(enableCluster());
     } else {
@@ -311,6 +317,7 @@ class MeshClusterService extends GetxService {
     }
     _refreshLinks();
     _startHeartbeat();
+    _syncAutoconnect();
 
     // Let other devices find this node in pairing codes.
     cluster.meshQrExtras = {
@@ -347,6 +354,8 @@ class MeshClusterService extends GetxService {
     cluster.enabled.value = false;
     _heartbeatTimer?.cancel();
     _rebalanceTimer?.cancel();
+    _autoconnectTimer?.cancel();
+    _autoconnectTimer = null;
     _controlServer?.close(force: true);
     _controlServer = null;
     masterId.value = null;
@@ -355,6 +364,60 @@ class MeshClusterService extends GetxService {
     await cluster.stopWorker();
     _log('cluster', message: 'Cluster disabled on ${_name(nodeId)}');
     _applyLocalPolicy();
+  }
+
+  // ── Autoconnect ────────────────────────────────────────────────────────
+
+  /// Turns automatic joining of nearby devices on/off. Persisted.
+  Future<void> setAutoconnect(bool value) async {
+    autoconnect.value = value;
+    await _hive.setSetting('mesh_autoconnect', value);
+    _log('autoconnect',
+        message: value
+            ? 'Autoconnect enabled: nearby devices join the mesh on their own'
+            : 'Autoconnect disabled');
+    _syncAutoconnect();
+  }
+
+  void _syncAutoconnect() {
+    _autoconnectTimer?.cancel();
+    _autoconnectTimer = null;
+    if (!clusterEnabled.value || !autoconnect.value) return;
+    _autoconnectTimer = Timer.periodic(
+        const Duration(seconds: 15), (_) => unawaited(_autoconnectTick()));
+    unawaited(_autoconnectTick());
+  }
+
+  /// One autoconnect round: browse the LAN for worker advertisements and add
+  /// every device that isn't part of the mesh yet.
+  Future<void> _autoconnectTick() async {
+    if (!clusterEnabled.value || !autoconnect.value) return;
+    final cluster = Get.find<ClusterService>();
+    if (!ClusterService.isSupported || cluster.isScanning.value) return;
+    try {
+      await cluster.scanNearby();
+    } catch (e) {
+      _log('error', message: 'Autoconnect: nearby search failed: $e');
+      return;
+    }
+    var joined = false;
+    for (final worker in cluster.found.toList()) {
+      if (cluster.isAdded(worker)) continue;
+      final error = await cluster.addFound(worker);
+      if (error == null) {
+        joined = true;
+        _log('paired',
+            deviceName: worker.model ?? worker.name,
+            message:
+                '${worker.model ?? worker.name} (${worker.endpoint}) joined the mesh (autoconnect)');
+      } else {
+        _log('error',
+            message:
+                'Autoconnect could not add ${worker.model ?? worker.name}: $error');
+      }
+    }
+    cluster.found.removeWhere(cluster.isAdded);
+    if (joined) _rebuildNodes();
   }
 
   // ── Master selection ───────────────────────────────────────────────────

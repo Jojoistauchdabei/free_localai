@@ -71,6 +71,20 @@ class _ClusterViewState extends State<ClusterView> {
                   ? mesh.enableCluster()
                   : mesh.disableCluster(),
             ),
+            const SizedBox(height: 12),
+            AppGroup(children: [
+              AppRow(
+                icon: Icons.sync_rounded,
+                title: 'Autoconnect',
+                subtitle: mesh.autoconnect.value
+                    ? 'Nearby devices join the mesh automatically'
+                    : 'Devices must be added manually',
+                trailing: Switch.adaptive(
+                  value: mesh.autoconnect.value,
+                  onChanged: (value) => mesh.setAutoconnect(value),
+                ),
+              ),
+            ]),
             const SizedBox(height: 16),
             if (on && cluster.wifiAddress.value == null) ...[
               AppNotice(

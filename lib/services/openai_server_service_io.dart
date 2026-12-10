@@ -11,6 +11,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
 import 'inference_service.dart';
+import 'system_ai_service.dart';
 
 class OpenAiServerService {
   HttpServer? _server;
@@ -169,6 +170,8 @@ class OpenAiServerService {
   Future<void> _handleModels(HttpRequest request) async {
     final inference = Get.find<InferenceService>();
     final hasModel = inference.isModelLoaded.value;
+    final systemAi = _systemAi;
+    final systemReady = _systemAiReady;
     await _json(request, {
       'object': 'list',
       'data': [
@@ -178,9 +181,49 @@ class OpenAiServerService {
             'object': 'model',
             'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
             'owned_by': 'local',
-          }
+          },
+        if (systemReady && systemAi != null)
+          {
+            'id': _systemModelId,
+            'object': 'model',
+            'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            'owned_by': 'system',
+          },
       ],
     });
+  }
+
+  // ── System AI (Gemini Nano / Apple Intelligence) ─────────────────────
+
+  SystemAiService? get _systemAi =>
+      Get.isRegistered<SystemAiService>() ? Get.find<SystemAiService>() : null;
+
+  bool get _systemAiReady {
+    final service = _systemAi;
+    if (service == null || !service.isSupportedPlatform) return false;
+    return service.availability.value?.available ?? false;
+  }
+
+  /// Stable OpenAI-style model id for the platform's built-in model,
+  /// e.g. `gemini-nano` or `apple-intelligence`.
+  String get _systemModelId {
+    final name = _systemAi?.platformEngineName ?? 'System AI';
+    return name
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+  }
+
+  bool _isSystemModel(String? name) {
+    if (name == null || name.trim().isEmpty) return false;
+    final normalized = name
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    return normalized == _systemModelId ||
+        normalized == 'system-ai' ||
+        normalized.startsWith('gemini-nano') ||
+        normalized.startsWith('apple-intelligence');
   }
 
   /// Serves the bundled chat web client at the server root. No key is
@@ -215,19 +258,32 @@ class OpenAiServerService {
         'streaming': hasModel,
         'gguf': hasModel && !isLiteRt,
       },
+      'system_model': _systemAiReady ? _systemModelId : null,
     });
   }
 
   Future<void> _handleChatCompletions(HttpRequest request) async {
     final inference = Get.find<InferenceService>();
+    final body = await _readJson(request);
+    final requestedModel = (body['model'] as String?)?.trim();
+    final systemAi = _systemAi;
+    // The built-in model serves the request when the client names it, or
+    // when no GGUF is loaded but Gemini Nano / Apple Intelligence is ready.
+    final useSystemAi = systemAi != null &&
+        systemAi.isSupportedPlatform &&
+        (_isSystemModel(requestedModel) ||
+            (!inference.isModelLoaded.value && _systemAiReady));
+    if (useSystemAi) {
+      await _handleSystemChatCompletions(request, body, systemAi);
+      return;
+    }
     if (!await _acquire(request, inference)) return;
     final tempFiles = <File>[];
     try {
-      final body = await _readJson(request);
       // One model is loaded at a time, and clients (PC chat apps, editors)
       // often send their own model name: serve the loaded model regardless,
       // as llama-server and LM Studio do.
-      final model = (body['model'] as String?)?.trim();
+      final model = requestedModel;
       if (model != null &&
           model.isNotEmpty &&
           model != inference.loadedModelName.value) {
@@ -269,6 +325,113 @@ class OpenAiServerService {
       _busy = false;
       await _deleteFiles(tempFiles);
     }
+  }
+
+  /// Serves a chat completion with the platform's built-in model
+  /// (Gemini Nano on Android, Apple Intelligence on Apple devices).
+  Future<void> _handleSystemChatCompletions(
+    HttpRequest request,
+    Map<String, dynamic> body,
+    SystemAiService system,
+  ) async {
+    final availability =
+        system.availability.value ?? await system.refreshAvailability();
+    if (!availability.available) {
+      await _json(request, {'error': availability.label},
+          status: HttpStatus.serviceUnavailable);
+      return;
+    }
+    if (_busy || system.isGenerating.value) {
+      await _json(request, {'error': 'Model is busy'}, status: 429);
+      return;
+    }
+    final tempFiles = <File>[];
+    _busy = true;
+    try {
+      final parsed = await _parseChatRequest(body, tempFiles);
+      if (parsed.error != null) {
+        await _json(request, {'error': parsed.error},
+            status: HttpStatus.badRequest);
+        return;
+      }
+      if (parsed.imagePath != null || parsed.audioPath != null) {
+        await _json(
+            request,
+            {'error': '${system.platformEngineName} supports text only'},
+            status: HttpStatus.badRequest);
+        return;
+      }
+      final maxTokens = _maxTokens(body);
+      if (body['stream'] == true) {
+        await _streamSystemChatResponse(request, system, parsed, maxTokens);
+      } else {
+        final text = await system.generate(
+          prompt: parsed.prompt,
+          systemPrompt: parsed.systemPrompt,
+          conversationHistory: parsed.history,
+          maxTokens: maxTokens,
+        );
+        if (text.startsWith('ERROR:')) {
+          await _json(request, {'error': text.substring(6).trim()},
+              status: HttpStatus.serviceUnavailable);
+          return;
+        }
+        await _json(request, _chatResponse(_systemModelId, text));
+      }
+    } finally {
+      _busy = false;
+      await _deleteFiles(tempFiles);
+    }
+  }
+
+  Future<void> _streamSystemChatResponse(
+    HttpRequest request,
+    SystemAiService system,
+    _ParsedChatRequest parsed,
+    int? maxTokens,
+  ) async {
+    final response = request.response;
+    _addCorsHeaders(response);
+    final id = 'chatcmpl-${_id()}';
+    final created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    var emitted = false;
+    final sse = await _SseStream.open(response, onDisconnect: () {
+      if (system.isGenerating.value) unawaited(system.cancel());
+    });
+
+    void emit(String token) {
+      emitted = true;
+      sse.event({
+        'id': id,
+        'object': 'chat.completion.chunk',
+        'created': created,
+        'model': _systemModelId,
+        'choices': [
+          {
+            'index': 0,
+            'delta': {'content': token},
+            'finish_reason': null,
+          }
+        ],
+      });
+    }
+
+    final result = await system.generate(
+      prompt: parsed.prompt,
+      systemPrompt: parsed.systemPrompt,
+      conversationHistory: parsed.history,
+      maxTokens: maxTokens,
+      onToken: emit,
+    );
+    if (result.startsWith('ERROR:')) {
+      sse.event({
+        'error': {'message': result.substring(6).trim(), 'type': 'system_ai'}
+      });
+    } else {
+      if (!emitted && result.isNotEmpty) emit(result);
+      sse.raw('data: [DONE]\n\n');
+    }
+    await sse.close();
   }
 
   /// Claims the model for one request. Rejects before the body is read when

@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:privatelm/services/inference_service.dart';
 import 'package:privatelm/services/openai_server_service_io.dart';
+import 'package:privatelm/services/system_ai_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -212,6 +214,99 @@ void main() {
       final next = await send('POST', '/v1/chat/completions',
           headers: json, body: chatBody());
       expect(next.statusCode, 200, reason: 'server must not stay busy');
+    });
+  });
+
+  group('system AI (Gemini Nano / Apple Intelligence)', () {
+    const json = {'Content-Type': 'application/json'};
+    const channel = MethodChannel('com.orailnoor.privatelm/system_ai');
+    late FakeInference fake;
+    late SystemAiService system;
+
+    void mockChannel({required bool available, String reply = 'Hallo!'}) {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'availability':
+            return {
+              'available': available,
+              'downloadable': !available,
+              'engineName': 'Gemini Nano',
+              'status': available ? 'available' : 'unavailable',
+            };
+          case 'generate':
+            return reply;
+        }
+        return null;
+      });
+    }
+
+    Future<(int, String)> postChat(String body) async {
+      final req = await client.openUrl(
+          'POST', Uri.parse('http://127.0.0.1:$port/v1/chat/completions'));
+      req.headers.contentType = ContentType.json;
+      req.write(body);
+      final res = await req.close();
+      final text = await res.transform(utf8.decoder).join();
+      return (res.statusCode, text);
+    }
+
+    Future<String> getBody(String path) async {
+      final req =
+          await client.openUrl('GET', Uri.parse('http://127.0.0.1:$port$path'));
+      final res = await req.close();
+      return res.transform(utf8.decoder).join();
+    }
+
+    setUp(() async {
+      mockChannel(available: true);
+      fake = FakeInference();
+      fake.isModelLoaded.value = false;
+      Get.put<InferenceService>(fake);
+      system = Get.put(SystemAiService());
+      await server.start(port: port);
+      // Let the fire-and-forget availability check finish.
+      await Future.delayed(const Duration(milliseconds: 50));
+    });
+
+    tearDown(() async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+      Get.reset();
+    });
+
+    test('lists the system model in /v1/models', () async {
+      final body = jsonDecode(await getBody('/v1/models')) as Map;
+      final ids = [for (final m in body['data'] as List) (m as Map)['id']];
+      expect(ids, contains('gemini-nano'));
+    });
+
+    test('serves chat completions with the system model', () async {
+      final (status, body) = await postChat(jsonEncode({
+        'model': 'gemini-nano',
+        'messages': [
+          {'role': 'user', 'content': 'Sag Hallo'}
+        ],
+      }));
+      expect(status, 200);
+      final decoded = jsonDecode(body) as Map;
+      expect(decoded['model'], 'gemini-nano');
+      final content =
+          ((decoded['choices'] as List).first as Map)['message']['content'];
+      expect(content, 'Hallo!');
+    });
+
+    test('returns 503 when the system model is unavailable', () async {
+      mockChannel(available: false);
+      await system.refreshAvailability();
+      final (status, body) = await postChat(jsonEncode({
+        'model': 'gemini-nano',
+        'messages': [
+          {'role': 'user', 'content': 'hi'}
+        ],
+      }));
+      expect(status, HttpStatus.serviceUnavailable);
+      expect(body, contains('Gemini Nano'));
     });
   });
 }

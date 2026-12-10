@@ -26,6 +26,22 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK platform 38
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-38.0-beta1" "build-tools;36.0.0"
+          # AGP resolves compileSdk 38 to the Android 18 platform package
+          # (version 38.0). The beta ships under the id "platforms;android-38.0-beta1",
+          # so relocate it to the expected folder and fix the package metadata.
+          if [ -d "$ANDROID_HOME/platforms/android-38.0-beta1" ]; then
+            mv "$ANDROID_HOME/platforms/android-38.0-beta1" "$ANDROID_HOME/platforms/android-38.0"
+            sed -i 's#platforms;android-38.0-beta1#platforms;android-38.0#' "$ANDROID_HOME/platforms/android-38.0/package.xml"
+            printf '%s\n' 'Pkg.Desc=Android SDK Platform 38.0' 'Pkg.UserSrc=false' 'Platform.Version=38.0' 'Platform.CodeName=' 'Pkg.Revision=1' 'AndroidVersion.ApiLevel=38' 'AndroidVersion.CodeName=' 'AndroidVersion.ExtensionLevel=25' 'AndroidVersion.IsBaseSdk=true' 'AndroidVersion.PreviewSdkInt=0' 'AndroidVersion.BetaVersion=0' 'Layoutlib.Api=15' 'Layoutlib.Revision=1' 'Platform.MinToolsRev=22' > "$ANDROID_HOME/platforms/android-38.0/source.properties"
+          fi
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -53,6 +69,11 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      - name: Build vendored llama.cpp for iOS
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          bash local_plugins/llama_flutter_android/scripts/build_llama_ios.sh
       - run: flutter build ios --release --no-codesign
       - name: package unsigned IPA
         run: |
@@ -106,6 +127,10 @@ jobs:
           cache: true
       - run: flutter pub get
       - run: flutter build windows --release
+        env:
+          # CMake 4 rejects cmake_minimum_required(<3.5); the bundled
+          # Firebase C++ SDK still declares an old minimum.
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
       - name: zip bundle
         shell: pwsh
         run: |

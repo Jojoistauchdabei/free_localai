@@ -1,5 +1,6 @@
 # ONE Flutter app (lib/main.dart) -> ALL platforms, SAME repo, MAIN TREE.
-# Android + iOS + macOS + Windows + Linux. Unsigned artifacts. macos-latest (macos-14 not supported on all accounts).
+# Android + iOS + macOS + Windows + Linux. Unsigned artifacts.
+# macOS 14 runners were retired by GitHub; iOS and macOS use macos-latest.
 name: flint-app-all-platforms
 
 on:

@@ -455,13 +455,13 @@ jobs:
   publish:
     name: Publish GitHub release
     needs: [resolve, android, ios, linux, windows, macos]
-    # Test prereleases may ship the four verified platforms even when only iOS is unavailable.
+    # Test prereleases may ship Android, Linux and Windows even if GitHub Apple runners are unavailable.
     # Stable releases still require every platform to succeed.
     if: >-
       ${{ !cancelled() && needs.resolve.result == 'success' && needs.android.result == 'success' &&
           needs.linux.result == 'success' && needs.windows.result == 'success' &&
-          needs.macos.result == 'success' &&
-          (needs.ios.result == 'success' || needs.resolve.outputs.prerelease == 'true') }}
+          ((needs.macos.result == 'success' && needs.ios.result == 'success') ||
+           needs.resolve.outputs.prerelease == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -502,6 +502,7 @@ jobs:
           path: release
 
       - name: Download macOS archive
+        if: needs.macos.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: macos-package
@@ -512,15 +513,21 @@ jobs:
           APK_ASSET: ${{ needs.resolve.outputs.android_apk }}
           AAB_ASSET: ${{ needs.resolve.outputs.android_aab }}
           IOS_RESULT: ${{ needs.ios.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
           PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
         run: |
           set -euo pipefail
           test -n "$APK_ASSET" && test -n "$AAB_ASSET"
           for file in "$APK_ASSET" "$AAB_ASSET" \
             privatelm-linux-x64.tar.gz privatelm-linux-x86_64.AppImage \
-            privatelm-windows-x64.zip privatelm-macos.zip; do
+            privatelm-windows-x64.zip; do
             test -s "release/$file" || { echo "Missing release/$file"; exit 1; }
           done
+          if [[ "$MACOS_RESULT" == success ]]; then
+            test -s release/privatelm-macos.zip
+          else
+            test "$PRERELEASE" == true
+          fi
           if [[ "$IOS_RESULT" == success ]]; then
             test -s release/PrivateLM-ios-unsigned.ipa
           else
@@ -535,7 +542,7 @@ jobs:
           name: ${{ needs.resolve.outputs.prerelease == 'true' && format('{0} (debug-signed test prerelease)', needs.resolve.outputs.tag) || needs.resolve.outputs.tag }}
           prerelease: ${{ needs.resolve.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.resolve.outputs.prerelease == 'true' && 'false' || 'true' }}
-          body: ${{ needs.resolve.outputs.prerelease == 'true' && 'Android APK and AAB are test-only, signed with a temporary debug key. The beta uses the separate package ID com.orailnoor.freelocalai.beta and can coexist with the normal app. It has separate data; every test build may use a different debug signer, so a subsequent beta update may require reinstalling only the beta after backing up its data. Not a Play Store release. The unsigned iOS IPA is included only if the iOS build succeeds.' || '' }}
+          body: ${{ needs.resolve.outputs.prerelease == 'true' && 'Android APK and AAB are test-only, signed with a temporary debug key. The beta uses the separate package ID com.orailnoor.freelocalai.beta and can coexist with the normal app. It has separate data; every test build may use a different debug signer, so a subsequent beta update may require reinstalling only the beta after backing up its data. Not a Play Store release. Apple platform packages are included only when their respective build succeeds.' || '' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
@@ -545,4 +552,4 @@ jobs:
             release/privatelm-linux-x64.tar.gz
             release/privatelm-linux-x86_64.AppImage
             release/privatelm-windows-x64.zip
-            release/privatelm-macos.zip
+            ${{ needs.macos.result == 'success' && 'release/privatelm-macos.zip' || '' }}

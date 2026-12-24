@@ -14,6 +14,16 @@ export default function Tasks() {
     return () => clearInterval(iv);
   }, []);
 
+  const stop = async (taskId: number, runId: number) => {
+    setErr("");
+    try {
+      await api.post(`/api/tasks/${taskId}/runs/${runId}/cancel`);
+      await load();
+    } catch (e) {
+      setErr(String(e));
+    }
+  };
+
   const create = async () => {
     if (!form.name || !form.prompt) return;
     try {
@@ -69,7 +79,11 @@ export default function Tasks() {
             )}
           </div>
           <div className="mt-2 flex gap-2">
-            <button onClick={() => api.post(`/api/tasks/${t.id}/run`).then(load)} className="rounded border border-[#1f2a37] px-2 py-1 text-[10px] text-cyan-300">▶ Ausführen</button>
+            {t.active_run_id != null ? (
+              <button onClick={() => stop(t.id, t.active_run_id)} className="rounded border border-[#1f2a37] px-2 py-1 text-[10px] text-red-400">■ Stoppen</button>
+            ) : (
+              <button onClick={() => api.post(`/api/tasks/${t.id}/run`).then(load)} className="rounded border border-[#1f2a37] px-2 py-1 text-[10px] text-cyan-300">▶ Ausführen</button>
+            )}
             <button onClick={() => api.post(`/api/tasks/${t.id}/toggle`).then(load)} className="rounded border border-[#1f2a37] px-2 py-1 text-[10px] text-gray-300">{t.enabled ? "Pause" : "Aktivieren"}</button>
             <button
               onClick={() => confirm("Task löschen?") && api.del(`/api/tasks/${t.id}`).then(load)}

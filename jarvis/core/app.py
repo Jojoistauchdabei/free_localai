@@ -435,11 +435,12 @@ async def communicate_process(process, timeout: float):
     try:
         return await asyncio.wait_for(process.communicate(), timeout=timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError):
-        if process.returncode is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        # The group leader may already have exited while descendants retain
+        # stdout/stderr. The wait still belongs to this subprocess group.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         await process.communicate()
         raise
 
@@ -464,8 +465,11 @@ async def execute_run(task_id: int, run_id: int) -> None:
         else:  # check
             output = json.dumps(await check_system(), ensure_ascii=False)
             status = "done"
-    except asyncio.CancelledError:
-        output, status = "Lauf beim Herunterfahren unterbrochen.", "interrupted"
+    except asyncio.CancelledError as exc:
+        if exc.args == ("user_cancel",):
+            output, status = "Lauf vom Nutzer abgebrochen.", "cancelled"
+        else:
+            output, status = "Lauf unterbrochen.", "interrupted"
     except asyncio.TimeoutError:
         output, status = "Zeitlimit des Laufs überschritten.", "failed"
     except Exception as e:  # noqa: BLE001
@@ -479,7 +483,7 @@ async def execute_run(task_id: int, run_id: int) -> None:
             "UPDATE tasks SET last_status=?, last_output=? WHERE id=?",
             (status, output[-4000:], task_id),
         )
-    event("info" if status == "done" else "error", "task", f"Task {task['name']}: {status}")
+    event("info" if status in ("done", "cancelled") else "error", "task", f"Task {task['name']}: {status}")
 
 
 async def run_hermes(prompt: str) -> tuple[str, str]:
@@ -884,7 +888,8 @@ async def lifespan(app: FastAPI):
         scheduler.shutdown(wait=False)
         tasks = list(running_tasks.values())
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -1171,7 +1176,10 @@ async def memory_delete(mid: int):
 @app.get("/api/tasks", dependencies=[Depends(require_auth)])
 async def tasks_list():
     with db() as conn:
-        tasks = [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY id DESC").fetchall()]
+        tasks = [dict(r) for r in conn.execute(
+            "SELECT t.*, (SELECT r.id FROM task_runs r WHERE r.task_id=t.id "
+            "AND r.status IN ('queued','running') ORDER BY r.id DESC LIMIT 1) AS active_run_id "
+            "FROM tasks t ORDER BY t.id DESC").fetchall()]
         runs = [dict(r) for r in conn.execute(
             "SELECT r.*, t.name FROM task_runs r JOIN tasks t ON t.id=r.task_id ORDER BY r.id DESC LIMIT 100").fetchall()]
     return {"tasks": tasks, "runs": runs}
@@ -1202,7 +1210,8 @@ async def task_delete(tid: int):
         ).fetchall()
     tasks = [running_tasks[row["id"]] for row in active if row["id"] in running_tasks]
     for task in tasks:
-        task.cancel()
+        if not task.cancelling():
+            task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     with db() as conn:
@@ -1217,6 +1226,48 @@ async def task_run(tid: int):
     except ValueError as e:
         raise HTTPException(404, str(e)) from e
     return {"ok": True, "run_id": run_id}
+
+
+@app.post("/api/tasks/{tid}/runs/{rid}/cancel", dependencies=[Depends(require_auth)])
+async def task_cancel(tid: int, rid: int):
+    # Identify the specific run, not the current task: a stale UI must never
+    # cancel a newer run. Terminal states are idempotent and left unchanged.
+    with db() as conn:
+        row = conn.execute(
+            "SELECT status FROM task_runs WHERE id=? AND task_id=?", (rid, tid)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(404, "run not found")
+    if row["status"] not in ("queued", "running"):
+        return {"ok": True, "status": row["status"]}
+    task = running_tasks.get(rid)
+    if task is None:
+        raise HTTPException(409, "run is not controlled by this process")
+    if not task.cancelling():
+        task.cancel("user_cancel")
+    # Do not let a disconnected client or repeated stop interrupt cleanup.
+    await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+    with db() as conn:
+        row = conn.execute(
+            "SELECT status FROM task_runs WHERE id=? AND task_id=?", (rid, tid)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "run not found")
+        status = row["status"]
+        if status in ("queued", "running"):
+            # A Task cancelled before its coroutine starts cannot execute its
+            # exception handler. Reconcile only the still-active run here.
+            output = "Lauf vom Nutzer abgebrochen."
+            conn.execute(
+                "UPDATE task_runs SET status='cancelled', output=?, finished_at=? WHERE id=?",
+                (output, now(), rid),
+            )
+            conn.execute(
+                "UPDATE tasks SET last_status='cancelled', last_output=? WHERE id=?",
+                (output, tid),
+            )
+            status = "cancelled"
+    return {"ok": True, "status": status}
 
 
 @app.post("/api/tasks/{tid}/toggle", dependencies=[Depends(require_auth)])

@@ -64,7 +64,9 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
   String? _pendingInstallPath;
   bool _sheetOpen = false;
 
-  static bool get isSupported => !kIsWeb && Platform.isAndroid;
+  static const bool isTestPackage = bool.fromEnvironment('PRIVATELM_TEST_PACKAGE');
+  // The stable release feed contains a different package/signing identity.
+  static bool get isSupported => !isTestPackage && !kIsWeb && Platform.isAndroid;
 
   @override
   void onInit() {

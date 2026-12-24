@@ -183,15 +183,17 @@ jobs:
 
       - name: Build prerelease Android test packages (debug signing)
         if: needs.resolve.outputs.prerelease == 'true'
+        env:
+          PRIVATELM_TEST_PACKAGE: 'true'
         run: |
           set -euo pipefail
           # Never read or generate production signing material for test packages.
           test ! -e android/key.properties || { echo 'Unexpected release signing config in prerelease checkout'; exit 1; }
           flutter config --jdk-dir "$JAVA_HOME"
           flutter pub get
-          flutter build apk --debug
+          flutter build apk --debug --dart-define=PRIVATELM_TEST_PACKAGE=true
           # Exercise the release app-bundle compilation too, but sign only with the runner debug key.
-          PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING=true flutter build appbundle --release
+          PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING=true flutter build appbundle --release --dart-define=PRIVATELM_TEST_PACKAGE=true
 
       - name: Verify signing mode and collect Android packages
         env:
@@ -207,6 +209,9 @@ jobs:
           esac
           aab=build/app/outputs/bundle/release/app-release.aab
           test -s "$apk" && test -s "$aab"
+          expected_package=com.orailnoor.privatelm
+          if [[ "$PRERELEASE" == true ]]; then expected_package=com.orailnoor.freelocalai.beta; fi
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" | grep -F "package: name='$expected_package'"
           apk_cert=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk")
           LC_ALL=C jarsigner -verify "$aab" | grep '^jar verified\.'
           aab_cert=$(LC_ALL=C keytool -printcert -jarfile "$aab")
@@ -450,6 +455,13 @@ jobs:
   publish:
     name: Publish GitHub release
     needs: [resolve, android, ios, linux, windows, macos]
+    # Test prereleases may ship the four verified platforms even when only iOS is unavailable.
+    # Stable releases still require every platform to succeed.
+    if: >-
+      ${{ !cancelled() && needs.resolve.result == 'success' && needs.android.result == 'success' &&
+          needs.linux.result == 'success' && needs.windows.result == 'success' &&
+          needs.macos.result == 'success' &&
+          (needs.ios.result == 'success' || needs.resolve.outputs.prerelease == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -471,6 +483,7 @@ jobs:
           path: release
 
       - name: Download iOS IPA
+        if: needs.ios.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: ios-ipa
@@ -498,14 +511,21 @@ jobs:
         env:
           APK_ASSET: ${{ needs.resolve.outputs.android_apk }}
           AAB_ASSET: ${{ needs.resolve.outputs.android_aab }}
+          IOS_RESULT: ${{ needs.ios.result }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
         run: |
           set -euo pipefail
           test -n "$APK_ASSET" && test -n "$AAB_ASSET"
-          for file in "$APK_ASSET" "$AAB_ASSET" PrivateLM-ios-unsigned.ipa \
+          for file in "$APK_ASSET" "$AAB_ASSET" \
             privatelm-linux-x64.tar.gz privatelm-linux-x86_64.AppImage \
             privatelm-windows-x64.zip privatelm-macos.zip; do
             test -s "release/$file" || { echo "Missing release/$file"; exit 1; }
           done
+          if [[ "$IOS_RESULT" == success ]]; then
+            test -s release/PrivateLM-ios-unsigned.ipa
+          else
+            test "$PRERELEASE" == true
+          fi
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -515,13 +535,13 @@ jobs:
           name: ${{ needs.resolve.outputs.prerelease == 'true' && format('{0} (debug-signed test prerelease)', needs.resolve.outputs.tag) || needs.resolve.outputs.tag }}
           prerelease: ${{ needs.resolve.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.resolve.outputs.prerelease == 'true' && 'false' || 'true' }}
-          body: ${{ needs.resolve.outputs.prerelease == 'true' && 'Android APK and AAB are test-only, signed with a temporary debug key. They are not Play Store releases and cannot update an existing app signed with a different key. Use a separate test device/profile for a fresh installation; do not uninstall your existing app without backing up its data. Every test build may use a different debug signer.' || '' }}
+          body: ${{ needs.resolve.outputs.prerelease == 'true' && 'Android APK and AAB are test-only, signed with a temporary debug key. The beta uses the separate package ID com.orailnoor.freelocalai.beta and can coexist with the normal app. It has separate data; every test build may use a different debug signer, so a subsequent beta update may require reinstalling only the beta after backing up its data. Not a Play Store release. The unsigned iOS IPA is included only if the iOS build succeeds.' || '' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             release/${{ needs.resolve.outputs.android_apk }}
             release/${{ needs.resolve.outputs.android_aab }}
-            release/PrivateLM-ios-unsigned.ipa
+            ${{ needs.ios.result == 'success' && 'release/PrivateLM-ios-unsigned.ipa' || '' }}
             release/privatelm-linux-x64.tar.gz
             release/privatelm-linux-x86_64.AppImage
             release/privatelm-windows-x64.zip

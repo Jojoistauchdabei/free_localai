@@ -18,6 +18,7 @@ if (hasReleaseKeystore) {
 }
 val allowDebugReleaseSigning =
     System.getenv("PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING") == "true"
+val isTestPackage = System.getenv("PRIVATELM_TEST_PACKAGE") == "true"
 val isReleaseBuild = gradle.startParameter.taskNames.any {
     it.contains("release", ignoreCase = true)
 }
@@ -28,7 +29,7 @@ if (isReleaseBuild && !hasReleaseKeystore && !allowDebugReleaseSigning) {
     )
 }
 
-if (file("google-services.json").exists()) {
+if (file("google-services.json").exists() && !isTestPackage) {
     apply(plugin = "com.google.gms.google-services")
     apply(plugin = "com.google.firebase.crashlytics")
 }
@@ -56,7 +57,8 @@ extensions.configure<ApplicationExtension> {
     }
 
     defaultConfig {
-        applicationId = "com.orailnoor.privatelm"
+        applicationId = if (isTestPackage) "com.orailnoor.freelocalai.beta" else "com.orailnoor.privatelm"
+        manifestPlaceholders["appLabel"] = if (isTestPackage) "Free Local AI Beta" else "PrivateLM"
         minSdk = 28
         targetSdk = 38
         versionCode = flutter.versionCode

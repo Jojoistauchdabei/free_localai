@@ -85,11 +85,17 @@ class PrivilegedSetupReport {
 class ShizukuService extends GetxService {
   static const MethodChannel _channel = MethodChannel('privatelm/shizuku');
 
-  static const String fallbackPackageName = 'com.orailnoor.privatelm';
+  static const bool _isTestPackage = bool.fromEnvironment('PRIVATELM_TEST_PACKAGE');
+  static const String fallbackPackageName = _isTestPackage
+      ? 'com.orailnoor.freelocalai.beta'
+      : 'com.orailnoor.privatelm';
   static const String _watchdogEnabledKey = 'shizuku_watchdog_enabled';
   static const String _watchdogScriptPath =
-      '/data/local/tmp/privatelm_watchdog.sh';
-  static const String _watchdogPidFile = '/data/local/tmp/privatelm_watchdog.pid';
+      _isTestPackage ? '/data/local/tmp/privatelm_beta_watchdog.sh'
+          : '/data/local/tmp/privatelm_watchdog.sh';
+  static const String _watchdogPidFile = _isTestPackage
+      ? '/data/local/tmp/privatelm_beta_watchdog.pid'
+      : '/data/local/tmp/privatelm_watchdog.pid';
 
   /// Runtime permissions granted by [applyPrivilegedSetup] when declared.
   static const List<String> privilegedRuntimePermissions = [
@@ -274,8 +280,8 @@ class ShizukuService extends GetxService {
   /// a quoted heredoc and must not be expanded on the way.
   static const String _watchdogScript = r'''#!/system/bin/sh
 # PrivateLM watchdog: relaunches the app when Android kills it.
-PIDFILE=/data/local/tmp/privatelm_watchdog.pid
-PKG=com.orailnoor.privatelm
+PIDFILE=__WATCHDOG_PIDFILE__
+PKG=__PACKAGE_ID__
 echo $$ > "$PIDFILE"
 app_alive() {
   # Main process only: the ":cluster" worker process can outlive the UI, and
@@ -283,13 +289,13 @@ app_alive() {
   for f in /proc/[0-9]*/cmdline; do
     c=$(tr '\0' ' ' < "$f" 2>/dev/null)
     # Android pads cmdline with NULs (spaces here), so match a prefix.
-    case "$c" in "$PKG"*) return 0;; esac
+    case "$c" in "$PKG"|"$PKG "*) return 0;; esac
   done
   return 1
 }
 while true; do
   if ! app_alive; then
-    am start -n "$PKG/.MainActivity" >/dev/null 2>&1
+    am start -n "$PKG/com.orailnoor.privatelm.MainActivity" >/dev/null 2>&1
     sleep 20
   fi
   sleep 10
@@ -301,7 +307,7 @@ done
   /// process after a reboot.
   static const String _watchdogProbe = 'pid=\$(cat $_watchdogPidFile 2>/dev/null); '
       'kill -0 "\$pid" 2>/dev/null && '
-      'grep -q privatelm_watchdog /proc/\$pid/cmdline 2>/dev/null';
+      'grep -Fq "$_watchdogScriptPath" /proc/\$pid/cmdline 2>/dev/null';
 
   Future<bool> startWatchdog() async {
     if (!isSupported) return false;
@@ -310,8 +316,11 @@ done
       _log('[Watchdog] Shizuku is not running or not permitted');
       return false;
     }
-    const startCommand = "cat > $_watchdogScriptPath <<'PLM_EOF'\n"
-        '$_watchdogScript'
+    final script = _watchdogScript
+        .replaceAll('__WATCHDOG_PIDFILE__', _watchdogPidFile)
+        .replaceAll('__PACKAGE_ID__', fallbackPackageName);
+    final startCommand = "cat > $_watchdogScriptPath <<'PLM_EOF'\n"
+        '$script'
         'PLM_EOF\n'
         'chmod 755 $_watchdogScriptPath\n'
         'if [ -f $_watchdogPidFile ]; then '

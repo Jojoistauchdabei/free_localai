@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io' show Platform, Directory, File;
 import 'package:path_provider/path_provider.dart';
@@ -9,6 +10,7 @@ import 'package:llama_flutter_android/llama_flutter_android.dart';
 import 'cluster_service.dart';
 import 'hive_service.dart';
 import 'inference_linux_engine.dart';
+import 'local_tools.dart';
 import 'tps_optimizer_service.dart';
 
 /// Whether the current platform supports local inference.
@@ -653,6 +655,100 @@ class InferenceEngine {
     });
 
     return await completer.future;
+  }
+
+  /// Runs a native tool-calling round trip (Linux/Windows bridge only):
+  /// offers [LocalToolRegistry.specs] to the model, streams only parsed
+  /// content, dispatches structured tool calls through the strictly
+  /// validated registry and feeds the results back — up to [maxRounds]
+  /// rounds, then returns the model's final text.
+  ///
+  /// Throws [ToolsUnsupportedException] when the loaded bridge or platform
+  /// has no native tool support, so callers can fall back to plain text
+  /// generation instead of faking tool calls.
+  Future<String> generateWithTools({
+    required String prompt,
+    List<Map<String, String>>? conversationHistory,
+    required String systemPrompt,
+    required int maxTokens,
+    required double temperature,
+    String source = 'agent',
+    void Function(String token)? onToken,
+    bool Function()? shouldContinue,
+    int maxRounds = 4,
+  }) async {
+    final engine = _linux;
+    if (!isDesktopBridge ||
+        engine == null ||
+        PlmBridge.generateChatJsonStart == null) {
+      throw const ToolsUnsupportedException();
+    }
+    if (!engine.isModelLoaded) {
+      throw Exception('No model loaded');
+    }
+
+    final messages = <Map<String, dynamic>>[
+      {'role': 'system', 'content': systemPrompt},
+      for (final m in conversationHistory ?? const <Map<String, String>>[])
+        {'role': m['role'] ?? 'user', 'content': m['content'] ?? ''},
+      {'role': 'user', 'content': prompt},
+    ];
+
+    var reply = '';
+    for (var round = 0; round < maxRounds; round++) {
+      if (shouldContinue?.call() == false) break;
+
+      final buffer = StringBuffer();
+      await for (final piece in engine.generateChatJson(
+        messages: messages,
+        tools: LocalToolRegistry.specs,
+        toolChoice: 'auto',
+        maxTokens: maxTokens,
+        temperature: temperature,
+        topP: 1.0,
+        topK: 40,
+        minP: 0.05,
+        repeatPenalty: 1.1,
+        repeatLastN: 64,
+      )) {
+        if (shouldContinue?.call() == false) {
+          await engine.stop();
+          break;
+        }
+        buffer.write(piece);
+        onToken?.call(piece);
+      }
+      reply = buffer.toString();
+
+      final callsRaw = PlmBridge.lastToolCallsJson ?? '[]';
+      List<dynamic> calls;
+      try {
+        calls = jsonDecode(callsRaw) as List<dynamic>;
+      } catch (_) {
+        calls = const [];
+      }
+      if (calls.isEmpty || shouldContinue?.call() == false) break;
+
+      // Assistant turn with the structured calls, then one tool message
+      // per call — the format the template expects on the next round.
+      messages.add({
+        'role': 'assistant',
+        'content': reply,
+        'tool_calls': calls,
+      });
+      for (final call in calls) {
+        final map = call as Map<String, dynamic>;
+        final fn = (map['function'] ?? const <String, dynamic>{})
+            as Map<String, dynamic>;
+        final result = LocalToolRegistry.dispatch(
+          id: (map['id'] ?? '') as String,
+          name: (fn['name'] ?? '') as String,
+          argumentsJson: (fn['arguments'] ?? '') as String,
+        );
+        messages.add(result.toMessage());
+      }
+    }
+    return reply;
   }
 
   /// Linux desktop generation: full history through the bridge's chat

@@ -2,6 +2,8 @@
 /// (Web). All methods are no-ops that return appropriate errors.
 library;
 
+import 'local_tools.dart';
+
 bool get supportsLocalInference => false;
 
 bool get isRunning32Bit => false;
@@ -60,6 +62,21 @@ class InferenceEngine {
     void Function(String token)? onToken,
   }) async {
     return 'ERROR: Local inference is not available on this platform. Use Cloud mode.';
+  }
+
+  Future<String> generateWithTools({
+    required String prompt,
+    List<Map<String, String>>? conversationHistory,
+    required String systemPrompt,
+    required int maxTokens,
+    required double temperature,
+    String source = 'agent',
+    void Function(String token)? onToken,
+    bool Function()? shouldContinue,
+    int maxRounds = 4,
+  }) async {
+    // Web has no local engine at all: report honestly, never fake calls.
+    throw const ToolsUnsupportedException();
   }
 
   Future<void> stop() async {}

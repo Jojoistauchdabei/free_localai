@@ -131,6 +131,17 @@ static void push_token(const char *piece) {
     g_token_queue.emplace_back(piece);
 }
 
+// Structured tool calls parsed from the last generation ("[]" when none).
+// The raw tool-call syntax never enters g_token_queue: only parsed message
+// content is streamed, tool calls are read from here after state 2.
+static std::mutex g_tool_calls_mutex;
+static std::string g_last_tool_calls = "[]";
+
+static void set_last_tool_calls(std::string json_text) {
+    std::lock_guard<std::mutex> lock(g_tool_calls_mutex);
+    g_last_tool_calls = std::move(json_text);
+}
+
 static void set_error(std::string message) {
     g_last_error = std::move(message);
 }
@@ -503,11 +514,24 @@ static int decode_all(const std::vector<llama_token> &tokens) {
     return 0;
 }
 
-static void background_generate(std::vector<std::string> roles,
-                                std::vector<std::string> contents,
-                                double temperature, double top_p, int top_k,
-                                double min_p, double repeat_penalty,
-                                int repeat_last_n, int max_tokens, int seed) {
+// One chat generation request. Built by the C ABI entry points: either from
+// the legacy roles/contents arrays or from OpenAI-format message JSON
+// (which additionally carries assistant tool_calls and tool messages).
+struct chat_request {
+    std::vector<common_chat_msg> messages;
+    std::string  tools_json;   // OpenAI tools array; empty = no tools offered
+    std::string  tool_choice;  // "auto" | "none" | "required"; empty = auto
+    double temperature = 0.8;
+    double top_p      = 1.0;
+    int    top_k      = 40;
+    double min_p      = 0.05;
+    double repeat_penalty = 1.1;
+    int    repeat_last_n  = 64;
+    int    max_tokens     = -1;
+    int    seed           = -1;
+};
+
+static void background_generate(chat_request req) {
     g_gen_state = 1;
     g_gen_tokens = 0;
     g_stop = false;
@@ -519,16 +543,55 @@ static void background_generate(std::vector<std::string> roles,
     common_chat_templates_inputs inputs;
     inputs.add_generation_prompt = true;
     inputs.use_jinja = true;
-    for (size_t i = 0; i < roles.size(); i++) {
-        common_chat_msg msg;
-        msg.role = roles[i];
-        msg.content = contents[i];
-        inputs.messages.push_back(msg);
+    inputs.messages = std::move(req.messages);
+
+    // Offered tools go through llama.cpp's OpenAI-compatible parser so the
+    // schema reaches the Jinja template exactly like llama-server does.
+    std::unique_ptr<common_chat_session> session;
+    if (!req.tools_json.empty()) {
+        try {
+            inputs.tools = common_chat_tools_parse_oaicompat(
+                common_json::parse(req.tools_json));
+            inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(
+                req.tool_choice.empty() ? "auto" : req.tool_choice);
+        } catch (const std::exception &e) {
+            set_gen_error(std::string("Invalid tools: ") + e.what());
+            g_gen_state = 3;
+            return;
+        }
+        if (inputs.tools.empty()) req.tools_json.clear();
     }
 
-    common_chat_params params;
+    std::string prompt_str;
     try {
-        params = common_chat_templates_apply(g_tmpls.get(), inputs);
+        if (!inputs.tools.empty()) {
+            // The session renders the prompt AND parses the generated text
+            // incrementally, so tool-call syntax is separated from content.
+            session = std::make_unique<common_chat_session>(
+                g_tmpls.get(), llama_model_get_vocab(g_model), inputs);
+            prompt_str = session->prompt().str();
+
+            // A template that silently drops the schema would leave the
+            // model guessing. Refuse instead of faking tool support.
+            bool rendered = false;
+            for (const auto &tool : inputs.tools) {
+                if (prompt_str.find(tool.name) != std::string::npos) {
+                    rendered = true;
+                    break;
+                }
+            }
+            if (!rendered) {
+                set_gen_error(
+                    "TOOLS_UNSUPPORTED: chat template did not render the "
+                    "tool schema");
+                g_gen_state = 3;
+                return;
+            }
+        } else {
+            common_chat_params params =
+                common_chat_templates_apply(g_tmpls.get(), inputs);
+            prompt_str = params.prompt.str();
+        }
     } catch (const std::exception &e) {
         set_gen_error(std::string("Chat template failed: ") + e.what());
         g_gen_state = 3;
@@ -537,7 +600,7 @@ static void background_generate(std::vector<std::string> roles,
 
     std::vector<llama_token> tokens;
     try {
-        tokens = common_tokenize(g_ctx, params.prompt.str(), false, true);
+        tokens = common_tokenize(g_ctx, prompt_str, false, true);
     } catch (const std::exception &e) {
         set_gen_error(std::string("Tokenize failed: ") + e.what());
         g_gen_state = 3;
@@ -594,22 +657,28 @@ static void background_generate(std::vector<std::string> roles,
 
     llama_sampler *smpl =
         llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(smpl, llama_sampler_init_min_p((float)min_p, 1));
+    llama_sampler_chain_add(smpl, llama_sampler_init_min_p((float)req.min_p, 1));
     llama_sampler_chain_add(
-        smpl, llama_sampler_init_temp_ext((float)temperature, 0.0, 0.0));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_p((float)top_p, 1));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(top_k));
+        smpl, llama_sampler_init_temp_ext((float)req.temperature, 0.0, 0.0));
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_p((float)req.top_p, 1));
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(req.top_k));
 
     const llama_vocab *vocab = llama_model_get_vocab(g_model);
     llama_sampler_chain_add(
         smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab),
-                                           repeat_last_n, (float)repeat_penalty,
+                                           req.repeat_last_n,
+                                           (float)req.repeat_penalty,
                                            0.0f, 0.0f));
     llama_sampler_chain_add(
-        smpl, llama_sampler_init_dist(seed < 0 ? LLAMA_DEFAULT_SEED : (uint32_t)seed));
+        smpl, llama_sampler_init_dist(req.seed < 0 ? LLAMA_DEFAULT_SEED
+                                                   : (uint32_t)req.seed));
 
     std::vector<llama_token> pending{tokens.back()};
-    for (int produced = 0; produced < max_tokens; produced++) {
+    // Tool-aware runs stream only parsed message content; the session
+    // separates tool-call syntax so it never appears as plaintext.
+    std::string sent_content;
+    std::string raw_output;
+    for (int produced = 0; produced < req.max_tokens; produced++) {
         if (g_stop) break;
 
         llama_batch batch =
@@ -640,21 +709,79 @@ static void background_generate(std::vector<std::string> roles,
         if (piece.empty()) continue;
 
         g_gen_tokens++;
-        push_token(piece.c_str());
+
+        if (session) {
+            raw_output += piece;
+            // Template-declared stop sequences end the message; the stop
+            // text itself is neither fed to the parser nor streamed.
+            bool stop_hit = false;
+            for (const auto &stop : session->additional_stops()) {
+                if (!stop.empty() && raw_output.size() >= stop.size() &&
+                    raw_output.compare(raw_output.size() - stop.size(),
+                                       stop.size(), stop) == 0) {
+                    stop_hit = true;
+                    break;
+                }
+            }
+            if (stop_hit) break;
+
+            const common_chat_msg &msg = session->feed(common_chat_input(piece));
+            const std::string &content = msg.content;
+            if (content.size() > sent_content.size() &&
+                content.compare(0, sent_content.size(), sent_content) == 0) {
+                // Content only grows: stream the new suffix.
+                const std::string delta = content.substr(sent_content.size());
+                sent_content = content;
+                if (!delta.empty()) push_token(delta.c_str());
+            } else if (content != sent_content) {
+                // A partial parse revised already-emitted text (rare);
+                // resync silently and continue from the corrected prefix.
+                sent_content = content;
+            }
+        } else {
+            push_token(piece.c_str());
+        }
     }
 
     llama_sampler_free(smpl);
+
+    if (session) {
+        // Final parse (is_partial=false): complete tool calls land here even
+        // when generation was cut short by stop, cancellation or max_tokens.
+        common_chat_msg final_msg = session->finish();
+        if (!final_msg.tool_calls.empty()) {
+            std::vector<std::string> ids_cache;
+            static std::atomic<uint64_t> s_call_seq{0};
+            final_msg.set_tool_call_ids(ids_cache, []() {
+                return "call_" +
+                       std::to_string(++s_call_seq) + "_" +
+                       std::to_string(
+                           (uint64_t)std::chrono::steady_clock::now()
+                               .time_since_epoch()
+                               .count());
+            });
+            common_json calls = common_json::array();
+            for (const auto &tc : final_msg.tool_calls) {
+                common_json fn = common_json::object();
+                fn["name"] = tc.name;
+                fn["arguments"] = tc.arguments;
+                common_json call = common_json::object();
+                call["id"] = tc.id;
+                call["type"] = "function";
+                call["function"] = fn;
+                calls.push_back(call);
+            }
+            set_last_tool_calls(calls.dump());
+        } else {
+            set_last_tool_calls("[]");
+        }
+    }
+
     g_gen_state = 2;
 }
 
-static void generate_launch(std::vector<std::string> roles,
-                            std::vector<std::string> contents,
-                            double temperature, double top_p, int top_k,
-                            double min_p, double repeat_penalty,
-                            int repeat_last_n, int max_tokens, int seed) {
-    background_generate(std::move(roles), std::move(contents), temperature,
-                        top_p, top_k, min_p, repeat_penalty, repeat_last_n,
-                        max_tokens, seed);
+static void generate_launch(chat_request req) {
+    background_generate(std::move(req));
 }
 
 // ── C ABI ───────────────────────────────────────────────────────────────────
@@ -913,6 +1040,25 @@ void plm_stop() { g_stop = true; }
 // Tokens accumulate in an internal queue; Dart drains them via
 // plm_generate_take().
 // Returns 0 on success (poll plm_generate_state), -1 on immediate failure.
+// Shared tail of both start entry points: clears per-run state and spawns
+// the generation thread. Caller holds g_engine_mutex.
+static int start_generation(chat_request req) {
+    g_gen_state = 1; // synchronous, so a poll right after start sees "running"
+    g_gen_tokens = 0;
+    g_stop = false;
+    set_last_tool_calls("[]");
+    {
+        std::lock_guard<std::mutex> lock(g_token_mutex);
+        g_token_queue.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_gen_error_mutex);
+        g_gen_error.clear();
+    }
+    std::thread(generate_launch, std::move(req)).detach();
+    return 0;
+}
+
 int plm_generate_chat_start(const char **roles, const char **contents,
                             int n_messages, double temperature, double top_p,
                             int top_k, double min_p, double repeat_penalty,
@@ -931,30 +1077,97 @@ int plm_generate_chat_start(const char **roles, const char **contents,
         return -1;
     }
 
-    std::vector<std::string> role_copy, content_copy;
-    role_copy.reserve(n_messages);
-    content_copy.reserve(n_messages);
+    chat_request req;
+    req.messages.reserve(n_messages);
     for (int i = 0; i < n_messages; i++) {
-        role_copy.emplace_back(roles[i] ? roles[i] : "user");
-        content_copy.emplace_back(contents[i] ? contents[i] : "");
+        common_chat_msg msg;
+        msg.role = roles[i] ? roles[i] : "user";
+        msg.content = contents[i] ? contents[i] : "";
+        req.messages.push_back(std::move(msg));
+    }
+    req.temperature = temperature;
+    req.top_p = top_p;
+    req.top_k = top_k;
+    req.min_p = min_p;
+    req.repeat_penalty = repeat_penalty;
+    req.repeat_last_n = repeat_last_n;
+    req.max_tokens = max_tokens;
+    req.seed = seed;
+    return start_generation(std::move(req));
+}
+
+// Tool-capable entry point. request_json:
+//   {"messages": [...OpenAI format incl. tool/tool_calls...],
+//    "tools": [...]|null, "tool_choice": "auto"|"none"|"required"|null}
+// Messages and tools are validated here so malformed input fails fast with
+// -1 instead of mid-generation. Returns 0 on success.
+int plm_generate_chat_json_start(const char *request_json, double temperature,
+                                 double top_p, int top_k, double min_p,
+                                 double repeat_penalty, int repeat_last_n,
+                                 int max_tokens, int seed) {
+    std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
+    if (!g_model || !g_ctx) {
+        set_error("No model loaded");
+        return -1;
+    }
+    if (g_gen_state == 1) {
+        set_error("A generation is already running");
+        return -1;
+    }
+    if (!request_json || !*request_json) {
+        set_error("Invalid generation arguments");
+        return -1;
     }
 
-    g_gen_state = 1; // synchronous, so a poll right after start sees "running"
-    g_gen_tokens = 0;
-    g_stop = false;
-    {
-        std::lock_guard<std::mutex> lock(g_token_mutex);
-        g_token_queue.clear();
+    chat_request req;
+    req.temperature = temperature;
+    req.top_p = top_p;
+    req.top_k = top_k;
+    req.min_p = min_p;
+    req.repeat_penalty = repeat_penalty;
+    req.repeat_last_n = repeat_last_n;
+    req.max_tokens = max_tokens;
+    req.seed = seed;
+    try {
+        const common_json root = common_json::parse(request_json);
+        const common_json &msgs = root.at("messages");
+        if (!msgs.is_array() || msgs.empty()) {
+            throw std::invalid_argument("messages must be a non-empty array");
+        }
+        req.messages = common_chat_msgs_parse_oaicompat(msgs);
+        if (req.messages.empty()) {
+            throw std::invalid_argument("no messages could be parsed");
+        }
+        if (root.contains("tools") && !root.at("tools").is_null()) {
+            // Parsed eagerly (throws on malformed schemas) so the caller
+            // gets an immediate -1 rather than a mid-run failure.
+            if (!common_chat_tools_parse_oaicompat(root.at("tools")).empty()) {
+                req.tools_json = root.at("tools").dump();
+            }
+        }
+        if (root.contains("tool_choice") && !root.at("tool_choice").is_null()) {
+            if (!root.at("tool_choice").is_string()) {
+                throw std::invalid_argument("tool_choice must be a string");
+            }
+            req.tool_choice = root.at("tool_choice").get<std::string>();
+        }
+        if (!req.tools_json.empty()) {
+            common_chat_tool_choice_parse_oaicompat(
+                req.tool_choice.empty() ? "auto" : req.tool_choice);
+        }
+    } catch (const std::exception &e) {
+        set_error(std::string("Invalid request: ") + e.what());
+        return -1;
     }
-    {
-        std::lock_guard<std::mutex> lock(g_gen_error_mutex);
-        g_gen_error.clear();
-    }
-    std::thread(generate_launch, std::move(role_copy), std::move(content_copy),
-                temperature, top_p, top_k, min_p, repeat_penalty, repeat_last_n,
-                max_tokens, seed)
-        .detach();
-    return 0;
+    return start_generation(std::move(req));
+}
+
+// JSON array of the tool calls parsed from the last finished generation.
+// Empty array when the run produced none. Read after plm_generate_state()
+// reports 2 (or 3).
+const char *plm_last_tool_calls_json() {
+    std::lock_guard<std::mutex> lock(g_tool_calls_mutex);
+    return g_last_tool_calls.c_str();
 }
 
 // 0 = idle, 1 = running, 2 = success, 3 = failed

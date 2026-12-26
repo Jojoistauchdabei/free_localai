@@ -79,6 +79,9 @@ typedef _GenStartC = Int32 Function(
     Int32,
     Int32,
     Int32);
+typedef _GenJsonStartC = Int32 Function(Pointer<ffi.Utf8>, Double, Double,
+    Int32, Double, Double, Int32, Int32, Int32);
+typedef _StrC = Pointer<ffi.Utf8> Function();
 typedef _GenStateC = Int32 Function();
 typedef _GenTakeC = Int32 Function(Pointer<ffi.Utf8>, Int32);
 typedef _GenErrorC = Pointer<ffi.Utf8> Function();
@@ -144,6 +147,9 @@ typedef _GenStartD = int Function(
 typedef _GenStateD = int Function();
 typedef _GenTakeD = int Function(Pointer<ffi.Utf8>, int);
 typedef _GenErrorD = Pointer<ffi.Utf8> Function();
+typedef _GenJsonStartD = int Function(Pointer<ffi.Utf8>, double, double, int,
+    double, double, int, int, int);
+typedef _StrD = Pointer<ffi.Utf8> Function();
 typedef _TokensUsedD = int Function();
 typedef _ContextSizeD = int Function();
 typedef _TemplateSourceD = Pointer<ffi.Utf8> Function();
@@ -260,6 +266,11 @@ class PlmBridge {
   static _StopD stop = _dylib.lookupFunction<_StopC, _StopD>('plm_stop');
   static _GenStartD generateChatStart =
       _dylib.lookupFunction<_GenStartC, _GenStartD>('plm_generate_chat_start');
+  // Tool-capable entry points are looked up gracefully: an older bridge .so
+  // without them must keep the app running (callers then fall back to the
+  // plain text path instead of faking tool support).
+  static final _GenJsonStartD? generateChatJsonStart = _lookupGenJsonStart();
+  static final _StrD? _lastToolCallsFn = _lookupStr('plm_last_tool_calls_json');
   static _GenStateD generateState =
       _dylib.lookupFunction<_GenStateC, _GenStateD>('plm_generate_state');
   static _GenTakeD generateTake =
@@ -299,6 +310,33 @@ class PlmBridge {
     } catch (_) {
       return null;
     }
+  }
+
+  static _GenJsonStartD? _lookupGenJsonStart() {
+    try {
+      return _dylib.lookupFunction<_GenJsonStartC, _GenJsonStartD>(
+          'plm_generate_chat_json_start');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _StrD? _lookupStr(String symbol) {
+    try {
+      return _dylib.lookupFunction<_StrC, _StrD>(symbol);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// OpenAI-format JSON array of the tool calls parsed from the last
+  /// finished generation (`[]` when there were none). Read right after the
+  /// generation stream closes; `null` when the loaded bridge is older than
+  /// the tool-calling API.
+  static String? get lastToolCallsJson {
+    final fn = _lastToolCallsFn;
+    if (fn == null) return null;
+    return _read(fn());
   }
 
   static String _read(Pointer<ffi.Utf8> ptr) {
@@ -645,6 +683,77 @@ class LinuxLlamaEngine {
     ffi.calloc.free(rolesPtr);
     ffi.calloc.free(contentsPtr);
 
+    return _pollGeneration(rc, controller);
+  }
+
+  /// Starts a tool-capable chat generation from a full OpenAI-format message
+  /// list (system/user/assistant with tool_calls/tool results). [tools] is
+  /// the OpenAI tools array; when null or empty no schema is offered.
+  ///
+  /// Only parsed message content is streamed — native tool-call syntax never
+  /// appears in the stream. After the stream closes, read [lastToolCallsJson]
+  /// for the structured calls of this run.
+  Stream<String> generateChatJson({
+    required List<Map<String, dynamic>> messages,
+    List<Map<String, dynamic>>? tools,
+    String toolChoice = 'auto',
+    required int maxTokens,
+    required double temperature,
+    required double topP,
+    required int topK,
+    required double minP,
+    required double repeatPenalty,
+    required int repeatLastN,
+    int seed = -1,
+  }) {
+    final controller = StreamController<String>.broadcast();
+    final startFn = PlmBridge.generateChatJsonStart;
+    if (startFn == null) {
+      // Older bridge without the tool API: report honestly, never fake.
+      scheduleMicrotask(() async {
+        controller.addError(
+            'TOOLS_UNSUPPORTED: bridge has no tool-calling support');
+        await controller.close();
+      });
+      return controller.stream;
+    }
+    if (messages.isEmpty) {
+      scheduleMicrotask(() async {
+        controller.addError('Invalid generation arguments: messages is empty');
+        await controller.close();
+      });
+      return controller.stream;
+    }
+
+    final request = jsonEncode({
+      'messages': messages,
+      'tools': tools,
+      'tool_choice': toolChoice,
+    });
+    final requestPtr = request.toNativeUtf8();
+    int rc;
+    try {
+      rc = startFn(
+        requestPtr,
+        temperature,
+        topP,
+        topK,
+        minP,
+        repeatPenalty,
+        repeatLastN,
+        maxTokens,
+        seed,
+      );
+    } finally {
+      ffi.calloc.free(requestPtr);
+    }
+    return _pollGeneration(rc, controller);
+  }
+
+  /// Drains the native token queue into [controller] until the generation
+  /// finishes; surfaces immediate (-1) and mid-run (state 3) errors.
+  Stream<String> _pollGeneration(
+      int rc, StreamController<String> controller) {
     if (rc != 0) {
       final error = PlmBridge.lastErrorString();
       scheduleMicrotask(() async {

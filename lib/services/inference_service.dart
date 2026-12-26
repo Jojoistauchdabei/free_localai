@@ -5,6 +5,7 @@ import '../core/constants.dart';
 import 'device_info_service.dart';
 import 'app_log_service.dart';
 import 'cluster_service.dart';
+import 'local_tools.dart';
 import 'stop_sequence_filter.dart';
 
 // Conditionally import llama_flutter_android — only on Android
@@ -417,6 +418,116 @@ class InferenceService extends GetxService {
         flushTokenBuffer();
       }
       Get.find<AppLogService>().error('Local generation failed', details: e);
+      return 'ERROR: $e';
+    }
+  }
+
+  /// Agent-mode generation with native tool calling: offers the strictly
+  /// validated local tools to the model, runs the dispatch/result loop in
+  /// the engine and returns the model's final text.
+  ///
+  /// Falls back to plain [generate] (no tools, honest text-only reply)
+  /// whenever the loaded bridge/platform can't do native tool calls —
+  /// tool-call syntax is never faked or surfaced as text.
+  Future<String> generateWithTools({
+    required String prompt,
+    String? systemPrompt,
+    List<Map<String, String>>? conversationHistory,
+    String source = 'agent',
+    int? maxTokens,
+    List<String> stopSequences = const [],
+    void Function(String token)? onToken,
+  }) async {
+    if (!supportsLocalInference || _engine == null || !isModelLoaded.value) {
+      return 'ERROR: No model loaded. Go to Models tab to download and load one.';
+    }
+
+    final generationId = ++_generationId;
+    bool isCurrent() => generationId == _generationId;
+
+    isGenerating.value = true;
+    tokenCount.value = 0;
+    tokensPerSecond.value = 0.0;
+    generationSource.value = source;
+    streamingText.value = '';
+
+    final startTime = DateTime.now();
+    DateTime? firstVisibleTokenAt;
+
+    void handleToken(String token) {
+      if (!isCurrent()) return;
+      firstVisibleTokenAt ??= DateTime.now();
+      tokenCount.value++;
+      streamingText.value += token;
+      final speedStart = firstVisibleTokenAt ?? startTime;
+      final elapsedSeconds =
+          DateTime.now().difference(speedStart).inMilliseconds / 1000.0;
+      if (elapsedSeconds > 0) {
+        tokensPerSecond.value = tokenCount.value / elapsedSeconds;
+      }
+      onToken?.call(token);
+    }
+
+    try {
+      final temperature = _hive.getSetting<double>(
+            AppConstants.keyTemperature,
+            defaultValue: AppConstants.defaultTemperature,
+          ) ??
+          AppConstants.defaultTemperature;
+      final settingMaxTokens = _hive.getSetting<int>(
+            AppConstants.keyMaxTokens,
+            defaultValue: AppConstants.defaultMaxTokens,
+          ) ??
+          AppConstants.defaultMaxTokens;
+      final effectiveMaxTokens = (maxTokens != null && maxTokens > 0)
+          ? (maxTokens < settingMaxTokens ? maxTokens : settingMaxTokens)
+          : settingMaxTokens;
+
+      String result;
+      try {
+        result = await _engine!.generateWithTools(
+          prompt: prompt,
+          conversationHistory: conversationHistory,
+          systemPrompt: systemPrompt ?? AppConstants.systemPrompt,
+          maxTokens: effectiveMaxTokens,
+          temperature: temperature,
+          source: source,
+          onToken: handleToken,
+          shouldContinue: isCurrent,
+        );
+      } on ToolsUnsupportedException {
+        // No native tool support here: plain text generation, no faking.
+        // Release our own generation slot first so generate() doesn't wait
+        // for us (we are the ones calling it).
+        if (isCurrent()) {
+          isGenerating.value = false;
+          generationSource.value = '';
+        }
+        result = await generate(
+          prompt: prompt,
+          systemPrompt: systemPrompt,
+          conversationHistory: conversationHistory,
+          source: source,
+          maxTokens: effectiveMaxTokens,
+          stopSequences: stopSequences,
+          onToken: onToken,
+        );
+        return result;
+      }
+
+      await refreshContextInfo();
+      if (isCurrent()) {
+        isGenerating.value = false;
+        generationSource.value = '';
+      }
+      return result;
+    } catch (e) {
+      if (isCurrent()) {
+        isGenerating.value = false;
+        generationSource.value = '';
+        streamingText.value = '';
+      }
+      Get.find<AppLogService>().error('Tool generation failed', details: e);
       return 'ERROR: $e';
     }
   }

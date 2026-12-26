@@ -77,6 +77,7 @@ typedef _GenStartC = Int32 Function(
     Double,
     Double,
     Int32,
+    Int32,
     Int32);
 typedef _GenStateC = Int32 Function();
 typedef _GenTakeC = Int32 Function(Pointer<ffi.Utf8>, Int32);
@@ -84,6 +85,8 @@ typedef _GenErrorC = Pointer<ffi.Utf8> Function();
 typedef _TokensUsedC = Int32 Function();
 typedef _ContextSizeC = Int32 Function();
 typedef _TemplateSourceC = Pointer<ffi.Utf8> Function();
+typedef _MetricIntC = Int32 Function();
+typedef _MetricDoubleC = Double Function();
 typedef _FreeC = Void Function();
 
 // Dart side
@@ -136,6 +139,7 @@ typedef _GenStartD = int Function(
     double,
     double,
     int,
+    int,
     int);
 typedef _GenStateD = int Function();
 typedef _GenTakeD = int Function(Pointer<ffi.Utf8>, int);
@@ -143,6 +147,8 @@ typedef _GenErrorD = Pointer<ffi.Utf8> Function();
 typedef _TokensUsedD = int Function();
 typedef _ContextSizeD = int Function();
 typedef _TemplateSourceD = Pointer<ffi.Utf8> Function();
+typedef _MetricIntD = int Function();
+typedef _MetricDoubleD = double Function();
 typedef _FreeD = void Function();
 
 // ── Bridge wrapper ──────────────────────────────────────────────────────────
@@ -267,7 +273,33 @@ class PlmBridge {
   static _TemplateSourceD templateSource =
       _dylib.lookupFunction<_TemplateSourceC, _TemplateSourceD>(
           'plm_chat_template_source');
+  static final _MetricIntD? promptEvalTokens =
+      _lookupMetricInt('plm_prompt_eval_tokens');
+  static final _MetricDoubleD? promptEvalMs =
+      _lookupMetricDouble('plm_prompt_eval_ms');
+  static final _MetricIntD? decodeEvalTokens =
+      _lookupMetricInt('plm_decode_eval_tokens');
+  static final _MetricDoubleD? decodeEvalMs =
+      _lookupMetricDouble('plm_decode_eval_ms');
+  static final _MetricIntD? generatedTokens =
+      _lookupMetricInt('plm_generate_tokens');
   static _FreeD free = _dylib.lookupFunction<_FreeC, _FreeD>('plm_free');
+
+  static _MetricIntD? _lookupMetricInt(String symbol) {
+    try {
+      return _dylib.lookupFunction<_MetricIntC, _MetricIntD>(symbol);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _MetricDoubleD? _lookupMetricDouble(String symbol) {
+    try {
+      return _dylib.lookupFunction<_MetricDoubleC, _MetricDoubleD>(symbol);
+    } catch (_) {
+      return null;
+    }
+  }
 
   static String _read(Pointer<ffi.Utf8> ptr) {
     if (ptr == nullptr) return '';
@@ -288,6 +320,28 @@ class LinuxLoadResult {
   LinuxLoadResult({required this.success, required this.message});
 }
 
+class LinuxInferenceMetrics {
+  final int promptTokens;
+  final double promptMs;
+  final int decodeTokens;
+  final double decodeMs;
+  final int generatedTokens;
+
+  const LinuxInferenceMetrics({
+    required this.promptTokens,
+    required this.promptMs,
+    required this.decodeTokens,
+    required this.decodeMs,
+    required this.generatedTokens,
+  });
+
+  double get prefillTokensPerSecond =>
+      promptMs > 0 ? promptTokens * 1000 / promptMs : 0;
+
+  double get decodeTokensPerSecond =>
+      decodeMs > 0 ? decodeTokens * 1000 / decodeMs : 0;
+}
+
 /// Linux GGUF engine backed by libplm_bridge.so.
 class LinuxLlamaEngine {
   final _progressController = StreamController<double>.broadcast();
@@ -300,6 +354,28 @@ class LinuxLlamaEngine {
   Stream<double> get loadProgress => _progressController.stream;
 
   bool get isModelLoaded => PlmBridge.isLoaded() == 1;
+
+  LinuxInferenceMetrics? get inferenceMetrics {
+    final promptTokens = PlmBridge.promptEvalTokens;
+    final promptMs = PlmBridge.promptEvalMs;
+    final decodeTokens = PlmBridge.decodeEvalTokens;
+    final decodeMs = PlmBridge.decodeEvalMs;
+    final generatedTokens = PlmBridge.generatedTokens;
+    if (promptTokens == null ||
+        promptMs == null ||
+        decodeTokens == null ||
+        decodeMs == null ||
+        generatedTokens == null) {
+      return null;
+    }
+    return LinuxInferenceMetrics(
+      promptTokens: promptTokens(),
+      promptMs: promptMs(),
+      decodeTokens: decodeTokens(),
+      decodeMs: decodeMs(),
+      generatedTokens: generatedTokens(),
+    );
+  }
 
   String get chatTemplateSource {
     try {
@@ -526,6 +602,7 @@ class LinuxLlamaEngine {
     required double minP,
     required double repeatPenalty,
     required int repeatLastN,
+    int seed = -1,
   }) {
     final controller = StreamController<String>.broadcast();
 
@@ -556,6 +633,7 @@ class LinuxLlamaEngine {
       repeatPenalty,
       repeatLastN,
       maxTokens,
+      seed,
     );
 
     for (final p in roleNative) {

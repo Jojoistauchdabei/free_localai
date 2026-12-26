@@ -338,7 +338,9 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
     std::vector<float> tensor_split;
     // A mesh instance must expose only its selected local device; otherwise
     // every instance on one host adds all GPUs to the model split.
-    const auto local_gpus = gpu_devices(/* respect_selection */ true);
+    const auto local_gpus = n_gpu_layers == 0
+        ? std::vector<ggml_backend_dev_t>{}
+        : gpu_devices(/* respect_selection */ true);
     {
         std::lock_guard<std::mutex> lock(g_cluster_mutex);
         if (!g_cluster_endpoints.empty()) {
@@ -388,7 +390,7 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
             cluster_devices = local_gpus;
             cluster_devices.push_back(nullptr);
             params.devices = cluster_devices.data();
-            params.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : -1;
+            params.n_gpu_layers = n_gpu_layers < 0 ? -1 : n_gpu_layers;
             if (local_gpus.size() > 1) {
                 // Multi-GPU local load (e.g. integrated GPU + discrete GPU):
                 // split layers and the KV cache across the selected devices by
@@ -505,7 +507,7 @@ static void background_generate(std::vector<std::string> roles,
                                 std::vector<std::string> contents,
                                 double temperature, double top_p, int top_k,
                                 double min_p, double repeat_penalty,
-                                int repeat_last_n, int max_tokens) {
+                                int repeat_last_n, int max_tokens, int seed) {
     g_gen_state = 1;
     g_gen_tokens = 0;
     g_stop = false;
@@ -584,6 +586,7 @@ static void background_generate(std::vector<std::string> roles,
 
     // Prefill. The final token is decoded together with the first sample.
     std::vector<llama_token> prefill(tokens.begin() + keep, tokens.end() - 1);
+    llama_perf_context_reset(g_ctx);
     if (decode_all(prefill) != 0) {
         g_gen_state = 3;
         return;
@@ -602,7 +605,8 @@ static void background_generate(std::vector<std::string> roles,
         smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab),
                                            repeat_last_n, (float)repeat_penalty,
                                            0.0f, 0.0f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    llama_sampler_chain_add(
+        smpl, llama_sampler_init_dist(seed < 0 ? LLAMA_DEFAULT_SEED : (uint32_t)seed));
 
     std::vector<llama_token> pending{tokens.back()};
     for (int produced = 0; produced < max_tokens; produced++) {
@@ -647,10 +651,10 @@ static void generate_launch(std::vector<std::string> roles,
                             std::vector<std::string> contents,
                             double temperature, double top_p, int top_k,
                             double min_p, double repeat_penalty,
-                            int repeat_last_n, int max_tokens) {
+                            int repeat_last_n, int max_tokens, int seed) {
     background_generate(std::move(roles), std::move(contents), temperature,
                         top_p, top_k, min_p, repeat_penalty, repeat_last_n,
-                        max_tokens);
+                        max_tokens, seed);
 }
 
 // ── C ABI ───────────────────────────────────────────────────────────────────
@@ -912,7 +916,7 @@ void plm_stop() { g_stop = true; }
 int plm_generate_chat_start(const char **roles, const char **contents,
                             int n_messages, double temperature, double top_p,
                             int top_k, double min_p, double repeat_penalty,
-                            int repeat_last_n, int max_tokens) {
+                            int repeat_last_n, int max_tokens, int seed) {
     std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
     if (!g_model || !g_ctx) {
         set_error("No model loaded");
@@ -948,7 +952,7 @@ int plm_generate_chat_start(const char **roles, const char **contents,
     }
     std::thread(generate_launch, std::move(role_copy), std::move(content_copy),
                 temperature, top_p, top_k, min_p, repeat_penalty, repeat_last_n,
-                max_tokens)
+                max_tokens, seed)
         .detach();
     return 0;
 }
@@ -957,6 +961,22 @@ int plm_generate_chat_start(const char **roles, const char **contents,
 int plm_generate_state() { return g_gen_state; }
 
 int plm_generate_tokens() { return g_gen_tokens; }
+
+int plm_prompt_eval_tokens() {
+    return g_ctx ? llama_perf_context(g_ctx).n_p_eval : 0;
+}
+
+double plm_prompt_eval_ms() {
+    return g_ctx ? llama_perf_context(g_ctx).t_p_eval_ms : 0.0;
+}
+
+int plm_decode_eval_tokens() {
+    return g_ctx ? llama_perf_context(g_ctx).n_eval : 0;
+}
+
+double plm_decode_eval_ms() {
+    return g_ctx ? llama_perf_context(g_ctx).t_eval_ms : 0.0;
+}
 
 // Drains one token piece into [out] (capacity [cap] bytes).
 // Returns the piece length (>= 0), 0 while the queue is empty but the

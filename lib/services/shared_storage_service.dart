@@ -26,6 +26,21 @@ class SharedStorageService extends GetxService {
   static const discoveryPort = 50056;
   static const _announce = 'privatelm-storage-v1';
 
+  SharedStorageService({
+    int? storagePortOverride,
+    int? discoveryPortOverride,
+    InternetAddress? bindAddress,
+    bool enableDiscovery = true,
+  })  : _storagePort = storagePortOverride ?? storagePort,
+        _discoveryPort = discoveryPortOverride ?? discoveryPort,
+        _bindAddress = bindAddress ?? InternetAddress.anyIPv4,
+        _discoveryEnabled = enableDiscovery;
+
+  final int _storagePort;
+  final int _discoveryPort;
+  final InternetAddress _bindAddress;
+  final bool _discoveryEnabled;
+
   /// Exported roots (name → absolute directory path). Read-only.
   final shares = <String, String>{}.obs;
   final supported = (!kIsWeb).obs;
@@ -39,6 +54,7 @@ class SharedStorageService extends GetxService {
   final Map<String, _ManifestCache> _manifestCache = {};
 
   bool get isRunning => _server != null;
+  int get boundStoragePort => _server?.port ?? _storagePort;
 
   @override
   void onInit() {
@@ -61,11 +77,14 @@ class SharedStorageService extends GetxService {
   Future<void> start() async {
     if (_server != null || !supported.value) return;
     await _refreshLocalAddresses();
-    _server = await HttpServer.bind(InternetAddress.anyIPv4, storagePort);
+    _server = await HttpServer.bind(_bindAddress, _storagePort);
     _server!.listen(_handleRequest, onError: (_) {});
+    if (!_discoveryEnabled) {
+      return;
+    }
     try {
       _discovery = await RawDatagramSocket.bind(
-          InternetAddress.anyIPv4, discoveryPort,
+          _bindAddress, _discoveryPort,
           reuseAddress: true,
           reusePort: PlatformCaps.supportsReusePort(PlatformCaps.current));
       _discovery!.broadcastEnabled = true;
@@ -88,7 +107,7 @@ class SharedStorageService extends GetxService {
     if (socket == null) return;
     final payload = utf8.encode(jsonEncode({
       'type': _announce,
-      'port': storagePort,
+      'port': boundStoragePort,
       'name': Platform.localHostname,
       'shares': shares.keys.toList(),
     }));
@@ -99,7 +118,7 @@ class SharedStorageService extends GetxService {
     }
     for (final t in targets.toSet()) {
       try {
-        socket.send(payload, t, discoveryPort);
+        socket.send(payload, t, socket.port);
       } catch (_) {}
     }
   }

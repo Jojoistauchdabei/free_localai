@@ -10,13 +10,26 @@ import 'package:privatelm/services/storage/file_manifest.dart';
 void main() {
   test('SharedStorageService: Range, manifest, multi-source download', () async {
     final tmp = await Directory.systemTemp.createTemp('sst');
+    addTearDown(() async {
+      if (await tmp.exists()) await tmp.delete(recursive: true);
+    });
     final shareDir = Directory('${tmp.path}/share')..createSync();
     final data = Uint8List.fromList(List.generate(200000, (i) => (i * 3) % 256));
-    final remote = File('${shareDir.path}/big.bin')..writeAsBytesSync(data);
+    File('${shareDir.path}/big.bin').writeAsBytesSync(data);
     // identical local copy ("also on this PC")
     final localCopy = File('${tmp.path}/local.bin')..writeAsBytesSync(data);
 
-    final svc = Get.put(SharedStorageService());
+    final svc = Get.put(SharedStorageService(
+      storagePortOverride: 0,
+      bindAddress: InternetAddress.loopbackIPv4,
+      enableDiscovery: false,
+    ));
+    addTearDown(() async {
+      await svc.stop();
+      if (Get.isRegistered<SharedStorageService>()) {
+        Get.delete<SharedStorageService>();
+      }
+    });
     await svc.addShare('share', shareDir.path);
     // ensure server up
     for (var i = 0; i < 50 && !svc.isRunning; i++) {
@@ -24,10 +37,11 @@ void main() {
     }
     expect(svc.isRunning, isTrue);
 
-    final base = 'http://127.0.0.1:${SharedStorageService.storagePort}';
+    final base = 'http://127.0.0.1:${svc.boundStoragePort}';
 
     // ── Range request ───────────────────────────────────────────────────
     final client = HttpClient();
+    addTearDown(() => client.close(force: true));
     final req = await client.getUrl(Uri.parse(
         '$base/storage/read?path=${Uri.encodeComponent('share/big.bin')}'));
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=100-199');
@@ -40,6 +54,7 @@ void main() {
 
     // ── manifest ────────────────────────────────────────────────────────
     final client2 = HttpClient();
+    addTearDown(() => client2.close(force: true));
     final mreq = await client2.getUrl(Uri.parse(
         '$base/storage/manifest?path=${Uri.encodeComponent('share/big.bin')}&chunkSize=32768'));
     final mresp = await mreq.close();
@@ -72,6 +87,7 @@ void main() {
 
     // ── path sandbox: cannot escape share ───────────────────────────────
     final client3 = HttpClient();
+    addTearDown(() => client3.close(force: true));
     final evil = await client3.getUrl(Uri.parse(
         '$base/storage/read?path=${Uri.encodeComponent('share/../../etc/passwd')}'));
     final evilResp = await evil.close();
@@ -79,9 +95,6 @@ void main() {
     await evilResp.drain<void>();
     client3.close(force: true);
 
-    await svc.stop();
-    Get.delete<SharedStorageService>();
-    await tmp.delete(recursive: true);
   });
 
   test('content manifest round-trip', () async {

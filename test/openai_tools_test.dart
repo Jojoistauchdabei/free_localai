@@ -325,9 +325,14 @@ void main() {
     backend.wait = null;
     await post(body);
   });
+
+  // Opt in with an existing Qwen GGUF and the built Linux bridge:
+  // PLM_CPU_QWEN_GGUF=/path/to/qwen.gguf CUDA_VISIBLE_DEVICES=-1 \
+  // GGML_VK_VISIBLE_DEVICES='' LD_LIBRARY_PATH=build/linux/x64/debug:build/linux/x64/debug/bin \
+  // timeout -k 5s 115s flutter test --no-pub test/openai_tools_test.dart --plain-name 'native Qwen CPU over HTTP'
   final path = Platform.environment['PLM_CPU_QWEN_GGUF'];
-  if (path != null) {
-    test('native Qwen CPU over HTTP', () async {
+  if (path != null && path.isNotEmpty) {
+    test('native Qwen CPU over HTTP (JSON and SSE)', () async {
       final loader = LinuxLlamaEngine();
       addTearDown(loader.dispose);
       expect(
@@ -339,32 +344,96 @@ void main() {
               useMmap: 1),
           isNull);
       backend.native = InferenceEngine();
-      final first = await choice({
-        ...body,
-        'tools': [LocalToolRegistry.specs.last]
-      });
-      expect(first['finish_reason'], 'tool_calls');
-      final message = first['message'];
-      final c = message['tool_calls'].single;
-      expect(c['function']['name'], 'add');
-      final args = jsonDecode(c['function']['arguments']);
-      expect(args, {'a': 2, 'b': 2});
-      final last = await choice({
-        ...body,
-        'tools': [LocalToolRegistry.specs.last],
-        'messages': [
-          user,
-          message,
-          {
-            'role': 'tool',
-            'tool_call_id': c['id'],
-            'content': jsonEncode({'ok': true, 'value': args['a'] + args['b']})
-          }
-        ]
-      });
-      expect(last['finish_reason'], 'stop');
-      expect(last['message']['content'], contains('4'));
-      expect(last['message']['content'], isNot(contains('<think>')));
+      backend.loadedModelName.value = File(path).uri.pathSegments.last;
+      final addTool = LocalToolRegistry.specs
+          .singleWhere((spec) => spec['function']['name'] == 'add');
+
+      // Reuse the same CPU model, but start each conversation from scratch.
+      for (final stream in [false, true]) {
+        final history = <JsonObject>[user];
+        Future<JsonObject> turn(String finish) async {
+          final response = await send({
+            'messages': history,
+            'tools': [addTool],
+            'stream': stream,
+          });
+          final raw = await utf8.decoder.bind(response).join();
+          final context = 'stream=$stream, expected $finish';
+          expect(response.statusCode, 200, reason: '$context: $raw');
+          expect(response.headers.contentType?.mimeType,
+              stream ? 'text/event-stream' : 'application/json');
+          expect(
+              raw,
+              isNot(matches(RegExp(r'</?think>|<tool_call|<parameter=',
+                  caseSensitive: false))),
+              reason: context);
+          final JsonObject result =
+              stream ? _readSseChoice(raw) : jsonDecode(raw)['choices'].single;
+          expect(result['finish_reason'], finish, reason: context);
+          final JsonObject message = result['message'];
+          expect(message['role'], 'assistant');
+          return message;
+        }
+
+        final message = await turn('tool_calls');
+        final call = message['tool_calls'].single;
+        expect(call['id'],
+            isA<String>().having((id) => id.isNotEmpty, 'nonempty', true));
+        expect(call['type'], 'function');
+        expect(call['function']['name'], 'add');
+        final args = jsonDecode(call['function']['arguments']);
+        expect(args, {'a': 2, 'b': 2});
+        history.add(message);
+        history.add({
+          'role': 'tool',
+          'tool_call_id': call['id'],
+          'content': jsonEncode({'ok': true, 'value': args['a'] + args['b']})
+        });
+        final answer = await turn('stop');
+        expect(answer['tool_calls'], isNull);
+        expect(answer['content'], '4', reason: 'stream=$stream');
+      }
     }, timeout: const Timeout(Duration(seconds: 100)));
   }
+}
+
+// Reconstruct the assistant message a client sends back with its tool result.
+// This endpoint emits each validated call as one complete indexed delta.
+JsonObject _readSseChoice(String raw) {
+  final frames = raw.trim().split('\n\n');
+  expect(frames.removeLast(), 'data: [DONE]');
+  final parts = <JsonObject>[];
+  String? id;
+  for (final frame in frames) {
+    expect(frame, startsWith('data: '));
+    final event = jsonDecode(frame.substring(6));
+    expect(event['object'], 'chat.completion.chunk');
+    id ??= event['id'] as String;
+    expect(event['id'], id);
+    final part = event['choices'].single;
+    expect(part['index'], 0);
+    parts.add(part);
+  }
+  expect(parts.first['delta']['role'], 'assistant');
+  final terminal = parts.removeLast();
+  expect(terminal['delta'], isEmpty);
+  final content = StringBuffer();
+  final calls = <JsonObject>[];
+  for (final part in parts) {
+    expect(part['finish_reason'], isNull);
+    final delta = part['delta'];
+    content.write(delta['content'] ?? '');
+    for (final call in delta['tool_calls'] ?? []) {
+      expect(call.remove('index'), calls.length);
+      calls.add(call);
+    }
+  }
+  return {
+    'finish_reason': terminal['finish_reason'],
+    'message': {
+      'role': 'assistant',
+      'content': content.isEmpty ? null : content.toString(),
+      if (calls.isNotEmpty) 'tool_calls': calls,
+    }
+  };
 }

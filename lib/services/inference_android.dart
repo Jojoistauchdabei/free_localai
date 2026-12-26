@@ -11,6 +11,7 @@ import 'cluster_service.dart';
 import 'hive_service.dart';
 import 'inference_linux_engine.dart';
 import 'local_tools.dart';
+import 'openai_tools.dart';
 import 'tps_optimizer_service.dart';
 
 /// Whether the current platform supports local inference.
@@ -655,6 +656,28 @@ class InferenceEngine {
     });
 
     return await completer.future;
+  }
+
+  Future<ToolTurn> generateToolTurn(ToolRequest request, int maxTokens) async {
+    final engine = _linux;
+    if (engine == null || PlmBridge.generateChatJsonStart == null ||
+        PlmBridge.lastToolCallsJson == null || !engine.isModelLoaded) {
+      throw const ToolsUnsupportedException();
+    }
+    final content = await engine.generateChatJson(
+      messages: request.messages,
+      tools: request.choice == 'none' ? null : request.tools,
+      toolChoice: request.choice,
+      maxTokens: maxTokens, temperature: 0.0, topP: 1.0, topK: 40,
+      minP: 0.05, repeatPenalty: 1.1, repeatLastN: 64,
+    ).join();
+    // The bridge can return partial calls when the token budget runs out.
+    if (PlmBridge.generateState() != 2 ||
+        (PlmBridge.generatedTokens?.call() ?? maxTokens) >= maxTokens) {
+      throw StateError('Incomplete tool turn');
+    }
+    final calls = jsonDecode(PlmBridge.lastToolCallsJson!) as List;
+    return (content: content, calls: calls.cast<JsonObject>().toList());
   }
 
   /// Runs a native tool-calling round trip (Linux/Windows bridge only):

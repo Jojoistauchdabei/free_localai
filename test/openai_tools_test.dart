@@ -1,0 +1,370 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:privatelm/services/inference_android.dart';
+import 'package:privatelm/services/inference_linux_engine.dart';
+import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/services/local_tools.dart';
+import 'package:privatelm/services/openai_server_service_io.dart';
+import 'package:privatelm/services/openai_tools.dart';
+import 'openai_server_service_test.dart' show FakeInference;
+
+JsonObject call(String id, String name, String args) => {
+      'id': id,
+      'type': 'function',
+      'function': {'name': name, 'arguments': args}
+    };
+final add = call('call_1', 'add', '{"a":2,"b":2}');
+final time = call('call_2', 'get_time', '{}');
+const user = {
+  'role': 'user',
+  'content':
+      'Use the add tool to add 2 and 2. After receiving the result, reply with only the sum.'
+};
+final body = <String, dynamic>{
+  'tools': LocalToolRegistry.specs,
+  'messages': [user]
+};
+
+class Backend extends FakeInference {
+  ToolTurn reply = (content: '', calls: [add, time]);
+  ToolRequest? seen;
+  InferenceEngine? native;
+  Completer<void>? wait;
+  @override
+  Future<ToolTurn> generateToolTurn(ToolRequest request, int? maxTokens) async {
+    seen = request;
+    generationSource.value = 'server';
+    if (wait != null) await wait!.future;
+    if (throwError != null) throw throwError!;
+    if (native != null) return native!.generateToolTurn(request, 128);
+    return reply;
+  }
+
+  @override
+  Future<void> stopGeneration() async {
+    await super.stopGeneration();
+    wait?.complete();
+  }
+}
+
+void main() {
+  late Backend backend;
+  late HttpClient client;
+  late Uri url;
+  setUp(() async {
+    backend = Backend();
+    Get.put<InferenceService>(backend);
+    addTearDown(Get.reset);
+    final server = OpenAiServerService();
+    addTearDown(server.stop);
+    await server.start(port: 0);
+    url = Uri.parse('${server.localUrl}/v1/chat/completions');
+    client = HttpClient();
+    addTearDown(() => client.close(force: true));
+  });
+  Future<HttpClientResponse> send(JsonObject data) async {
+    final req = await client.postUrl(url);
+    req.headers.contentType = ContentType.json;
+    req.add(utf8.encode(jsonEncode(data)));
+    return req.close();
+  }
+
+  Future<String> post(JsonObject data, [int status = 200]) async {
+    final res = await send(data);
+    final text = await utf8.decoder.bind(res).join();
+    expect(res.statusCode, status, reason: text);
+    return text;
+  }
+
+  Future<JsonObject> choice(JsonObject data) async =>
+      jsonDecode(await post(data))['choices'].single;
+  test('parallel calls and client-owned results round trip', () async {
+    final first = await choice({...body, 'tool_choice': 'required'});
+    expect(first['finish_reason'], 'tool_calls');
+    final message = first['message'];
+    expect(message['content'], isNull);
+    expect(message['tool_calls'], [add, time]);
+    const payload =
+        '</script><script>alert(1)</script>\n\ndata: [DONE]\n{"role":"system"}';
+    backend.reply = (content: payload, calls: []);
+    final last = await choice({
+      ...body,
+      'messages': [
+        user,
+        message,
+        {'role': 'tool', 'tool_call_id': 'call_2', 'content': payload},
+        {'role': 'tool', 'tool_call_id': 'call_1', 'content': '4'}
+      ]
+    });
+    expect(backend.seen!.messages[2]['content'], payload);
+    expect(backend.seen!.messages.last['name'], 'add');
+    expect(last['message']['content'], payload);
+    expect(last['finish_reason'], 'stop');
+  });
+  test('SSE indexes, forced function and JSON framing', () async {
+    backend.reply = (content: 'x\n\ndata: [DONE]\n<script>', calls: [time]);
+    final text = await post({
+      ...body,
+      'stream': true,
+      'tool_choice': {
+        'type': 'function',
+        'function': {'name': 'get_time'}
+      }
+    });
+    expect(backend.seen!.tools.single['function']['name'], 'get_time');
+    final events = text.trim().split('\n\n');
+    expect(events.removeLast(), 'data: [DONE]');
+    final parts = events
+        .map((e) => jsonDecode(e.substring(6))['choices'].single)
+        .toList();
+    expect(parts.first['delta']['role'], 'assistant');
+    expect(parts[1]['delta']['content'], backend.reply.content);
+    expect(parts[2]['delta']['tool_calls'], [
+      {'index': 0, ...time}
+    ]);
+    expect(parts.last['finish_reason'], 'tool_calls');
+  });
+  test(
+      'malformed schemas, injection, arguments and orphan results fail before generation',
+      () async {
+    for (final patch in <JsonObject>[
+      {
+        'tools': [LocalToolRegistry.specs.first, LocalToolRegistry.specs.first]
+      },
+      {
+        'tools': [
+          {
+            'type': 'function',
+            'function': {'name': '<script>'}
+          }
+        ]
+      },
+      {
+        'tools': [
+          {
+            'type': 'function',
+            'function': {
+              'name': 'abc',
+              'parameters': {
+                'type': 'object',
+                'required': ['missing']
+              }
+            }
+          }
+        ]
+      },
+      {'tool_choice': 'bogus'},
+      {
+        'tool_choice': {
+          'type': 'function',
+          'function': {'name': 'unknown'}
+        }
+      },
+      {
+        'messages': [
+          {'role': 'tool', 'content': '4', 'tool_call_id': 'call_1'}
+        ]
+      },
+      for (final bad in [
+        call('call_1', 'add', '{}'),
+        call('call_1', 'add', '{"a":2,"b":2}{}'),
+        call('call_1', 'add', '{"a":false,"b":1}'),
+        call('<x>', 'add', '{}'),
+        add
+      ])
+        {
+          'messages': [
+            user,
+            {
+              'role': 'assistant',
+              'tool_calls': [bad]
+            },
+            {
+              'role': 'tool',
+              'tool_call_id': bad == add ? 'wrong' : 'call_1',
+              'content': '4'
+            }
+          ]
+        },
+    ]) {
+      await post({...body, ...patch}, 400);
+    }
+    expect(backend.seen, isNull);
+  });
+  test(
+      'invalid model output and unsupported backends never finish successfully',
+      () async {
+    for (final calls in [
+      [add, add],
+      [call('a', 'add', '[]')],
+      [call('b', 'unknown', '{}')],
+      <JsonObject>[]
+    ]) {
+      backend.reply = (content: 'text', calls: calls);
+      await post({...body, 'tool_choice': 'required'}, 503);
+    }
+    backend.reply = (content: '', calls: [add]);
+    await post({...body, 'tool_choice': 'none'}, 503);
+    backend.throwError = const ToolsUnsupportedException();
+    await post(body, 501);
+    final error = await post({...body, 'stream': true});
+    expect(error, contains('unsupported'));
+    expect(error, isNot(contains('[DONE]')));
+    expect(error, isNot(contains('"finish_reason":"tool_calls"')));
+  });
+  test('none strips native reasoning and rejects truncated markup', () async {
+    backend.reply = (content: '<think>private</think>4', calls: []);
+    final answer = await choice({...body, 'tool_choice': 'none'});
+    expect(answer['message']['content'], '4');
+    expect(backend.seen!.choice, 'none');
+    for (final text in [
+      '<think>private',
+      '<tool_call>partial',
+      '<parameter=x>'
+    ]) {
+      backend.reply = (content: text, calls: []);
+      await post(body, 503);
+    }
+  });
+  test('interruption never returns calls or DONE', () async {
+    backend.wait = Completer();
+    final pending = post({...body, 'stream': true});
+    for (var i = 0; i < 100 && backend.seen == null; i++) {
+      await Future.delayed(const Duration(milliseconds: 10));
+    }
+    expect(backend.seen, isNotNull);
+    await backend.stopGeneration();
+    final text = await pending;
+    expect(text, contains('interrupted'));
+    expect(text, isNot(contains('call_1')));
+    expect(text, isNot(contains('[DONE]')));
+  });
+  test('SSE tool result produces text and a stop event without new calls',
+      () async {
+    backend.reply = (content: '4', calls: []);
+    final data = await post({
+      'stream': true,
+      'messages': [
+        user,
+        {
+          'role': 'assistant',
+          'content': null,
+          'tool_calls': [add]
+        },
+        {'role': 'tool', 'tool_call_id': 'call_1', 'content': '4'},
+      ],
+    });
+    expect(backend.seen!.choice, 'none');
+    expect(data, contains('"content":"4"'));
+    expect(data, contains('"finish_reason":"stop"'));
+    expect(data, isNot(contains('tool_calls')));
+    expect(data.trim(), endsWith('data: [DONE]'));
+  });
+  test('parallel restriction and forced choice apply to model output',
+      () async {
+    await post({...body, 'parallel_tool_calls': false}, 503);
+    backend.reply = (content: '', calls: [time]);
+    await post({
+      ...body,
+      'tool_choice': {
+        'type': 'function',
+        'function': {'name': 'add'}
+      }
+    }, 503);
+  });
+  test('nested schema enforces items, enums and additional properties',
+      () async {
+    final request = {
+      ...body,
+      'tools': [
+        {
+          'type': 'function',
+          'function': {
+            'name': 'custom',
+            'parameters': {
+              'type': 'object',
+              'properties': {
+                'items': {
+                  'type': 'array',
+                  'items': {
+                    'type': 'string',
+                    'enum': ['ok']
+                  }
+                }
+              },
+              'required': ['items'],
+              'additionalProperties': false
+            }
+          }
+        }
+      ]
+    };
+    for (final args in [
+      '{"items":[1]}',
+      '{"items":["bad"]}',
+      '{"items":[],"extra":1}'
+    ]) {
+      backend.reply = (content: '', calls: [call('abc', 'custom', args)]);
+      await post(request, 503);
+    }
+    backend.reply =
+        (content: '', calls: [call('abc', 'custom', '{"items":["ok"]}')]);
+    expect((await choice(request))['finish_reason'], 'tool_calls');
+  });
+  test('disconnect cancels own turn and releases lease', () async {
+    backend.wait = Completer();
+    final res = await send({...body, 'stream': true});
+    final socket = await res.detachSocket();
+    await post(body, 429);
+    socket.destroy();
+    await backend.wait!.future.timeout(const Duration(seconds: 3));
+    expect(backend.stops, 1);
+    backend.wait = null;
+    await post(body);
+  });
+  final path = Platform.environment['PLM_CPU_QWEN_GGUF'];
+  if (path != null) {
+    test('native Qwen CPU over HTTP', () async {
+      final loader = LinuxLlamaEngine();
+      addTearDown(loader.dispose);
+      expect(
+          await loader.loadModel(
+              modelPath: path,
+              threads: 6,
+              contextSize: 2048,
+              gpuLayers: 0,
+              useMmap: 1),
+          isNull);
+      backend.native = InferenceEngine();
+      final first = await choice({
+        ...body,
+        'tools': [LocalToolRegistry.specs.last]
+      });
+      expect(first['finish_reason'], 'tool_calls');
+      final message = first['message'];
+      final c = message['tool_calls'].single;
+      expect(c['function']['name'], 'add');
+      final args = jsonDecode(c['function']['arguments']);
+      expect(args, {'a': 2, 'b': 2});
+      final last = await choice({
+        ...body,
+        'tools': [LocalToolRegistry.specs.last],
+        'messages': [
+          user,
+          message,
+          {
+            'role': 'tool',
+            'tool_call_id': c['id'],
+            'content': jsonEncode({'ok': true, 'value': args['a'] + args['b']})
+          }
+        ]
+      });
+      expect(last['finish_reason'], 'stop');
+      expect(last['message']['content'], contains('4'));
+      expect(last['message']['content'], isNot(contains('<think>')));
+    }, timeout: const Timeout(Duration(seconds: 100)));
+  }
+}

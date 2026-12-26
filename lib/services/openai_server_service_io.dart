@@ -11,6 +11,8 @@ import 'package:flutter/services.dart' show rootBundle;
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
 import 'inference_service.dart';
+import 'local_tools.dart';
+import 'openai_tools.dart';
 import 'mesh/mesh_logic.dart';
 import 'mesh_service.dart';
 import 'system_ai_service.dart';
@@ -21,6 +23,7 @@ class OpenAiServerService {
   bool _starting = false;
   int _listenerEpoch = 0;
   Object? _busy;
+  void Function()? _cancelToolTurn;
   bool _networkBound = false;
   final _activeStreams = <_SseStream>{};
   String? _apiKey;
@@ -97,6 +100,7 @@ class OpenAiServerService {
     ++_listenerEpoch;
     final server = _server;
     _server = null;
+    _cancelToolTurn?.call();
     for (final stream in _activeStreams.toList()) {
       stream.abort();
     }
@@ -368,6 +372,10 @@ class OpenAiServerService {
     final body = await _readJson(request);
     final requestedModel = _requestedModel(body);
     final inference = Get.find<InferenceService>();
+    final toolMode = ToolRequest.applies(body);
+    if (toolMode && (_isMeshModelId(requestedModel) || _isSystemModel(requestedModel))) {
+      throw const _ApiRequestError(501, 'Tools require a local GGUF model');
+    }
     // A model hosted on another mesh device: forward the prompt there.
     if (_isMeshModelId(requestedModel)) {
       await _handleMeshChatCompletions(request, body, requestedModel!);
@@ -380,7 +388,7 @@ class OpenAiServerService {
         systemAi.isSupportedPlatform &&
         (_isSystemModel(requestedModel) ||
             (!inference.isModelLoaded.value && _systemAiReady));
-    if (useSystemAi) {
+    if (useSystemAi && !toolMode) {
       await _handleSystemChatCompletions(request, body, systemAi);
       return;
     }
@@ -388,6 +396,10 @@ class OpenAiServerService {
     if (lease == null) return;
     final tempFiles = <File>[];
     try {
+      if (toolMode) {
+        await _toolCompletion(request, body, inference);
+        return;
+      }
       // One model is loaded at a time, and clients (PC chat apps, editors)
       // often send their own model name: serve the loaded model regardless,
       // as llama-server and LM Studio do.
@@ -433,6 +445,77 @@ class OpenAiServerService {
     } finally {
       _release(lease);
       await _deleteFiles(tempFiles);
+    }
+  }
+
+  Future<void> _toolCompletion(HttpRequest request, Map<String, dynamic> body,
+      InferenceService inference) async {
+    final limit = _maxTokens(body);
+    final stops = _stop(body);
+    late final ToolRequest turn;
+    try {
+      turn = ToolRequest(body);
+    } catch (_) {
+      throw const _ApiRequestError(400, 'Invalid tool schema, choice or message history');
+    }
+    final model = inference.loadedModelName.value;
+    final epoch = _listenerEpoch;
+    final before = inference.stopCount;
+    var active = false;
+    var cancelled = false;
+    void cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      if (active && inference.stopCount == before &&
+          inference.generationSource.value == 'server') {
+        unawaited(inference.stopGeneration().catchError((_) {}));
+      }
+    }
+
+    _SseStream? stream;
+    _CompletionStreamWriter? writer;
+    if (body['stream'] == true) {
+      stream = await _openStream(request, onDisconnect: cancel);
+      writer = _CompletionStreamWriter(stream, id: 'chatcmpl-${_id()}',
+          model: model, chat: true, stops: stops);
+      writer._role();
+    } else {
+      unawaited(request.response.done.then<void>((_) => cancel(),
+          onError: (Object _, StackTrace __) => cancel()));
+    }
+    try {
+      if (cancelled || epoch != _listenerEpoch) return;
+      _cancelToolTurn = cancel;
+      active = true;
+      final result = await inference.generateToolTurn(turn, limit);
+      active = false;
+      if (cancelled || epoch != _listenerEpoch || before != inference.stopCount) {
+        throw StateError('Interrupted');
+      }
+      // Hold calls until native parsing and validation are both complete.
+      final validated = turn.validate(result);
+      final calls = validated.calls;
+      final text = _applyStop(validated.content, stops);
+      if (calls.isNotEmpty && text != validated.content) throw StateError('Stopped');
+      if (writer != null) {
+        writer.finishTurn(text, calls);
+      } else {
+        await _json(request, _chatResponse(model, text, calls));
+      }
+    } catch (error) {
+      active = false;
+      if (cancelled) return;
+      final unsupported = error is ToolsUnsupportedException ||
+          error.toString().startsWith('TOOLS_UNSUPPORTED');
+      final message = unsupported ? 'Tool calling unsupported' : 'Tool generation failed or interrupted';
+      if (writer != null) {
+        writer.error(message, unsupported ? 'unsupported' : 'model_error');
+      } else {
+        throw _ApiRequestError(unsupported ? 501 : 503, message);
+      }
+    } finally {
+      _cancelToolTurn = null;
+      if (stream != null) await _closeStream(stream);
     }
   }
 
@@ -1047,7 +1130,8 @@ class OpenAiServerService {
     await stream.close();
   }
 
-  Map<String, dynamic> _chatResponse(String model, String text) {
+  Map<String, dynamic> _chatResponse(String model, String text,
+      [List<JsonObject> calls = const []]) {
     return {
       'id': 'chatcmpl-${_id()}',
       'object': 'chat.completion',
@@ -1056,8 +1140,12 @@ class OpenAiServerService {
       'choices': [
         {
           'index': 0,
-          'message': {'role': 'assistant', 'content': text},
-          'finish_reason': 'stop',
+          'message': {
+            'role': 'assistant',
+            'content': calls.isNotEmpty && text.isEmpty ? null : text,
+            if (calls.isNotEmpty) 'tool_calls': calls,
+          },
+          'finish_reason': calls.isEmpty ? 'stop' : 'tool_calls',
         }
       ],
     };
@@ -1320,7 +1408,7 @@ class _CompletionStreamWriter {
   final int _created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
   bool _roleSent = false;
 
-  void _chunk({String? content, bool role = false, String? reason}) {
+  void _chunk({List<JsonObject>? calls, String? content, bool role = false, String? reason}) {
     _sse.event({
       'id': id,
       'object': chat ? 'chat.completion.chunk' : 'text_completion',
@@ -1332,6 +1420,7 @@ class _CompletionStreamWriter {
           if (chat)
             'delta': {
               if (role) 'role': 'assistant',
+              if (calls != null) 'tool_calls': calls,
               if (content != null) 'content': content,
             }
           else
@@ -1358,6 +1447,17 @@ class _CompletionStreamWriter {
     if (text.isEmpty || _filter.stopped) return;
     _received.write(text);
     _content(_filter.add(text));
+  }
+
+  void finishTurn(String text, List<JsonObject> calls) {
+    _content(text);
+    if (calls.isNotEmpty) {
+      _chunk(calls: [
+        for (var i = 0; i < calls.length; i++) {'index': i, ...calls[i]},
+      ]);
+    }
+    _chunk(reason: calls.isEmpty ? 'stop' : 'tool_calls');
+    _sse.raw('data: [DONE]\n\n');
   }
 
   void finish(String result, {String errorType = 'model_error'}) {

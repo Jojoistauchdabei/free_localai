@@ -3,6 +3,7 @@
 library;
 
 import 'local_tools.dart';
+import 'openai_tools.dart';
 
 bool get supportsLocalInference => false;
 
@@ -63,6 +64,9 @@ class InferenceEngine {
   }) async {
     return 'ERROR: Local inference is not available on this platform. Use Cloud mode.';
   }
+
+  Future<ToolTurn> generateToolTurn(ToolRequest request, int maxTokens) =>
+      throw const ToolsUnsupportedException();
 
   Future<String> generateWithTools({
     required String prompt,

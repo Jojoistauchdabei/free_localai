@@ -6,6 +6,7 @@ import 'device_info_service.dart';
 import 'app_log_service.dart';
 import 'cluster_service.dart';
 import 'local_tools.dart';
+import 'openai_tools.dart';
 import 'stop_sequence_filter.dart';
 
 // Conditionally import llama_flutter_android — only on Android
@@ -419,6 +420,30 @@ class InferenceService extends GetxService {
       }
       Get.find<AppLogService>().error('Local generation failed', details: e);
       return 'ERROR: $e';
+    }
+  }
+
+  /// One client-owned turn. The HTTP client supplies any tool results.
+  Future<ToolTurn> generateToolTurn(ToolRequest request, int? maxTokens) async {
+    final engine = _engine;
+    if (engine == null || !isModelLoaded.value || isGenerating.value) {
+      throw const ToolsUnsupportedException();
+    }
+    final limit = _hive.getSetting<int>(AppConstants.keyMaxTokens,
+        defaultValue: AppConstants.defaultMaxTokens) ?? AppConstants.defaultMaxTokens;
+    final id = ++_generationId;
+    isGenerating.value = true;
+    generationSource.value = 'server';
+    try {
+      final result = await engine.generateToolTurn(request,
+          maxTokens == null || maxTokens > limit ? limit : maxTokens);
+      if (id != _generationId) throw StateError('Interrupted');
+      return result;
+    } finally {
+      if (id == _generationId) {
+        generationSource.value = '';
+        isGenerating.value = false;
+      }
     }
   }
 

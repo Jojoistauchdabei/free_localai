@@ -1831,6 +1831,15 @@ bool llama_model_loader::load_all_data(
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
+#if defined(__linux__) && !defined(__ANDROID__)
+                if (get_arch() == LLM_ARCH_DEEPSEEK41 && cur->type == GGML_TYPE_IQ1_S &&
+                    cur->ne[2] > 1 && strstr(cur->name, "_exps.weight")) {
+                    const char * enabled = getenv("PLM_PREFETCH_EXPERTS");
+                    if (enabled && strcmp(enabled, "1") == 0) {
+                        cur->flags |= GGML_TENSOR_FLAG_PREFETCH_EXPERTS;
+                    }
+                }
+#endif
 
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {

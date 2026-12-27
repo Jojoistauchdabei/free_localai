@@ -15,6 +15,10 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1599,6 +1603,23 @@ static void ggml_compute_forward_mul_mat_id(
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    // During single-token decode, issue one advisory read per selected expert
+    // before the row-group barrier. A failed hint leaves normal paging intact.
+    if ((src0->flags & GGML_TENSOR_FLAG_PREFETCH_EXPERTS) && ids->ne[1] == 1) {
+        const long page = sysconf(_SC_PAGESIZE);
+        for (int id = ith; page > 0 && id < n_ids; id += nth) {
+            const int32_t expert = *(const int32_t *) ((const char *) ids->data + id*ids->nb[0]);
+            if (expert < 0 || expert >= n_as) {
+                continue;
+            }
+            const uintptr_t start = (uintptr_t) src0->data + expert*nb02;
+            const size_t offset = start % (size_t) page;
+            (void) madvise((void *) (start - offset), offset + nb02, MADV_WILLNEED);
+        }
+    }
+#endif
 
     void * wdata_cur = params->wdata;
 

@@ -29,6 +29,7 @@ class AppConstants {
 
   /// Automatically find and connect to the T3 Code server in the LAN.
   static const String keyT3AutoConnect = 't3_auto_connect';
+
   /// New T3 threads require approvals unless explicitly opted into full access.
   static const String keyT3RuntimeMode = 't3_runtime_mode';
   static const String keyT3ThreadRuntimeMode = 't3_thread_runtime_mode';
@@ -580,6 +581,18 @@ class AppConstants {
           'DeepSeek V4.1 Flash shard 1; all four shards must be imported before loading',
       'template': 'chatml',
       'recommended': 'uncensored',
+    },
+    {
+      'name': 'DeepSeek V4.1 Flash (IQ1_S + Engram)',
+      'filename': 'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf',
+      'url':
+          'https://huggingface.co/davidondrej/DeepSeek-V4.1-Flash-1214-Cloudroom-GGUF/resolve/main/DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf',
+      'size': '115.8 GB',
+      'description':
+          'Requires the separate Engram GGUF in the same model folder: engram-DeepSeek-V4.1-Flash-1214-IQ4_NL.gguf (110.6 GB). Import both files before loading.',
+      'extra_shard_filename': 'engram-DeepSeek-V4.1-Flash-1214-IQ4_NL.gguf',
+      'template': 'chatml',
+      'recommended': 'general,uncensored',
     },
     {
       'name': 'AnyLoRA (SD 1.5)',

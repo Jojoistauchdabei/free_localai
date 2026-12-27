@@ -60,6 +60,10 @@ typedef _LoadStartExC = Int32 Function(
     Int32, // use mmap (-1 auto, 0 no, 1 yes)
     Int32, // use mlock
     Pointer<NativeFunction<_ProgressNative>>);
+typedef _LoadStartWithShardC = Int32 Function(
+    Pointer<ffi.Utf8>, Pointer<ffi.Utf8>, Int32, Int32, Int32, Int32, Int32,
+    Int32, Int32, Int32, Int32, Int32, Int32,
+    Pointer<NativeFunction<_ProgressNative>>);
 typedef _KvTypeFromNameC = Int32 Function(Pointer<ffi.Utf8>);
 typedef _SetPrefixReuseC = Void Function(Int32);
 typedef _LoadStateC = Int32 Function();
@@ -125,6 +129,9 @@ typedef _LoadStartExD = int Function(
     int,
     int,
     Pointer<NativeFunction<_ProgressNative>>);
+typedef _LoadStartWithShardD = int Function(
+    Pointer<ffi.Utf8>, Pointer<ffi.Utf8>, int, int, int, int, int, int, int,
+    int, int, int, int, Pointer<NativeFunction<_ProgressNative>>);
 typedef _KvTypeFromNameD = int Function(Pointer<ffi.Utf8>);
 typedef _SetPrefixReuseD = void Function(int);
 typedef _LoadStateD = int Function();
@@ -201,6 +208,8 @@ class PlmBridge {
   /// Optional newer ABI: full context tuning. Missing on old bundled
   /// libraries, in which case the plain load call is used.
   static final _LoadStartExD? loadStartEx = _lookupLoadStartEx();
+  static final _LoadStartWithShardD? loadStartWithShard =
+      _lookupLoadStartWithShard();
   static final _KvTypeFromNameD? kvTypeFromName = _lookupKvTypeFromName();
   static final _SetPrefixReuseD? setPrefixReuse =
       _lookupPrefixReuse();
@@ -229,6 +238,15 @@ class PlmBridge {
     try {
       return _dylib.lookupFunction<_LoadStartExC, _LoadStartExD>(
           'plm_load_start_ex');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _LoadStartWithShardD? _lookupLoadStartWithShard() {
+    try {
+      return _dylib.lookupFunction<_LoadStartWithShardC,
+          _LoadStartWithShardD>('plm_load_start_ex_with_shard');
     } catch (_) {
       return null;
     }
@@ -553,6 +571,7 @@ class LinuxLlamaEngine {
   Future<String?> loadModel({
     required String modelPath,
     String? mmprojPath,
+    String? extraShardPath,
     required int threads,
     required int contextSize,
     int gpuLayers = 0,
@@ -576,9 +595,36 @@ class LinuxLlamaEngine {
     final mmprojPtr = hasMmproj
         ? mmprojPath!.toNativeUtf8()
         : Pointer<ffi.Utf8>.fromAddress(0);
+    final hasExtraShard = (extraShardPath ?? '').isNotEmpty;
+    final extraShardPtr = hasExtraShard
+        ? extraShardPath!.toNativeUtf8()
+        : Pointer<ffi.Utf8>.fromAddress(0);
     int rc;
     final ex = PlmBridge.loadStartEx;
-    if (ex != null) {
+    final withShard = PlmBridge.loadStartWithShard;
+    if (hasExtraShard && withShard == null) {
+      ffi.calloc.free(pathPtr);
+      if (hasMmproj) ffi.calloc.free(mmprojPtr);
+      ffi.calloc.free(extraShardPtr);
+      return 'This llama.cpp bridge does not support extra GGUF shards. Rebuild the app and try again.';
+    } else if (hasExtraShard) {
+      rc = withShard!(
+        pathPtr,
+        extraShardPtr,
+        contextSize,
+        threads,
+        threadsBatch,
+        gpuLayers,
+        nBatch,
+        nUbatch,
+        flashAttn,
+        PlmBridge.kvType(kvTypeK),
+        PlmBridge.kvType(kvTypeV),
+        useMmap,
+        useMlock,
+        nullptr,
+      );
+    } else if (ex != null) {
       rc = ex(
         pathPtr,
         contextSize,
@@ -600,6 +646,7 @@ class LinuxLlamaEngine {
     }
     ffi.calloc.free(pathPtr);
     if (hasMmproj) ffi.calloc.free(mmprojPtr);
+    if (hasExtraShard) ffi.calloc.free(extraShardPtr);
     if (rc != 0) return PlmBridge.lastErrorString();
 
     final completer = Completer<String?>();

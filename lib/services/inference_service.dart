@@ -73,6 +73,7 @@ class InferenceService extends GetxService {
     String? modelRuntime,
     bool enableLiteRtVision = false,
     String? mmprojPath,
+    String? extraShardPath,
   }) async {
     if (!supportsLocalInference) {
       return 'ERROR: Local inference is not available on this platform. Use Cloud mode.';
@@ -172,6 +173,7 @@ class InferenceService extends GetxService {
         enableLiteRtVision: enableLiteRtVision,
         allowGgufGpu: allowGgufGpu && clusterWorkers == 0,
         mmprojPath: mmprojPath,
+        extraShardPath: extraShardPath,
       );
 
       if (!result.success) {
@@ -624,6 +626,7 @@ class InferenceService extends GetxService {
     required bool enableLiteRtVision,
     bool allowGgufGpu = false,
     String? mmprojPath,
+    String? extraShardPath,
   }) async {
     // Auto fast: if a LiteRT GPU load fails, retry this load on the CPU.
     // Nothing is remembered — the next load tries the GPU again.
@@ -640,6 +643,7 @@ class InferenceService extends GetxService {
         forceLiteRtCpu: true,
         clearLiteRtCache: true,
         enableLiteRtVision: enableLiteRtVision,
+        extraShardPath: extraShardPath,
         onProgress: (p) => modelLoadProgress.value = _normalizeProgress(p),
       );
     }
@@ -657,6 +661,7 @@ class InferenceService extends GetxService {
         enableLiteRtVision: enableLiteRtVision,
         allowGgufGpu: allowGgufGpu,
         mmprojPath: mmprojPath,
+        extraShardPath: extraShardPath,
         onProgress: (p) => modelLoadProgress.value = _normalizeProgress(p),
       );
       if (result.success || !fallbackToCpu) return result;

@@ -329,8 +329,10 @@ static bool load_progress_cb(float progress, void * /*user*/) {
     return !g_stop; // returning true continues the load
 }
 
-static void background_load(std::string model_path, int n_ctx, int n_threads,
-                            int n_gpu_layers, PlmLoadConfig cfg) {
+static void background_load(std::string model_path,
+                            std::string extra_shard_path, int n_ctx,
+                            int n_threads, int n_gpu_layers,
+                            PlmLoadConfig cfg) {
     g_load_state = 1;
     g_load_progress = 0.0f;
 
@@ -424,7 +426,21 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
         }
     }
 
-    llama_model *model = llama_model_load_from_file(model_path.c_str(), params);
+    // A null device pointer lets llama.cpp schedule individual operations
+    // on Vulkan even with zero GPU layers. Keep the CPU shard path on CPU.
+    ggml_backend_dev_t cpu_only[] = {nullptr};
+    if (!extra_shard_path.empty() && n_gpu_layers == 0 && !params.devices) {
+        params.devices = cpu_only;
+    }
+    llama_model *model = nullptr;
+    if (extra_shard_path.empty()) {
+        model = llama_model_load_from_file(model_path.c_str(), params);
+    } else {
+        params.load_mode = LLAMA_LOAD_MODE_MMAP;
+        params.lazy_mode = LLAMA_LAZY_MODE_ON;
+        const char *paths[] = {model_path.c_str(), extra_shard_path.c_str()};
+        model = llama_model_load_from_splits(paths, 2, params);
+    }
     if (!model) {
         set_load_error("Model load failed: could not read GGUF file");
         g_load_state = 3;
@@ -479,9 +495,11 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
     g_load_state = 2;
 }
 
-static void load_launch(std::string model_path, int n_ctx, int n_threads,
-                        int n_gpu_layers, PlmLoadConfig cfg) {
-    background_load(std::move(model_path), n_ctx, n_threads, n_gpu_layers, cfg);
+static void load_launch(std::string model_path, std::string extra_shard_path,
+                        int n_ctx, int n_threads, int n_gpu_layers,
+                        PlmLoadConfig cfg) {
+    background_load(std::move(model_path), std::move(extra_shard_path), n_ctx,
+                    n_threads, n_gpu_layers, cfg);
 }
 
 // ── Generation worker ───────────────────────────────────────────────────────
@@ -964,7 +982,8 @@ int plm_kv_type_from_name(const char *name) {
 
 static int load_start_impl(const char *model_path, int n_ctx, int n_threads,
                            int n_gpu_layers, PlmLoadConfig cfg,
-                           void (*progress_cb)(float)) {
+                           void (*progress_cb)(float),
+                           const char *extra_shard_path = nullptr) {
     std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
     if (g_model) {
         set_error("A model is already loaded");
@@ -987,8 +1006,10 @@ static int load_start_impl(const char *model_path, int n_ctx, int n_threads,
         std::lock_guard<std::mutex> lock(g_load_error_mutex);
         g_load_error.clear();
     }
-    std::thread(load_launch, std::string(model_path), n_ctx, n_threads,
-                n_gpu_layers, cfg)
+    std::thread(load_launch, std::string(model_path),
+                extra_shard_path && *extra_shard_path
+                    ? std::string(extra_shard_path) : std::string(),
+                n_ctx, n_threads, n_gpu_layers, cfg)
         .detach();
     return 0;
 }
@@ -1018,6 +1039,26 @@ int plm_load_start_ex(const char *model_path, int n_ctx, int n_threads,
     cfg.use_mlock = use_mlock;
     return load_start_impl(model_path, n_ctx, n_threads, n_gpu_layers, cfg,
                            progress_cb);
+}
+
+// Extended load with one optional PLE/Engram sidecar. Keep the existing ABI
+// stable for older Dart clients and bridge consumers.
+int plm_load_start_ex_with_shard(
+        const char *model_path, const char *extra_shard_path,
+        int n_ctx, int n_threads, int n_threads_batch, int n_gpu_layers,
+        int n_batch, int n_ubatch, int flash_attn, int type_k, int type_v,
+        int use_mmap, int use_mlock, void (*progress_cb)(float)) {
+    PlmLoadConfig cfg;
+    cfg.n_batch = n_batch;
+    cfg.n_ubatch = n_ubatch;
+    cfg.n_threads_batch = n_threads_batch;
+    cfg.flash_attn = flash_attn;
+    cfg.type_k = type_k;
+    cfg.type_v = type_v;
+    cfg.use_mmap = use_mmap;
+    cfg.use_mlock = use_mlock;
+    return load_start_impl(model_path, n_ctx, n_threads, n_gpu_layers, cfg,
+                           progress_cb, extra_shard_path);
 }
 
 // 0 = idle, 1 = running, 2 = success, 3 = failed

@@ -87,6 +87,7 @@ class InferenceEngine {
     bool enableLiteRtVision = false,
     bool allowGgufGpu = true,
     String? mmprojPath,
+    String? extraShardPath,
     void Function(double)? onProgress,
   }) async {
     _disposed = false;
@@ -115,7 +116,16 @@ class InferenceEngine {
         modelPath,
         contextSize: contextSize,
         mmprojPath: mmprojPath,
+        extraShardPath: extraShardPath,
         onProgress: onProgress,
+      );
+    }
+
+    if (extraShardPath != null && extraShardPath.isNotEmpty) {
+      return LoadResult(
+        success: false,
+        message:
+            'This model needs an extra GGUF shard; companion-shard loading is currently supported by the Linux desktop bridge only.',
       );
     }
 
@@ -275,6 +285,7 @@ class InferenceEngine {
     String modelPath, {
     required int contextSize,
     String? mmprojPath,
+    String? extraShardPath,
     void Function(double)? onProgress,
   }) async {
     final engine = _linux!;
@@ -333,6 +344,7 @@ class InferenceEngine {
     final error = await engine.loadModel(
       modelPath: modelPath,
       mmprojPath: null,
+      extraShardPath: extraShardPath,
       threads: threads,
       threadsBatch: settingInt('tps_threads_batch', 0),
       nBatch: settingInt('tps_n_batch', 0),

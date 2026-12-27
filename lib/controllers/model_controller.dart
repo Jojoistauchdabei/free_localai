@@ -317,6 +317,9 @@ class ModelController extends GetxController {
 
   bool _isAuxiliaryImageFile(String filename) {
     final lower = filename.toLowerCase();
+    // The DeepSeek V4.1 Engram tensor is a GGUF sidecar loaded together with
+    // the primary model, never a standalone chat model.
+    if (lower == 'engram-deepseek-v4.1-flash-1214-iq4_nl.gguf') return true;
     // GGUF vision projectors ride along with their model; never list or
     // load them as models of their own.
     if (lower.endsWith('.gguf') && lower.contains('mmproj')) return true;
@@ -484,6 +487,9 @@ class ModelController extends GetxController {
       model.filename,
       if (model.hasVisionProjector && isVisionFileReady(model))
         model.mmprojFilename,
+      if (model.extraShardFilename.isNotEmpty &&
+          await _download.isModelDownloaded(model.extraShardFilename))
+        model.extraShardFilename,
     ];
     final saved = <String>[];
     for (final name in files) {
@@ -505,7 +511,7 @@ class ModelController extends GetxController {
         'Saved to Downloads',
         saved.length == 1
             ? '${saved.first} is in your Downloads folder.'
-            : '${saved.length} files (model + vision file) are in your Downloads folder.',
+            : '${saved.length} files (model and companion) are in your Downloads folder.',
         tone: ToastTone.success,
       );
     }
@@ -669,6 +675,19 @@ class ModelController extends GetxController {
         tone: ToastTone.info,
       );
       return;
+    }
+    String? extraShardPath;
+    if (model != null && model.extraShardFilename.isNotEmpty) {
+      if (!await _download.isModelDownloaded(model.extraShardFilename)) {
+        showToast(
+          'Required model file missing',
+          'Import ${model.extraShardFilename} into the model folder, then load DeepSeek again.',
+          tone: ToastTone.error,
+          duration: const Duration(seconds: 7),
+        );
+        return;
+      }
+      extraShardPath = await _download.modelPath(model.extraShardFilename);
     }
     final engineChoice = await _chooseEngineFor(filename, path);
     if (engineChoice == 'cancel') return;
@@ -834,6 +853,7 @@ class ModelController extends GetxController {
         modelRuntime: model?.runtime,
         enableLiteRtVision: model != null && isLiteRt && isVisionModel(model),
         mmprojPath: mmprojPath,
+        extraShardPath: extraShardPath,
       );
       if (_inference.isModelLoaded.value) {
         final fallbackToText = result.toLowerCase().contains('text-only');
@@ -1009,7 +1029,8 @@ class ModelController extends GetxController {
       final initialConnection = engine.connectionSnapshot;
       final serverUrl = initialConnection.baseUrl;
       var credential = initialConnection.apiKey;
-      bool isCurrentConnection() => engine.connectionSnapshot == initialConnection;
+      bool isCurrentConnection() =>
+          engine.connectionSnapshot == initialConnection;
       do {
         if (!isCurrentConnection()) {
           showToast('Tarkh', 'Server wurde während des Ladens geändert.',
@@ -1071,7 +1092,8 @@ class ModelController extends GetxController {
 
       List<String> models;
       try {
-        models = await TarkhEngine(baseUrl: serverUrl, apiKey: credential).models();
+        models =
+            await TarkhEngine(baseUrl: serverUrl, apiKey: credential).models();
       } catch (_) {
         models = const [];
       }

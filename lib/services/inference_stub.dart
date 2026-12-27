@@ -42,6 +42,7 @@ class InferenceEngine {
     bool enableLiteRtVision = false,
     bool allowGgufGpu = false,
     String? mmprojPath,
+    String? extraShardPath,
     void Function(double)? onProgress,
   }) async {
     return LoadResult(

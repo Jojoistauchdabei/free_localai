@@ -589,6 +589,15 @@ static void background_generate(chat_request req) {
     inputs.add_generation_prompt = true;
     inputs.use_jinja = true;
     inputs.messages = std::move(req.messages);
+    // Let the model's own template select direct replies for plain chat.
+    const char * direct = std::getenv("PLM_DEEPSEEK_DIRECT");
+    if (req.tools_json.empty() && direct && std::strcmp(direct, "1") == 0) {
+        char arch[64] = {};
+        if (llama_model_meta_val_str(g_model, "general.architecture", arch, sizeof(arch)) > 0 &&
+            std::strcmp(arch, "deepseek41") == 0) {
+            inputs.enable_thinking = false;
+        }
+    }
 
     // Offered tools go through llama.cpp's OpenAI-compatible parser so the
     // schema reaches the Jinja template exactly like llama-server does.

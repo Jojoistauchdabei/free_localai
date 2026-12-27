@@ -6,6 +6,10 @@
 #include "llama-hparams.h"
 #include "llama.h"
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <fcntl.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cinttypes>
@@ -1525,6 +1529,16 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
+#if defined(__linux__) && !defined(__ANDROID__)
+            // Sparse expert reads jump between unrelated regions. Undo the
+            // mapping's sequential hint on the demand-paged main shard only.
+            if (idx == 0 && !prefetch && use_mmap && get_arch() == LLM_ARCH_DEEPSEEK41) {
+                const int err = posix_fadvise(file->file_id(), 0, 0, POSIX_FADV_NORMAL);
+                if (err) {
+                    LLAMA_LOG_WARN("%s: cannot reset readahead: %s\n", __func__, strerror(err));
+                }
+            }
+#endif
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());

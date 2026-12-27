@@ -2022,6 +2022,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (arch == LLM_ARCH_DEEPSEEK41 && ml.use_mmap && !use_mlock) {
+        // For a main shard larger than RAM, request only the routed experts.
+        // Set PLM_PREFETCH_EXPERTS=0 to disable or 1 to force on smaller shards.
+        const char * setting = getenv("PLM_PREFETCH_EXPERTS");
+        ml.prefetch_experts = setting ? strcmp(setting, "1") == 0 : !prefetch;
+    }
+#endif
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 

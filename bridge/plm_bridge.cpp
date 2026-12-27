@@ -467,6 +467,13 @@ static void background_load(std::string model_path,
     auto cparams = llama_context_default_params();
     if (cache_experts) {
         cparams.moe_cache_size = 512ULL * 1024 * 1024;
+        const char * share = std::getenv("PLM_DEEPSEEK_CPU_PERCENT");
+        if (share && *share && std::strspn(share, "0123456789") == std::strlen(share)) {
+            const long percent = std::strtol(share, nullptr, 10);
+            if (percent <= 100) {
+                cparams.moe_cache_cpu_share = static_cast<float>(percent) / 100.0f;
+            }
+        }
     }
     cparams.n_ctx = n_ctx > 0 ? (uint32_t)n_ctx : 4096;
     cparams.n_batch = cfg.n_batch > 0

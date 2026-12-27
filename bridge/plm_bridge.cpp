@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -432,6 +433,22 @@ static void background_load(std::string model_path,
     if (!extra_shard_path.empty() && n_gpu_layers == 0 && !params.devices) {
         params.devices = cpu_only;
     }
+    // Keep routed experts mapped on the host. A bounded GPU cache can
+    // service the active subset without uploading entire expert layers.
+    const char * cache_setting = std::getenv("PLM_DEEPSEEK_MOE_CACHE");
+    const bool cache_experts = cache_setting && std::strcmp(cache_setting, "1") == 0 &&
+        !extra_shard_path.empty() && n_gpu_layers > 0;
+    if (cache_experts && (local_gpus.size() != 1 || cluster_devices.size() != 2)) {
+        set_load_error("DeepSeek expert cache requires one selected local GPU");
+        g_load_state = 3;
+        return;
+    }
+    static const llama_model_tensor_buft_override expert_overrides[] = {
+        llm_ffn_exps_cpu_override(), {nullptr, nullptr}
+    };
+    if (cache_experts) {
+        params.tensor_buft_overrides = expert_overrides;
+    }
     llama_model *model = nullptr;
     if (extra_shard_path.empty()) {
         model = llama_model_load_from_file(model_path.c_str(), params);
@@ -448,6 +465,9 @@ static void background_load(std::string model_path,
     }
 
     auto cparams = llama_context_default_params();
+    if (cache_experts) {
+        cparams.moe_cache_size = 512ULL * 1024 * 1024;
+    }
     cparams.n_ctx = n_ctx > 0 ? (uint32_t)n_ctx : 4096;
     cparams.n_batch = cfg.n_batch > 0
         ? (uint32_t)cfg.n_batch

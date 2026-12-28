@@ -21,6 +21,11 @@ class LocalMaxxerEngine {
   bool _stopping = false;
   String _phase = 'waiting for engine';
 
+  /// Longest wait for a sign of life. Long prompts take minutes to read but
+  /// report progress, so the total time says nothing about a stuck engine.
+  Duration stallLimit = const Duration(minutes: 5);
+  final _idle = Stopwatch();
+
   LocalMaxxerEngine.fromProcess(this._process, this.model, this.context) {
     _events = StreamIterator(frames(_process.stdout));
     unawaited(_process.stderr.drain<void>());
@@ -191,6 +196,7 @@ class LocalMaxxerEngine {
       while (await _events.moveNext()) {
         final e = _events.current;
         if (e['id'] != id) continue;
+        _idle.reset();
         if (e['type'] == 'error') throw StateError(e['message'].toString());
         if (type == 'load' && e['type'] == 'model_state') {
           if (e['loaded'] != true || e['model'] != model) {
@@ -247,6 +253,9 @@ class LocalMaxxerEngine {
 
   Future<String> generate(List<Map<String, String>> messages, int limit,
       void Function(String)? emit) async {
+    _idle
+      ..reset()
+      ..start();
     final pending = _request(
         'generate',
         {
@@ -256,7 +265,14 @@ class LocalMaxxerEngine {
         },
         emit);
     try {
-      return await pending.timeout(const Duration(minutes: 5));
+      while (true) {
+        final left = stallLimit - _idle.elapsed;
+        try {
+          return await pending.timeout(left.isNegative ? Duration.zero : left);
+        } on TimeoutException {
+          if (_idle.elapsed >= stallLimit) rethrow;
+        }
+      }
     } on TimeoutException {
       final phase = _phase;
       // Cancel this turn and drain its terminal frame before accepting another.
@@ -266,7 +282,8 @@ class LocalMaxxerEngine {
       } catch (_) {
         await close();
       }
-      throw TimeoutException('LocalMaxxer timed out after 300s during $phase. '
+      throw TimeoutException('LocalMaxxer made no progress for '
+          '${stallLimit.inSeconds}s during $phase. '
           'Reduce prompt or output size.');
     }
   }

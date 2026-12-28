@@ -26,7 +26,11 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.requests.append(await req.json())
             if self.answer is None:
                 raise web.HTTPTemporaryRedirect(location='/v1/other')
-            return web.json_response(self.answer)
+            answer = json.loads(json.dumps(self.answer))
+            for choice in answer['choices']:
+                if isinstance(choice['message']['content'], list):
+                    choice['message']['content'] = self.answer['choices'][0]['message']['content'].pop(0)
+            return web.json_response(answer)
 
         upstream = web.Application()
         upstream.router.add_post('/v1/chat/completions', mock)
@@ -87,7 +91,67 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                      self.call[:-1] + ',"id":"spoof"}'):
             with self.subTest(text=text):
                 self.answer['choices'][0]['message']['content'] = text
+                self.requests.clear()
                 await self.send(422)
+                self.assertEqual(len(self.requests), adapter.ATTEMPTS)
+
+    async def test_model_corrects_a_rejected_call(self):
+        turn = self.answer['choices'][0]['message']
+        for bad in ('```json\n' + self.call + '\n```', self.call.replace('"path"', '"file"'),
+                    self.call.replace('"read"', '"open"'),
+                    'Looking.\n<tool name="read">\n{"path":"probe.txt"}\n</tool>'):
+            with self.subTest(bad=bad):
+                self.requests.clear()
+                turn['content'] = [bad, self.call]
+                call, = json.loads(await self.send())['choices'][0]['message']['tool_calls']
+                self.assertEqual(json.loads(call['function']['arguments']), {'path': 'probe.txt'})
+                first, second = (r['messages'] for r in self.requests)
+                self.assertEqual(second[:-2], first)
+                self.assertEqual(second[-2]['content'], bad)
+                self.assertIn('Protocol error', second[-1]['content'])
+
+    async def test_each_prompt_extends_the_previous_one(self):
+        # Otherwise the engine reads the whole history again on every step.
+        turn = self.answer['choices'][0]['message']
+        raw = '{ "tool": "read", "arguments": {"path": "Gr\u00fc\u00dfe.txt"} }'
+        turn['content'] = [raw, 'Sure: ' + raw, raw, raw, 'done "tool": x', 'done', 'bye']
+        for step in range(3):
+            message = json.loads(await self.send())['choices'][0]['message']
+            call, = message['tool_calls']
+            self.body['messages'] += [message, dict(
+                role='tool', tool_call_id=call['id'], content=f'data {step}')]
+        message = json.loads(await self.send())['choices'][0]['message']
+        self.assertEqual(message['content'], 'done')
+        self.body['messages'] += [message, dict(role='user', content='thanks')]
+        await self.send()
+        sent = [r['messages'] for r in self.requests]
+        self.assertEqual(len(sent), 7)
+        for old, new in zip(sent, sent[1:]):
+            self.assertEqual(new[:len(old)], old)
+            self.assertEqual(new[len(old)]['role'], 'assistant')
+        self.assertEqual(sent[1][2]['content'], raw)
+
+    async def test_changed_call_is_not_replayed(self):
+        message = json.loads(await self.send())['choices'][0]['message']
+        message['tool_calls'][0]['function']['arguments'] = '{"path":"other"}'
+        self.body['messages'] += [message, dict(
+            role='tool', tool_call_id=message['tool_calls'][0]['id'], content='x')]
+        self.answer['choices'][0]['message']['content'] = 'done'
+        await self.send()
+        self.assertIn('other', self.requests[-1]['messages'][2]['content'])
+
+    async def test_finished_calls_from_other_tool_sets_are_context(self):
+        self.answer['choices'][0]['message']['content'] = 'done'
+        for name, args in (('write', '{"path":"p"}'), ('read', '{"path":1}')):
+            self.body['messages'] = [
+                dict(role='assistant', content='Looking.', tool_calls=[dict(
+                    type='function', id='abc', function=dict(name=name, arguments=args))]),
+                dict(role='tool', tool_call_id='abc', content=[
+                    dict(type='text', text='data'), dict(type='image_url', image_url={})])]
+            await self.send()
+            sent = self.requests[-1]['messages']
+            self.assertEqual(sent[1]['content'], 'Looking.')
+            self.assertIn('image_url omitted', sent[-1]['content'])
 
     async def test_wrong_model_truncated_or_ambiguous(self):
         self.answer['model'] = 'qwen'
@@ -104,8 +168,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         call = dict(type='function', id='abc', function=dict(name='read', arguments='{"path":"p"}'))
         result = dict(role='tool', tool_call_id='abc', content='data')
         for bad in ([call, call], [dict(call, id='')], [dict(call, type='other')],
-                    [dict(call, function=dict(name='write', arguments='{"path":"p"}'))],
-                    [dict(call, function=dict(name='read', arguments='{"path":1}'))],
+                    [dict(call, function=dict(name='read', arguments='[]'))],
                     [dict(call, function=dict(name='read', arguments='{"path":1,"path":"x"}'))]):
             self.body['messages'] = [dict(role='assistant', tool_calls=bad), result]
             await self.send(400)

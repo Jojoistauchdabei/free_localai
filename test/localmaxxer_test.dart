@@ -38,6 +38,33 @@ void main() {
           throwsFormatException);
     }
   });
+  test('VRAM refusal names the limit and what is free', () async {
+    expect(
+        LocalMaxxerEngine.isVramRefusal(
+            'DeepSeek needs a graphics card with 8 GB of free memory. Close games.'),
+        isTrue);
+    expect(LocalMaxxerEngine.isVramRefusal('standins.bin is missing'), isFalse);
+
+    final drm = await Directory.systemTemp.createTemp('drm');
+    addTearDown(() => drm.delete(recursive: true));
+    for (final (card, total, used) in [
+      ('card1', 8 << 30, 4 << 30),
+      ('card2', 2 << 30, 0),
+      ('card1-DP-1', 64 << 30, 0),
+    ]) {
+      final dir = await Directory('${drm.path}/$card/device')
+          .create(recursive: true);
+      await File('${dir.path}/mem_info_vram_total').writeAsString('$total\n');
+      await File('${dir.path}/mem_info_vram_used').writeAsString('$used\n');
+    }
+    await Directory('${drm.path}/card0/device').create(recursive: true);
+    final vram = await LocalMaxxerEngine.readVram(drm: drm.path);
+    final message = LocalMaxxerEngine.vramMessage(vram);
+    expect(message, startsWith(LocalMaxxerEngine.vramErrorPrefix));
+    expect(message, contains('at least 5.5 GB'));
+    expect(message, contains('Only 4.0 of 8.0 GB'));
+    expect(LocalMaxxerEngine.vramMessage(null), isNot(contains('Only')));
+  }, skip: !Platform.isLinux);
   final models = Platform.environment['PLM_LMX_TEST_MODELS'];
   for (final name in LocalMaxxerEngine.profiles.keys) {
     test('Linux chat and cancellation $name', () async {

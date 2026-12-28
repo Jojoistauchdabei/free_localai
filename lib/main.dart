@@ -252,12 +252,17 @@ void main() {
         const name = 'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf';
         final downloads = Get.find<DownloadService>();
         final inference = Get.find<InferenceService>();
-        await inference.loadModel(await downloads.modelPath(name),
+        final result = await inference.loadModel(
+            await downloads.modelPath(name),
             modelName: name,
             extraShardPath: await downloads.modelPath(
                 'engram-DeepSeek-V4.1-Flash-1214-IQ4_NL.gguf'));
+        if (!inference.isModelLoaded.value) {
+          Get.find<ModelController>().showLoadFailedSheet(name, result);
+          return;
+        }
         final server = Get.find<ServerController>();
-        if (inference.isModelLoaded.value && !server.allowNetwork.value) {
+        if (!server.allowNetwork.value) {
           await server.startServer();
         }
       });

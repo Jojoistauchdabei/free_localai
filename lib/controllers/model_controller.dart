@@ -16,6 +16,7 @@ import '../core/constants.dart';
 import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import '../services/cluster_service.dart';
+import '../services/localmaxxer_engine.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
 import '../services/tarkh_apple_engine_service.dart';
 import '../services/tarkh_local_engine_service.dart';
@@ -869,7 +870,7 @@ class ModelController extends GetxController {
         await _settings.setInferenceMode('local');
         showToast('Model Loaded', result, tone: ToastTone.success);
       } else {
-        _showLoadFailedSheet(filename, result);
+        showLoadFailedSheet(filename, result);
       }
     }
   }
@@ -1947,6 +1948,8 @@ class ModelController extends GetxController {
 
   String _getFriendlyErrorMessage(String rawError) {
     final lower = rawError.toLowerCase();
+    final vramAt = rawError.indexOf(LocalMaxxerEngine.vramErrorPrefix);
+    if (vramAt >= 0) return rawError.substring(vramAt);
     if (_isClusterError(rawError)) {
       // "ERROR: Failed to load model — Exception: <message>"
       final at = rawError.lastIndexOf('Exception: ');
@@ -1985,7 +1988,7 @@ class ModelController extends GetxController {
     return 'The native AI engine encountered an unexpected error while loading the model. Please check the technical details below for more information.';
   }
 
-  void _showLoadFailedSheet(String filename, String result) {
+  void showLoadFailedSheet(String filename, String result) {
     final friendlyMsg = _getFriendlyErrorMessage(result);
     final context = Get.context;
     if (context == null) {
@@ -1996,6 +1999,7 @@ class ModelController extends GetxController {
     final showLiteRtTip = result.toLowerCase().contains('litert') ||
         filename.toLowerCase().endsWith('.litertlm');
     final isCluster = _isClusterError(result);
+    final isVram = result.contains(LocalMaxxerEngine.vramErrorPrefix);
     bool showDetails = false;
     showAppSheet<void>(
       context,
@@ -2014,6 +2018,9 @@ class ModelController extends GetxController {
                     'On each worker, open PrivateLM > Phone cluster and check that Worker is on and shows its QR code.'),
                 _buildTipRow(ctx, Icons.wifi_rounded,
                     'Keep every device on the same Wi-Fi. iPads must keep PrivateLM open.'),
+              ] else if (isVram) ...[
+                _buildTipRow(ctx, Icons.memory_rounded,
+                    'The model files are fine. You do not need to download them again.'),
               ] else ...[
                 _buildTipRow(ctx, Icons.delete_outline_rounded,
                     'Delete the model and try redownloading it completely.'),

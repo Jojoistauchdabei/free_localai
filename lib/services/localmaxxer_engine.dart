@@ -59,6 +59,47 @@ class LocalMaxxerEngine {
     }
   }
 
+  /// Start of the message for a load refused for lack of free VRAM. The UI
+  /// looks for it to show the message itself instead of generic tips.
+  static const vramErrorPrefix = 'Not enough free graphics memory';
+
+  /// The engine's own refusal names neither the limit nor what is free.
+  static bool isVramRefusal(String engineMessage) =>
+      engineMessage.contains('graphics card with') &&
+      engineMessage.contains('free memory');
+
+  static String vramMessage(({int free, int total})? vram) {
+    String gb(int bytes) => (bytes / (1 << 30)).toStringAsFixed(1);
+    final now = vram == null
+        ? ''
+        : ' Only ${gb(vram.free)} of ${gb(vram.total)} GB are free right now.';
+    // 5.5 GB is LEAST_VRAM in the engine build this profile ships with.
+    return '$vramErrorPrefix: DeepSeek V4.1 Flash needs at least 5.5 GB.$now '
+        'Close other apps that use the graphics card, such as dictation '
+        'tools, games or browsers, then load the model again.';
+  }
+
+  /// Free and total VRAM of the largest AMD card, the one the engine uses.
+  static Future<({int free, int total})?> readVram(
+      {String drm = '/sys/class/drm'}) async {
+    ({int free, int total})? best;
+    try {
+      await for (final card in Directory(drm).list()) {
+        if (!RegExp(r'/card\d+$').hasMatch(card.path)) continue;
+        try {
+          Future<int> read(String name) async => int.parse(
+              (await File('${card.path}/device/$name').readAsString()).trim());
+          final total = await read('mem_info_vram_total');
+          final used = await read('mem_info_vram_used');
+          if (best == null || total > best.total) {
+            best = (free: total - used, total: total);
+          }
+        } catch (_) {} // Not an AMD card.
+      }
+    } catch (_) {}
+    return best;
+  }
+
   static Future<LocalMaxxerEngine?> open(
       String path, String? shard, int context) async {
     final root = Platform.environment['PLM_LMX_ROOT'];
@@ -110,8 +151,11 @@ class LocalMaxxerEngine {
           ._request('load', {}, null)
           .timeout(const Duration(minutes: 3));
       return engine;
-    } catch (_) {
+    } catch (e) {
       await engine.close();
+      if (deep && e is StateError && isVramRefusal(e.message)) {
+        throw Exception(vramMessage(await readVram()));
+      }
       rethrow;
     }
   }

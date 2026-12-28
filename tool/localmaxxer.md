@@ -19,7 +19,7 @@ lean/deepseek-v4.1-flash contains the two GGUF links in shard order,
 starts.bin and standins.bin without drafter.bin. Check link targets
 before use. Keep the original app for native generation, tools and vision.
 Turbo approximates experts and may give incorrect answers. The engine
-uses its own sampling defaults, effort off and 2048–4096 context tokens.
+uses its own sampling defaults, effort off and 2048–4096 context tokens for Qwen. DeepSeek defaults to 262144 tokens in the isolated profile with host-backed Vulkan allocations. Set PLM_LMX_RESUME_API=1 on launch to load DeepSeek and start the loopback API.
 
 Run the optional hardware tests with both PLM_LMX_ROOT and
 PLM_LMX_TEST_MODELS (the original GGUF directory) set, and the release

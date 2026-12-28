@@ -94,6 +94,7 @@ class LocalMaxxerEngine {
       'MemorySwapMax=256M',
       '/usr/bin/env',
       'LMX_MODELS=$root/$profile',
+      if (deep) 'PLM_LMX_HOST_KV=1',
       'HOME=$root/sandbox',
       'VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json',
       '$root/engine/target/release/lmx-engine',
@@ -101,7 +102,8 @@ class LocalMaxxerEngine {
       '--parent-pid',
       '$pid'
     ]);
-    final engine = LocalMaxxerEngine._(p, model, context.clamp(2048, 4096));
+    final engine = LocalMaxxerEngine._(
+        p, model, context.clamp(2048, deep ? 262144 : 4096));
     try {
       await engine
           ._request('load', {}, null)
@@ -146,6 +148,11 @@ class LocalMaxxerEngine {
           if (e['loaded'] != true || e['model'] != model) {
             throw StateError('LocalMaxxer load failed');
           }
+          if (e['context'] != context) {
+            throw StateError(
+                'Requested $context tokens, received ${e['context']}');
+          }
+          print('[LocalMaxxer] $model loaded with $context tokens');
           return '';
         }
         if (!_stopping && e['type'] == 'tokens' && e['think'] != true) {

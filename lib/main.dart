@@ -95,6 +95,15 @@ void main() {
             return HiveService();
           },
         ));
+    final turboProfile = !kIsWeb && Platform.isLinux &&
+        Platform.environment['PLM_LMX_ISOLATED'] == '1';
+    if (turboProfile) {
+      final hive = Get.find<HiveService>();
+      if (hive.getSetting<bool>('lmx_context_v2') != true) {
+        await hive.setSetting(AppConstants.keyContextSize, 262144);
+        await hive.setSetting('lmx_context_v2', true);
+      }
+    }
     Get.put(WorkspaceService(), permanent: true);
     Get.put(T3AgentService());
     Get.put(AgentMeshService());
@@ -129,10 +138,8 @@ void main() {
     Get.put(DownloadService());
     Get.put(LanModelShareService(), permanent: true);
     // A separate local test profile may run beside the desktop instance.
-    final isolated = !kIsWeb && Platform.isLinux &&
-        Platform.environment['PLM_LMX_ISOLATED'] == '1';
     Get.put(
-      isolated
+      turboProfile
           ? SharedStorageService(
               storagePortOverride: 0,
               bindAddress: InternetAddress.loopbackIPv4,
@@ -241,6 +248,21 @@ void main() {
     }
 
     runApp(const PrivateLMApp());
+    if (turboProfile && Platform.environment['PLM_LMX_RESUME_API'] == '1') {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        const name = 'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf';
+        final downloads = Get.find<DownloadService>();
+        final inference = Get.find<InferenceService>();
+        await inference.loadModel(await downloads.modelPath(name),
+            modelName: name,
+            extraShardPath: await downloads.modelPath(
+                'engram-DeepSeek-V4.1-Flash-1214-IQ4_NL.gguf'));
+        final server = Get.find<ServerController>();
+        if (inference.isModelLoaded.value && !server.allowNetwork.value) {
+          await server.startServer();
+        }
+      });
+    }
     unawaited(_debugAutoScreenshot());
 
     // Apply system UI after frame is rendered so Get.mediaQuery is available

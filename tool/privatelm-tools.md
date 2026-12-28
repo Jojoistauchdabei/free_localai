@@ -10,7 +10,8 @@ Configure OpenCode's privatelm provider with @ai-sdk/openai-compatible,
 baseURL http://127.0.0.1:18081/v1 and tool_call enabled for the model.
 The adapter serializes requests, buffers one model reply before returning
 OpenAI chat chunks and validates one call per turn against the supplied
-schema. External schema references are unsupported. Tool selection and
+schema. If a reply starts with a valid call, only that call is used and
+anything after it is dropped. External schema references are unsupported. Tool selection and
 argument accuracy depend on the model. Keep client approval checks enabled
 for commands and edits.
 
@@ -18,6 +19,9 @@ A malformed call never runs and is not guessed. The model is told what was
 wrong and gets two more tries, then the request fails with HTTP 422.
 Finished calls in the history are context only, so a session survives a
 change of model, agent or tool set.
+
+A model that repeats the call it just made (commands: twice in a row) is
+told so. If it does not move on, the turn ends with a plain message.
 
 ## Agent setup
 
@@ -35,8 +39,14 @@ single tools is not enough: without `execute`, others appear directly.
 
 The engine reuses its cache only if a prompt starts with the whole previous
 one. The adapter therefore replays the model's own words, including rejected
-tries, and never rewrites earlier messages. Restarting the adapter or using
-two sessions at once costs one full read of the history.
+tries, never rewrites earlier messages, and keeps later system messages in
+place. Restarting the adapter can cost one full read of the history.
+`cache:` lines in the service log show where a prompt changed.
+
+patches/localmaxxer-0.3.0-chat-snapshots.patch lets the engine keep the
+state after the system prompt and up to eight chats (2 GiB of RAM), so
+sessions that take turns do not read everything again. Without it the
+engine keeps one chat.
 
 Run `python -B -m unittest discover -s tool -p 'test_privatelm_tools*.py'`
 in the adapter environment to check request and response handling.

@@ -101,7 +101,7 @@ class OpenAiServerService {
     final server = _server;
     _server = null;
     _cancelToolTurn?.call();
-    for (final stream in _activeStreams.toList()) {
+    for (final stream in [..._activeStreams, ..._held.values]) {
       stream.abort();
     }
     await server?.close(force: true);
@@ -113,7 +113,8 @@ class OpenAiServerService {
 
   Future<void> _serve(HttpServer server) async {
     await for (final request in server) {
-      unawaited(_handle(request));
+      unawaited(_handle(request)
+          .whenComplete(() => _held.remove(request)?.abort()));
     }
   }
 
@@ -430,8 +431,7 @@ class OpenAiServerService {
             unawaited(inference.stopGeneration().catchError((_) {}));
           }
         }
-        unawaited(request.response.done.then<void>((_) => disconnected(),
-            onError: (Object _, StackTrace __) => disconnected()));
+        await _hold(request, disconnected);
         late final String text;
         try {
           text = await inference.generate(
@@ -494,8 +494,7 @@ class OpenAiServerService {
           model: model, chat: true, stops: stops);
       writer._role();
     } else {
-      unawaited(request.response.done.then<void>((_) => cancel(),
-          onError: (Object _, StackTrace __) => cancel()));
+      await _hold(request, cancel);
     }
     try {
       if (cancelled || epoch != _listenerEpoch) return;
@@ -518,7 +517,10 @@ class OpenAiServerService {
       }
     } catch (error) {
       active = false;
-      if (cancelled) return;
+      if (cancelled) {
+        _held.remove(request)?.abort();
+        return;
+      }
       final unsupported = error is ToolsUnsupportedException ||
           error.toString().startsWith('TOOLS_UNSUPPORTED');
       final message = unsupported ? 'Tool calling unsupported' : 'Tool generation failed or interrupted';
@@ -1215,17 +1217,46 @@ class OpenAiServerService {
     }
   }
 
+  /// Plain JSON requests whose client is watched while the model works.
+  final _held = <HttpRequest, _SseStream>{};
+
+  /// Calls [onHangup] once if the client leaves before [_json] answers it.
+  Future<void> _hold(HttpRequest request, void Function() onHangup) async {
+    final socket = await request.response.detachSocket(writeHeaders: false);
+    _held[request] = _SseStream._(socket, onHangup);
+  }
+
   Future<void> _json(
     HttpRequest request,
     Map<String, dynamic> data, {
     int status = HttpStatus.ok,
   }) async {
+    final held = _held.remove(request);
+    if (held != null) {
+      final body = utf8.encode(jsonEncode(data));
+      held.bytes(ascii.encode('HTTP/1.1 $status ${_reason(status)}\r\n'
+          'Content-Type: application/json; charset=utf-8\r\n'
+          'Content-Length: ${body.length}\r\n'
+          '${_apiKey == null ? '' : 'Access-Control-Allow-Origin: *\r\n'}'
+          'Connection: close\r\n\r\n'));
+      held.bytes(body);
+      await held.close();
+      return;
+    }
     _addCorsHeaders(request.response);
     request.response.statusCode = status;
     request.response.headers.contentType = ContentType.json;
     request.response.write(jsonEncode(data));
     await request.response.close();
   }
+
+  static String _reason(int status) => switch (status) {
+        HttpStatus.ok => 'OK',
+        HttpStatus.badRequest => 'Bad Request',
+        HttpStatus.gatewayTimeout => 'Gateway Timeout',
+        HttpStatus.serviceUnavailable => 'Service Unavailable',
+        _ => 'Error',
+      };
 
   void _addCorsHeaders(HttpResponse response) {
     // Only allow browser access when a key is required, so an arbitrary web
@@ -1320,6 +1351,15 @@ class _SseStream {
     if (_disconnected || _closed) return;
     try {
       _socket.write(chunk);
+    } catch (_) {
+      _disconnect();
+    }
+  }
+
+  void bytes(List<int> data) {
+    if (_disconnected || _closed) return;
+    try {
+      _socket.add(data);
     } catch (_) {
       _disconnect();
     }

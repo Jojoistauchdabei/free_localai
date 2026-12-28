@@ -280,11 +280,14 @@ class InferenceService extends GetxService {
     }
 
     if (isGenerating.value) {
+      final ownStops = _ownStopCount;
       // Wait for previous generation
       for (int i = 0; i < 10; i++) {
         await Future.delayed(const Duration(milliseconds: 500));
         if (!isGenerating.value) break;
       }
+      if (source != 'server' && ownStops != _ownStopCount) return '';
+      if (_busyWithApiTurn(source)) return _apiTurnMessage;
       if (isGenerating.value) {
         await stopGeneration();
         await Future.delayed(const Duration(milliseconds: 300));
@@ -468,6 +471,7 @@ class InferenceService extends GetxService {
     if (!supportsLocalInference || _engine == null || !isModelLoaded.value) {
       return 'ERROR: No model loaded. Go to Models tab to download and load one.';
     }
+    if (_busyWithApiTurn(source)) return _apiTurnMessage;
 
     final generationId = ++_generationId;
     bool isCurrent() => generationId == _generationId;
@@ -557,6 +561,28 @@ class InferenceService extends GetxService {
       Get.find<AppLogService>().error('Tool generation failed', details: e);
       return 'ERROR: $e';
     }
+  }
+
+  int _ownStopCount = 0;
+
+  /// An agent turn over the API can take minutes. The app's own chat and
+  /// agent must neither end it nor take over its state.
+  bool _busyWithApiTurn(String source) =>
+      isGenerating.value &&
+      loadedModelRuntime.value == 'localmaxxer' &&
+      generationSource.value == 'server' &&
+      source != 'server';
+
+  static const _apiTurnMessage =
+      'ERROR: The model is answering an API request, for example from a '
+      'coding agent. Try again when it is done.';
+
+  /// Stops what the app itself started, including a message that still waits
+  /// for the model, but not a turn of an API client.
+  Future<void> stopOwnGeneration() async {
+    _ownStopCount++;
+    if (_busyWithApiTurn('chat')) return;
+    await stopGeneration();
   }
 
   Future<void> stopGeneration() async {

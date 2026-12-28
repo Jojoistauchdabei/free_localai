@@ -1188,7 +1188,7 @@ class ChatController extends GetxController {
     imageGenStartTime.value = null;
     imageGenDecoding.value = false;
     _batchCancelled = true;
-    unawaited(Get.find<InferenceService>().stopGeneration());
+    unawaited(Get.find<InferenceService>().stopOwnGeneration());
     Get.find<LocalImageService>().cancelGeneration();
     Get.find<CloudService>().cancel();
     TarkhEngine.shared.cancel();

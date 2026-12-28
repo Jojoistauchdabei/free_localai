@@ -336,6 +336,28 @@ void main() {
           headers: json, body: chatBody());
       expect(next.statusCode, 200, reason: 'server must not stay busy');
     });
+
+    test('a plain JSON hangup stops the model and frees the server', () async {
+      fake.tokensToEmit = 1000;
+      final socket = await Socket.connect('127.0.0.1', port());
+      final body = chatBody();
+      socket.write('POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n'
+          'Content-Type: application/json\r\n'
+          'Content-Length: ${utf8.encode(body).length}\r\n\r\n$body');
+      await socket.flush();
+      await Future.delayed(const Duration(milliseconds: 200));
+      expect(fake.stops, 0);
+      socket.destroy();
+      for (var i = 0; i < 40 && fake.stops == 0; i++) {
+        await Future.delayed(const Duration(milliseconds: 50));
+      }
+      expect(fake.stops, 1);
+      await Future.delayed(const Duration(milliseconds: 100));
+      fake.tokensToEmit = 1;
+      final next = await send('POST', '/v1/chat/completions',
+          headers: json, body: chatBody());
+      expect(next.statusCode, 200);
+    });
   });
 
   group('system AI (Gemini Nano / Apple Intelligence)', () {

@@ -54,6 +54,31 @@ class LoadResult {
 /// Android & iOS inference engine â€” wraps llama_flutter_android.
 class InferenceEngine {
   LocalMaxxerEngine? _lmx;
+  Future<LocalMaxxerEngine?> Function()? _openLmx;
+  Future<void>? _reviving;
+
+  /// Replaces an engine that crashed or was given up after a stall.
+  Future<LocalMaxxerEngine> _liveLmx(LocalMaxxerEngine current) async {
+    if (!current.isDead) return current;
+    await (_reviving ??= () async {
+      try {
+        print('[LocalMaxxer] engine is gone, starting it again');
+        await current.close();
+        final fresh = await _openLmx?.call();
+        if (fresh == null) throw StateError('LocalMaxxer unavailable');
+        if (_disposed || !identical(_lmx, current)) {
+          await fresh.close();
+        } else {
+          _lmx = fresh;
+        }
+      } finally {
+        _reviving = null;
+      }
+    }());
+    final engine = _lmx;
+    if (engine == null || engine.isDead) throw StateError('LocalMaxxer unavailable');
+    return engine;
+  }
   LlamaController? _controller;
   // Linux & Windows desktop: local GGUF via the plm_bridge library instead
   // of the llama_flutter_android method channel.
@@ -304,7 +329,8 @@ class InferenceEngine {
 
     await _lmx?.close();
     _lmx = null;
-    final turbo = await LocalMaxxerEngine.open(modelPath, extraShardPath, contextSize);
+    _openLmx = () => LocalMaxxerEngine.open(modelPath, extraShardPath, contextSize);
+    final turbo = await _openLmx!();
     if (turbo != null) {
       _lmx = turbo;
       onProgress?.call(1);
@@ -545,12 +571,18 @@ class InferenceEngine {
             history.last['role'] == 'user' && history.last['content'] == prompt) {
           history.removeLast();
         }
-        return turbo.generate([
+        // API clients keep every streamed character, so they get the text once
+        // the engine is done revising it.
+        final live = source != 'server';
+        final engine = await _liveLmx(turbo);
+        final reply = await engine.generate([
           {'role': 'system', 'content': systemPrompt},
           for (final m in history)
             {'role': m['role'] ?? 'user', 'content': m['content'] ?? ''},
           {'role': 'user', 'content': prompt},
-        ], maxTokens, onToken);
+        ], maxTokens, live ? onToken : null);
+        if (!live && reply.isNotEmpty) onToken?.call(reply);
+        return reply;
       }
       return _generateLinux(
         prompt: prompt,

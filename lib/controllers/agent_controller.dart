@@ -92,7 +92,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   void onClose() {
     _stopRequested = true;
     _generationSerial++;
-    unawaited(Get.find<InferenceService>().stopGeneration());
+    unawaited(Get.find<InferenceService>().stopOwnGeneration());
     if (Get.isRegistered<SystemAiService>()) {
       unawaited(Get.find<SystemAiService>().cancel());
     }
@@ -161,7 +161,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     if (!isRunning.value) return;
     _stopRequested = true;
     _generationSerial++;
-    unawaited(Get.find<InferenceService>().stopGeneration());
+    unawaited(Get.find<InferenceService>().stopOwnGeneration());
     if (Get.isRegistered<SystemAiService>()) {
       unawaited(Get.find<SystemAiService>().cancel());
     }

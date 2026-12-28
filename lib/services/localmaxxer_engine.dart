@@ -19,6 +19,11 @@ class LocalMaxxerEngine {
   int _seq = 0;
   bool _closed = false;
   bool _stopping = false;
+  bool _exited = false;
+  int _stops = 0;
+
+  /// The process is gone or was given up. Only a new engine can answer.
+  bool get isDead => _closed || _exited;
   String _phase = 'waiting for engine';
 
   /// Longest wait for a sign of life. Long prompts take minutes to read but
@@ -26,9 +31,13 @@ class LocalMaxxerEngine {
   Duration stallLimit = const Duration(minutes: 5);
   final _idle = Stopwatch();
 
+  /// The latest turn. After a stop it still runs until the engine confirms.
+  Future<void> _turn = Future.value();
+
   LocalMaxxerEngine.fromProcess(this._process, this.model, this.context) {
     _events = StreamIterator(frames(_process.stdout));
     unawaited(_process.stderr.drain<void>());
+    unawaited(_process.exitCode.then((_) => _exited = true));
   }
 
   static Stream<Map<String, dynamic>> frames(Stream<List<int>> input) async* {
@@ -165,13 +174,29 @@ class LocalMaxxerEngine {
     }
   }
 
-  void _send(Map<String, dynamic> message) {
+  Future<void> _writes = Future.value();
+
+  /// Writes one frame at a time. Writing during another frame's flush throws,
+  /// which used to lose cancel requests and leave the engine busy.
+  Future<void> _send(Map<String, dynamic> message) {
+    final frame = _frame(message);
+    final write = _writes.then((_) async {
+      _process.stdin.add(frame);
+      await _process.stdin.flush();
+    });
+    _writes = write.then<void>((_) {}, onError: (Object _) {});
+    return write;
+  }
+
+  static Uint8List _frame(Map<String, dynamic> message) {
     final body = utf8.encode(jsonEncode(message));
     if (body.length > 16 * 1024 * 1024) throw ArgumentError('Prompt too large');
-    _process.stdin.add((ByteData(4)..setUint32(0, body.length, Endian.little))
-        .buffer
-        .asUint8List());
-    _process.stdin.add(body);
+    return (BytesBuilder(copy: false)
+          ..add((ByteData(4)..setUint32(0, body.length, Endian.little))
+              .buffer
+              .asUint8List())
+          ..add(body))
+        .takeBytes();
   }
 
   Future<String> _request(String type, Map<String, dynamic> fields,
@@ -180,11 +205,12 @@ class LocalMaxxerEngine {
     _stopping = false;
     final id = _active = (++_seq).toString();
     final text = StringBuffer();
+    var emitted = '';
     _phase = 'waiting for engine or tokenization';
     String? budgetError;
     final elapsed = Stopwatch()..start();
     try {
-      _send({
+      await _send({
         'type': type,
         'id': id,
         'model': model,
@@ -192,7 +218,6 @@ class LocalMaxxerEngine {
         'turbo': true,
         ...fields
       });
-      await _process.stdin.flush();
       while (await _events.moveNext()) {
         final e = _events.current;
         if (e['id'] != id) continue;
@@ -229,9 +254,16 @@ class LocalMaxxerEngine {
         }
         if (e['type'] == 'tokens') _phase = 'decoding';
         if (!_stopping && e['type'] == 'tokens' && e['think'] != true) {
-          final token = e['text'] as String;
-          text.write(token);
-          emit?.call(token);
+          // Turbo revises itself: "redo" replaces everything written so far.
+          if (e['redo'] == true) text.clear();
+          text.write(e['text'] as String);
+          // Emitted text cannot be taken back. After a revision that differs,
+          // stay silent until the reply continues what was already emitted.
+          final whole = text.toString();
+          if (whole.length > emitted.length && whole.startsWith(emitted)) {
+            emit?.call(whole.substring(emitted.length));
+            emitted = whole;
+          }
         }
         if (e['type'] == 'done') {
           if (budgetError != null) throw StateError(budgetError);
@@ -253,6 +285,14 @@ class LocalMaxxerEngine {
 
   Future<String> generate(List<Map<String, String>> messages, int limit,
       void Function(String)? emit) async {
+    // A cancelled turn ends only after the engine's current step. Callers see
+    // the model as free before that, so wait instead of refusing them.
+    final stops = _stops;
+    while (_active != null && _stopping && !_closed) {
+      await _turn.timeout(const Duration(seconds: 60));
+    }
+    if (stops != _stops) throw StateError('Interrupted');
+    if (_active != null || _closed) throw StateError('LocalMaxxer unavailable');
     _idle
       ..reset()
       ..start();
@@ -264,6 +304,7 @@ class LocalMaxxerEngine {
           'effort': 'off'
         },
         emit);
+    _turn = pending.then<void>((_) {}, onError: (Object _) {});
     try {
       while (true) {
         final left = stallLimit - _idle.elapsed;
@@ -289,17 +330,17 @@ class LocalMaxxerEngine {
   }
 
   Future<void> stop() async {
+    _stops++; // Also reaches turns that still wait in generate().
     if (_closed || _active == null) return;
     _stopping = true;
-    _send({'type': 'cancel', 'id': _active});
-    await _process.stdin.flush();
+    await _send({'type': 'cancel', 'id': _active});
   }
 
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
     try {
-      _send({'type': 'shutdown'});
+      await _send({'type': 'shutdown'}).timeout(const Duration(seconds: 2));
       await _process.stdin.close();
     } catch (_) {}
     try {

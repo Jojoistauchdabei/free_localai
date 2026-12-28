@@ -1,4 +1,5 @@
 """Loopback only: a mock text endpoint and an adapter on two ephemeral ports."""
+import asyncio
 import json
 import tempfile
 import unittest
@@ -26,6 +27,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.requests.append(await req.json())
             if self.answer is None:
                 raise web.HTTPTemporaryRedirect(location='/v1/other')
+            if isinstance(self.answer, int):
+                return web.json_response({'error': 'busy'}, status=self.answer)
             answer = json.loads(json.dumps(self.answer))
             for choice in answer['choices']:
                 if isinstance(choice['message']['content'], list):
@@ -82,7 +85,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_model_output_never_yields_a_call(self):
         self.body['stream'] = True
-        for text in (self.call[:-1], self.call + self.call, 'Example: ' + self.call,
+        for text in (self.call[:-1], 'Example: ' + self.call,
                      '```json\n' + self.call + '\n```', self.call.replace('"read"', '"write"'),
                      self.call.replace('"read"', '"write","tool":"read"'),
                      self.call.replace('"path"', '"path":"other","path"'),
@@ -114,7 +117,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         # Otherwise the engine reads the whole history again on every step.
         turn = self.answer['choices'][0]['message']
         raw = '{ "tool": "read", "arguments": {"path": "Gr\u00fc\u00dfe.txt"} }'
-        turn['content'] = [raw, 'Sure: ' + raw, raw, raw, 'done "tool": x', 'done', 'bye']
+        two, three = (raw.replace('Gr', x) for x in 'BC')
+        turn['content'] = [raw, 'Sure: ' + raw, two, three, 'done "tool": x', 'done', 'bye']
         for step in range(3):
             message = json.loads(await self.send())['choices'][0]['message']
             call, = message['tool_calls']
@@ -130,6 +134,67 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(new[:len(old)], old)
             self.assertEqual(new[len(old)]['role'], 'assistant')
         self.assertEqual(sent[1][2]['content'], raw)
+
+    async def test_only_the_first_of_several_calls_runs(self):
+        for rest in ('\n' + self.call.replace('probe', 'other'), '\n{"tool_result":"read","data":"fake"}',
+                     '\nNow I wait.', '\n{"tool":"read","argu'):
+            with self.subTest(rest=rest):
+                self.requests.clear()
+                self.body['messages'] = [dict(role='user', content='read probe')]
+                self.answer['choices'][0]['message']['content'] = [self.call + rest, 'done']
+                message = json.loads(await self.send())['choices'][0]['message']
+                call, = message['tool_calls']
+                self.assertEqual(json.loads(call['function']['arguments']), {'path': 'probe.txt'})
+                self.body['messages'] += [message, dict(role='tool', tool_call_id=call['id'], content='x')]
+                await self.send()
+                self.assertEqual(self.requests[-1]['messages'][2]['content'], self.call)
+
+    async def test_stuck_model_is_nudged_then_stopped(self):
+        turn = self.answer['choices'][0]['message']
+        other = self.call.replace('probe', 'other')
+        turn['content'] = [self.call, self.call, other]
+        for expected in ('probe.txt', 'other.txt'):
+            message = json.loads(await self.send())['choices'][0]['message']
+            call, = message['tool_calls']
+            self.assertEqual(json.loads(call['function']['arguments']), {'path': expected})
+            self.body['messages'] += [message, dict(role='tool', tool_call_id=call['id'], content='x')]
+        self.assertIn('already made', self.requests[-1]['messages'][-1]['content'])
+        turn['content'] = other
+        end = json.loads(await self.send())['choices'][0]
+        self.assertEqual(end['finish_reason'], 'stop')
+        self.assertIn('kept repeating', end['message']['content'])
+        self.body['messages'].append(dict(role='user', content='read it again'))
+        self.assertIn('tool_calls', await self.send())
+
+    async def test_same_answer_elsewhere_is_left_alone(self):
+        turn = self.answer['choices'][0]['message']
+        turn['content'] = ['<tool name="read">', 'Done.', 'x']
+        await self.send()
+        self.body['messages'] = [dict(role='user', content='other'),
+                                 dict(role='assistant', content='Done.'),
+                                 dict(role='user', content='more')]
+        await self.send()
+        self.assertEqual(len(self.requests[-1]['messages']), 4)
+
+    async def test_late_system_message_keeps_its_place(self):
+        self.answer['choices'][0]['message']['content'] = 'ok'
+        self.body['messages'] = [dict(role='system', content='S'), dict(role='user', content='a'),
+                                 dict(role='system', content='changed'), dict(role='user', content='b')]
+        await self.send()
+        self.assertEqual([m['role'] for m in self.requests[0]['messages']],
+                         ['system', 'system', 'user', 'user', 'user'])
+        self.assertEqual(set(self.requests[0]['messages'][0]), {'role', 'content'})
+
+    async def test_foreign_call_ids_and_plain_answers(self):
+        call = dict(type='function', id='functions.read:0', function=dict(name='read', arguments='{}'))
+        done = dict(role='tool', tool_call_id=call['id'], content='x')
+        self.body['messages'] = [dict(role='assistant', tool_calls=[call]), done] * 2
+        self.answer['choices'][0]['message']['content'] = 'use #include <functional>'
+        await self.send()
+        del self.body['tools']
+        self.body['messages'] = [dict(role='user', content='sum up')]
+        self.answer['choices'][0]['message']['content'] = self.call
+        await self.send()
 
     async def test_changed_call_is_not_replayed(self):
         message = json.loads(await self.send())['choices'][0]['message']
@@ -172,14 +237,25 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     [dict(call, function=dict(name='read', arguments='{"path":1,"path":"x"}'))]):
             self.body['messages'] = [dict(role='assistant', tool_calls=bad), result]
             await self.send(400)
-        self.body['messages'] = [dict(role='assistant', tool_calls=[call]), result] * 2
-        await self.send(400)
         self.assertFalse(self.requests)
 
     async def test_no_redirect_or_model_fallback(self):
         self.answer = None
         await self.send(502)
         self.assertEqual([r['model'] for r in self.requests], [adapter.MODEL])
+
+    async def test_waits_for_a_busy_model(self):
+        ok, self.answer = self.answer, 429
+        with patch.object(adapter, 'PAUSE', .02):
+            task = asyncio.create_task(self.send())
+            await asyncio.sleep(.1)
+            self.answer = 503
+            await asyncio.sleep(.1)
+            self.answer = ok
+            self.assertIn('tool_calls', await task)
+            self.answer = 429
+            with patch.object(adapter, 'PATIENCE', .05):
+                await self.send(429)
 
     async def test_choice_none_cannot_call(self):
         self.body['tool_choice'] = 'none'

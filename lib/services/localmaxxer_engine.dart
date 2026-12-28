@@ -1,0 +1,208 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+/// LocalMaxxer v0.3.0, text only. Never send agent or tool configuration.
+class LocalMaxxerEngine {
+  static const profiles = {
+    'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf': 'lean',
+    'Qwen4-35B-A3B-Merged-IQ2_XXS.gguf': 'Merged-IQ2_XXS',
+    'Qwen4-35B-A3B-Cloudroom-8bit.gguf': 'Cloudroom-8bit',
+  };
+  final Process _process;
+  final String model;
+  final int context;
+  late final StreamIterator<Map<String, dynamic>> _events;
+  String? _active;
+  int used = 0;
+  int _seq = 0;
+  bool _closed = false;
+  bool _stopping = false;
+
+  LocalMaxxerEngine._(this._process, this.model, this.context) {
+    _events = StreamIterator(frames(_process.stdout));
+    unawaited(_process.stderr.drain<void>());
+  }
+
+  static Stream<Map<String, dynamic>> frames(Stream<List<int>> input) async* {
+    final header = ByteData(4);
+    int h = 0, used = 0;
+    Uint8List? payload;
+    await for (final bytes in input) {
+      int i = 0;
+      while (i < bytes.length) {
+        if (payload == null) {
+          header.setUint8(h++, bytes[i++]);
+          if (h < 4) continue;
+          final n = header.getUint32(0, Endian.little);
+          if (n == 0 || n > 16 * 1024 * 1024) {
+            throw const FormatException('Invalid LocalMaxxer frame');
+          }
+          payload = Uint8List(n);
+          h = 0;
+          used = 0;
+        }
+        final count = (bytes.length - i).clamp(0, payload.length - used);
+        payload.setRange(used, used + count, bytes, i);
+        i += count;
+        used += count;
+        if (used == payload.length) {
+          yield jsonDecode(utf8.decode(payload)) as Map<String, dynamic>;
+          payload = null;
+        }
+      }
+    }
+    if (h != 0 || payload != null) {
+      throw const FormatException('Incomplete LocalMaxxer frame');
+    }
+  }
+
+  static Future<LocalMaxxerEngine?> open(
+      String path, String? shard, int context) async {
+    final root = Platform.environment['PLM_LMX_ROOT'];
+    final name = File(path).uri.pathSegments.last;
+    final profile = profiles[name];
+    if (!Platform.isLinux || root == null || root.isEmpty || profile == null) {
+      return null;
+    }
+    final deep = profile == 'lean';
+    final model = deep ? 'deepseek-v4.1-flash' : 'qwen4-35b-a3b';
+    final dir = '$root/$profile/$model';
+    final target =
+        deep ? 'DeepSeek-V4.1-Flash-1214-Cloudroom-00001-of-00002.gguf' : name;
+    if (!await FileSystemEntity.identical(
+        await File(path).resolveSymbolicLinks(),
+        await File('$dir/$target').resolveSymbolicLinks())) {
+      throw StateError('LocalMaxxer model mismatch');
+    }
+    if (deep &&
+        (shard == null ||
+            !await FileSystemEntity.identical(
+                await File(shard).resolveSymbolicLinks(),
+                await File('$dir/${target.replaceFirst('00001', '00002')}')
+                    .resolveSymbolicLinks()))) {
+      throw StateError('Engram mismatch');
+    }
+    final p = await Process.start('/usr/bin/systemd-run', [
+      '--user',
+      '--scope',
+      '--quiet',
+      '-p',
+      'MemoryMax=30G',
+      '-p',
+      'MemorySwapMax=256M',
+      '/usr/bin/env',
+      'LMX_MODELS=$root/$profile',
+      'HOME=$root/sandbox',
+      'VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json',
+      '$root/engine/target/release/lmx-engine',
+      'serve',
+      '--parent-pid',
+      '$pid'
+    ]);
+    final engine = LocalMaxxerEngine._(p, model, context.clamp(2048, 4096));
+    try {
+      await engine
+          ._request('load', {}, null)
+          .timeout(const Duration(minutes: 3));
+      return engine;
+    } catch (_) {
+      await engine.close();
+      rethrow;
+    }
+  }
+
+  void _send(Map<String, dynamic> message) {
+    final body = utf8.encode(jsonEncode(message));
+    if (body.length > 16 * 1024 * 1024) throw ArgumentError('Prompt too large');
+    _process.stdin.add((ByteData(4)..setUint32(0, body.length, Endian.little))
+        .buffer
+        .asUint8List());
+    _process.stdin.add(body);
+  }
+
+  Future<String> _request(String type, Map<String, dynamic> fields,
+      void Function(String)? emit) async {
+    if (_active != null || _closed) throw StateError('LocalMaxxer unavailable');
+    _stopping = false;
+    final id = _active = (++_seq).toString();
+    final text = StringBuffer();
+    try {
+      _send({
+        'type': type,
+        'id': id,
+        'model': model,
+        'context': context,
+        'turbo': true,
+        ...fields
+      });
+      await _process.stdin.flush();
+      while (await _events.moveNext()) {
+        final e = _events.current;
+        if (e['id'] != id) continue;
+        if (e['type'] == 'error') throw StateError(e['message'].toString());
+        if (type == 'load' && e['type'] == 'model_state') {
+          if (e['loaded'] != true || e['model'] != model) {
+            throw StateError('LocalMaxxer load failed');
+          }
+          return '';
+        }
+        if (!_stopping && e['type'] == 'tokens' && e['think'] != true) {
+          final token = e['text'] as String;
+          text.write(token);
+          emit?.call(token);
+        }
+        if (e['type'] == 'done') {
+          used = e['stats']?['context_used'] as int? ?? 0;
+          print(
+              '[LocalMaxxer] ${e['stats']?['tokens']} tokens, ${e['stats']?['tok_s']} t/s');
+          return text.toString();
+        }
+      }
+      throw StateError('LocalMaxxer exited unexpectedly');
+    } finally {
+      _active = null;
+    }
+  }
+
+  Future<String> generate(List<Map<String, String>> messages, int limit,
+      void Function(String)? emit) async {
+    try {
+      return await _request(
+              'generate',
+              {
+                'messages': messages,
+                'max_tokens': limit.clamp(1, context),
+                'effort': 'off'
+              },
+              emit)
+          .timeout(const Duration(minutes: 5));
+    } on TimeoutException {
+      await close();
+      rethrow;
+    }
+  }
+
+  Future<void> stop() async {
+    if (_closed || _active == null) return;
+    _stopping = true;
+    _send({'type': 'cancel', 'id': _active});
+    await _process.stdin.flush();
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    try {
+      _send({'type': 'shutdown'});
+      await _process.stdin.close();
+    } catch (_) {}
+    try {
+      await _process.exitCode.timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      _process.kill(ProcessSignal.sigkill);
+    }
+    await _events.cancel();
+  }
+}

@@ -11,6 +11,7 @@ import 'cluster_service.dart';
 import 'hive_service.dart';
 import 'inference_linux_engine.dart';
 import 'local_tools.dart';
+import 'localmaxxer_engine.dart';
 import 'openai_tools.dart';
 import 'tps_optimizer_service.dart';
 
@@ -52,6 +53,7 @@ class LoadResult {
 
 /// Android & iOS inference engine â€” wraps llama_flutter_android.
 class InferenceEngine {
+  LocalMaxxerEngine? _lmx;
   LlamaController? _controller;
   // Linux & Windows desktop: local GGUF via the plm_bridge library instead
   // of the llama_flutter_android method channel.
@@ -300,6 +302,21 @@ class InferenceEngine {
       }
     } catch (_) {}
 
+    await _lmx?.close();
+    _lmx = null;
+    final turbo = await LocalMaxxerEngine.open(modelPath, extraShardPath, contextSize);
+    if (turbo != null) {
+      _lmx = turbo;
+      onProgress?.call(1);
+      return LoadResult(
+        success: true,
+        message: 'LocalMaxxer Turbo (experimental, text only)',
+        runtime: 'localmaxxer',
+        backend: 'gpu',
+        gpuName: 'LocalMaxxer Turbo · Vulkan',
+      );
+    }
+
     // Respect the core count configured in the cluster view (0 = auto).
     // The old default was every logical CPU; on the i5-8350U that measured
     // 0.8 TPS vs 9.6 TPS at 6 threads (SMT siblings thrash the shared cache).
@@ -517,6 +534,16 @@ class InferenceEngine {
     void Function(String token)? onToken,
   }) async {
     if (isDesktopBridge) {
+      final turbo = _lmx;
+      if (turbo != null) {
+        if ((imagePath ?? '').isNotEmpty || (audioPath ?? '').isNotEmpty) {
+          throw UnsupportedError('LocalMaxxer supports text only');
+        }
+        final messages = _buildChatMessages(prompt, conversationHistory, systemPrompt);
+        return turbo.generate([
+          for (final m in messages) {'role': m.role, 'content': m.content},
+        ], maxTokens, onToken);
+      }
       return _generateLinux(
         prompt: prompt,
         conversationHistory: conversationHistory,
@@ -671,6 +698,7 @@ class InferenceEngine {
   }
 
   Future<ToolTurn> generateToolTurn(ToolRequest request, int maxTokens) async {
+    if (_lmx != null) throw const ToolsUnsupportedException();
     final engine = _linux;
     if (engine == null || PlmBridge.generateChatJsonStart == null ||
         PlmBridge.lastToolCallsJson == null || !engine.isModelLoaded) {
@@ -712,6 +740,7 @@ class InferenceEngine {
     bool Function()? shouldContinue,
     int maxRounds = 4,
   }) async {
+    if (_lmx != null) throw const ToolsUnsupportedException();
     final engine = _linux;
     if (!isDesktopBridge ||
         engine == null ||
@@ -1109,6 +1138,7 @@ class InferenceEngine {
 
   Future<void> stop() async {
     if (_disposed) return;
+    if (_lmx != null) return _lmx!.stop();
     _idleTimer?.cancel();
     final stopCallback = _onStop;
     _onStop = null;
@@ -1150,6 +1180,14 @@ class InferenceEngine {
   }
 
   Future<ContextInfo?> getContextInfo() async {
+    final turbo = _lmx;
+    if (turbo != null) {
+      return ContextInfo(
+        tokensUsed: turbo.used,
+        contextSize: turbo.context,
+        usagePercentage: turbo.used * 100.0 / turbo.context,
+      );
+    }
     if (_linux != null) {
       return _linux.getContextInfo();
     }
@@ -1165,6 +1203,11 @@ class InferenceEngine {
     if (_disposed) return;
     await stop();
     _disposed = true;
+    if (_lmx != null) {
+      await _lmx!.close();
+      _lmx = null;
+      return;
+    }
     if (_linux != null) {
       try {
         await _linux.dispose();

@@ -1,0 +1,28 @@
+# Optional Linux text chat
+
+The launcher uses a separate Hive profile and loopback storage on an
+ephemeral port. Copy the release bundle into `$PLM_LMX_ROOT/bundle`.
+The default root is `~/.local/share/privatelm-lmx-test`. Use a trusted
+local directory. The launcher never installs or downloads models.
+
+This profile targets the RX 5700 XT, Mesa Radeon Vulkan and systemd user
+scopes. The locally built LocalMaxxer engine at
+`engine/target/release/lmx-engine` uses upstream revision
+9e79fe7884d0c8d0e74fcb51e85db691d7022f88 with the local rx5700.patch
+(saved in the profile root). It caps expert RAM at 16 GiB, allows 5.5 GiB
+of available VRAM and spills large allocations to mapped system memory.
+The child scope limits RAM to 30 GiB and swap to 256 MiB.
+
+Use the exact model names listed in LocalMaxxerEngine.profiles.
+Each Qwen profile contains qwen4-35b-a3b with one matching GGUF.
+lean/deepseek-v4.1-flash contains the two GGUF links in shard order,
+starts.bin and standins.bin without drafter.bin. Check link targets
+before use. Keep the original app for native generation, tools and vision.
+Turbo approximates experts and may give incorrect answers. The engine
+uses its own sampling defaults, effort off and 2048–4096 context tokens.
+
+Run the optional hardware tests with both PLM_LMX_ROOT and
+PLM_LMX_TEST_MODELS (the original GGUF directory) set, and the release
+bundle/lib on LD_LIBRARY_PATH. Run flutter test --no-pub -j 1
+test/localmaxxer_test.dart with no concurrent inference. Generation is
+stochastic, so check the arithmetic assertion and logs on each run.

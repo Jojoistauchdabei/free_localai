@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Platform, File;
+import 'dart:io' show Platform, File, InternetAddress;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -128,7 +128,19 @@ void main() {
     Get.put(SystemAiService());
     Get.put(DownloadService());
     Get.put(LanModelShareService(), permanent: true);
-    Get.put(SharedStorageService(), permanent: true);
+    // A separate local test profile may run beside the desktop instance.
+    final isolated = !kIsWeb && Platform.isLinux &&
+        Platform.environment['PLM_LMX_ISOLATED'] == '1';
+    Get.put(
+      isolated
+          ? SharedStorageService(
+              storagePortOverride: 0,
+              bindAddress: InternetAddress.loopbackIPv4,
+              enableDiscovery: false,
+            )
+          : SharedStorageService(),
+      permanent: true,
+    );
     if (UpdateService.isSupported) Get.put(UpdateService(), permanent: true);
     Get.put(LocalImageService());
     final crashReporting =

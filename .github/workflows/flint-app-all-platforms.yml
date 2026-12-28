@@ -190,6 +190,11 @@ jobs:
           # CMake 4 rejects cmake_minimum_required(<3.5); the bundled
           # Firebase C++ SDK still declares an old minimum.
           CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+          # MSBuild compiles one file at a time per project by default, so
+          # llama.cpp left most cores idle. MSBuild reads these as properties;
+          # the second one stops parallel projects from oversubscribing the runner.
+          UseMultiToolTask: 'true'
+          EnforceProcessCountAcrossBuilds: 'true'
       - name: zip bundle
         shell: pwsh
         run: |

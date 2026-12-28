@@ -1,6 +1,7 @@
 """Loopback OpenCode adapter for PrivateLM Turbo. Only the client executes calls."""
 import asyncio
 import json
+import re
 import secrets
 import time
 from aiohttp import web, ClientSession, ClientTimeout
@@ -11,25 +12,53 @@ MODEL = 'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf'
 lock = asyncio.Lock()
 
 
+def strict_json(text):
+    # Reject duplicates before a parser can silently choose the last value.
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('duplicate key')
+        return obj
+
+    value = json.loads(text, object_pairs_hook=unique)
+    json.dumps(value, allow_nan=False)  # includes floating point overflow
+    return value
+
+
+def validate_args(schemas, name, args):
+    if not isinstance(args, dict) or name not in schemas or not schemas[name].is_valid(args):
+        raise ValueError('invalid tool arguments')
+
+
 def prepare(body):
+    if ('functions' in body or 'function_call' in body or body.get('n', 1) != 1
+            or not isinstance(body.get('tools', []), list)):
+        raise ValueError()
     schemas = {}
     catalog = []
     for item in body.get('tools', []):
         fn = item['function']
         name = fn['name']
-        if item['type'] != 'function' or name in schemas:
+        if (item['type'] != 'function' or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name)
+                or name in schemas):
             raise ValueError()
         schema = fn.get('parameters', {'type': 'object'})
         # No external schema resolution.
         if any(key in json.dumps(schema) for key in ('"$ref"', '"$dynamicRef"')):
+            raise ValueError()
+        if schema.get('type') != 'object':
             raise ValueError()
         Draft202012Validator.check_schema(schema)
         schemas[name] = Draft202012Validator(schema)
         props = schema.get('properties', {})
         args = {k: v.get('type', 'any') for k, v in props.items()}
         catalog.append([name, args, schema.get('required', []), fn.get('description', '')[:90]])
+    declared = schemas.copy()
     choice = body.get('tool_choice', 'auto')
     if isinstance(choice, dict):
+        if (set(choice) != {'type', 'function'} or choice['type'] != 'function'
+                or set(choice['function']) != {'name'}):
+            raise ValueError()
         target = choice['function']['name']
         schemas = {target: schemas[target]}
         catalog = [c for c in catalog if c[0] == target]
@@ -40,21 +69,36 @@ def prepare(body):
         raise ValueError()
     msgs = []
     pending = {}
+    seen = set()
     for m in body['messages']:
         role, content = m['role'], m.get('content') or ''
         if isinstance(content, list):
             content = '\n'.join(part['text'] for part in content)
+        if (not isinstance(content, str) or 'function_call' in m
+                or ('tool_call_id' in m and role != 'tool')
+                or ('tool_calls' in m and role != 'assistant')):
+            raise ValueError()
         if role == 'tool':
             name = pending.pop(m['tool_call_id'])
+            if m.get('name', name) != name:
+                raise ValueError()
             role, content = 'user', json.dumps({'tool_result': name, 'data': content})
-        elif m.get('tool_calls'):
-            if role != 'assistant' or pending:
+        elif 'tool_calls' in m:
+            if pending or not isinstance(m['tool_calls'], list) or not m['tool_calls']:
                 raise ValueError()
             for call in m['tool_calls']:
                 fn = call['function']
-                pending[call['id']] = fn['name']
+                cid = call['id']
+                if (set(call) - {'id', 'type', 'function', 'index'} or call['type'] != 'function'
+                        or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', cid)
+                        or cid in seen or set(fn) != {'name', 'arguments'}):
+                    raise ValueError()
+                args = strict_json(fn['arguments'])
+                validate_args(declared, fn['name'], args)
+                seen.add(cid)
+                pending[cid] = fn['name']
                 msgs.append({'role': 'assistant', 'content': json.dumps(
-                    {'tool': fn['name'], 'arguments': json.loads(fn['arguments'])})})
+                    {'tool': fn['name'], 'arguments': args})})
             continue
         elif pending or role not in ('system','developer','user','assistant'):
             raise ValueError()
@@ -83,23 +127,24 @@ def prepare(body):
 
 def result(text, schemas, choice):
     raw = text.strip()
-    if raw.startswith('```') and raw.endswith('```'):
-        raw = raw.partition('\n')[2][:-3].strip()
+    # Only the complete, bare protocol object may become a call.
     if schemas and raw.startswith('{') and '"tool"' in raw:
-        data = json.loads(raw)
-        name, args = data['tool'], data['arguments']
-        if name not in schemas or not isinstance(args, dict) or not schemas[name].is_valid(args):
+        data = strict_json(raw)
+        if set(data) != {'tool', 'arguments'}:
             raise ValueError()
+        name, args = data['tool'], data['arguments']
+        validate_args(schemas, name, args)
         return {'tool_calls':[{'id':'call_'+secrets.token_hex(10),'type':'function',
                 'function':{'name':name,'arguments':json.dumps(args,allow_nan=False)}}]}
-    if choice == 'required' or not raw or '<tool_call>' in raw:
+    if (choice == 'required' or not raw or '<tool_call>' in raw
+            or re.search(r'"tool"\s*:', raw)):
         raise ValueError()
     return {'content':text}
 
 
 async def chat(req):
     try:
-        body = await req.json()
+        body = await req.json(loads=strict_json)
         if body['model'] != MODEL:
             raise ValueError()
         msgs, schemas, choice = prepare(body)
@@ -108,12 +153,20 @@ async def chat(req):
     async with lock, ClientSession(timeout=ClientTimeout(total=300)) as session:
         payload = dict(model=MODEL, messages=msgs, stream=False,
                        max_tokens=body.get('max_completion_tokens') or body.get('max_tokens') or 4096)
-        async with session.post(URL+'/chat/completions',json=payload) as r:
+        async with session.post(URL+'/chat/completions',json=payload, allow_redirects=False) as r:
             if r.status != 200:
-                return web.Response(status=r.status,body=await r.read(),content_type='application/json')
-            answer = await r.json()
+                status = r.status if r.status >= 400 else 502
+                return web.json_response({'error': {'message': 'Local inference failed'}}, status=status)
+            raw_answer = await r.read()
     try:
-        delta = result(answer['choices'][0]['message']['content'], schemas, choice)
+        answer = strict_json(raw_answer)
+        turn, = answer['choices']
+        message = turn['message']
+        if (answer['model'] != MODEL or turn['index'] != 0 or turn['finish_reason'] != 'stop'
+                or message['role'] != 'assistant' or 'tool_calls' in message
+                or 'function_call' in message):
+            raise ValueError()
+        delta = result(message['content'], schemas, choice)
     except Exception:
         return web.json_response({'error':{'message':'Invalid model tool output'}},status=422)
     finish = 'tool_calls' if 'tool_calls' in delta else 'stop'

@@ -1,4 +1,4 @@
-# OpenCode with local PrivateLM Turbo
+# OpenCode with local PrivateLM Turbo (experimental, optional)
 
 Run privatelm_tools.py with aiohttp 3.14.5 and jsonschema 4.26.0.
 The local user service privatelm-tools listens on 127.0.0.1:18081.
@@ -14,5 +14,5 @@ schema. External schema references are unsupported. Tool selection and
 argument accuracy depend on the model. Keep client approval checks enabled
 for commands and edits.
 
-Run python -B -m unittest discover -s tool -p test_privatelm_tools.py
+Run `python -B -m unittest discover -s tool -p 'test_privatelm_tools*.py'`
 in the adapter environment to check request and response handling.

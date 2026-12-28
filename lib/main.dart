@@ -99,9 +99,8 @@ void main() {
         Platform.environment['PLM_LMX_ISOLATED'] == '1';
     if (turboProfile) {
       final hive = Get.find<HiveService>();
-      if (hive.getSetting<bool>('lmx_context_v2') != true) {
+      if (hive.getSetting<int>(AppConstants.keyContextSize) == null) {
         await hive.setSetting(AppConstants.keyContextSize, 262144);
-        await hive.setSetting('lmx_context_v2', true);
       }
     }
     Get.put(WorkspaceService(), permanent: true);
@@ -368,13 +367,17 @@ void _autoConfigureForDevice() {
       hive.getSetting<bool>('device_auto_configured') ?? false;
   if (hasConfigured) return;
 
-  hive.setSetting(AppConstants.keyContextSize, device.recommendedContextSize);
+  // Keep the profile default or a context already chosen by the user.
+  final context = hive.getSetting<int>(AppConstants.keyContextSize);
+  if (context == null) {
+    hive.setSetting(AppConstants.keyContextSize, device.recommendedContextSize);
+  }
   hive.setSetting(AppConstants.keyMaxTokens, device.recommendedMaxTokens);
   hive.setSetting(AppConstants.keyTemperature, 0.3);
   hive.setSetting('device_auto_configured', true);
 
   Get.find<AppLogService>().info(
-      '[AutoConfig] Set context=${device.recommendedContextSize}, '
+      '[AutoConfig] Set context=${context ?? device.recommendedContextSize}, '
       'maxTokens=${device.recommendedMaxTokens} for ${device.totalRamGB.value.toStringAsFixed(1)}GB RAM');
 }
 

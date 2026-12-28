@@ -1,4 +1,9 @@
-# Optional Linux text chat
+# LocalMaxxer Turbo (experimental, optional Linux profile)
+
+Use the regular PrivateLM launcher for native inference. The separate
+`tool/privatelm-localmaxxer` launcher opts into Turbo. Choose a Qwen file
+explicitly if needed. No automatic Qwen or cloud fallback is provided by
+this adapter. Keep client approval enabled and verify model output.
 
 The launcher uses a separate Hive profile and loopback storage on an
 ephemeral port. Copy the release bundle into `$PLM_LMX_ROOT/bundle`.
@@ -19,7 +24,21 @@ lean/deepseek-v4.1-flash contains the two GGUF links in shard order,
 starts.bin and standins.bin without drafter.bin. Check link targets
 before use. Keep the original app for native generation, tools and vision.
 Turbo approximates experts and may give incorrect answers. The engine
-uses its own sampling defaults, effort off and 2048–4096 context tokens for Qwen. DeepSeek defaults to 262144 tokens in the isolated profile with host-backed Vulkan allocations. Set PLM_LMX_RESUME_API=1 on launch to load DeepSeek and start the loopback API.
+uses its own sampling defaults, effort off and 2048–4096 context tokens
+for Qwen. Set PLM_LMX_RESUME_API=1 on launch to load DeepSeek and start
+the loopback API.
+
+## DeepSeek context and historical measurements
+
+New isolated profiles default to 262144 tokens (256K) with host-backed
+Vulkan allocations. Existing context choices take precedence. The engine
+confirmed the configured size at load. A full 256K prompt remains untested.
+
+- With 256K configured, one 151-token answer reached 16.64 tokens/s.
+- Earlier short-context app tests reached 22.61 and 26.11 tokens/s.
+
+These separate runs do not establish a sustained rate or isolate the effect
+of context size.
 
 Run the optional hardware tests with both PLM_LMX_ROOT and
 PLM_LMX_TEST_MODELS (the original GGUF directory) set, and the release

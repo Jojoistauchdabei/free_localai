@@ -114,13 +114,14 @@ def prepare(body):
         if choice == 'required':
             rule += 'You MUST call a tool now.\n'
         msgs.insert(0, {'role':'system','content':rule+json.dumps(catalog, separators=(',',':'))})
-        if msgs[-1]['role'] == 'user':
+        if body['messages'][-1]['role'] == 'tool' and choice == 'auto':
+            msgs[-1]['content'] += ('\n\n[Protocol: Use the result above. If it answers the request, '
+                                    'return the final answer in plain text. Do not repeat the same call.]')
+        elif msgs[-1]['role'] == 'user':
             note = 'For tool use return only JSON, no introduction. Use exact parameter names and omit optional arguments.'
             if 'read' in schemas:
                 fields = schemas['read'].schema.get('required', [])
                 note += ' read requires ' + json.dumps(fields) + '. Copy the full absolute file path including filename.'
-            if 'tool_result' in msgs[-1]['content'][:25]:
-                note += ' If the result answers the request, give the final answer now.'
             msgs[-1]['content'] += '\n\n[Protocol: ' + note + ']'
     return msgs, schemas, choice
 

@@ -14,7 +14,12 @@ class ToolTests(unittest.TestCase):
         call = result('{"tool":"read","arguments":{"path":"a"}}',self.schemas,'auto')
         self.body['messages'].extend([dict(role='assistant',**call),
             dict(role='tool',tool_call_id=call['tool_calls'][0]['id'],content='ok')])
-        self.assertIn('tool_result',prepare(self.body)[0][-1]['content'])
+        prompt = prepare(self.body)[0][-1]['content']
+        self.assertIn('tool_result', prompt)
+        self.assertIn('final answer in plain text', prompt)
+        self.assertNotIn('Copy the full absolute file path', prompt)
+        self.body['tool_choice'] = 'required'
+        self.assertIn('Copy the full absolute file path', prepare(self.body)[0][-1]['content'])
 
     def test_invalid_calls(self):
         for text in ['{"tool":"delete","arguments":{}}',

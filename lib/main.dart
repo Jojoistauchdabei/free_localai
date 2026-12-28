@@ -122,11 +122,11 @@ void main() {
     Get.put(InferenceService());
     // Live TPS optimizer: re-tunes threads/context when RAM or cluster
     // membership changes. Runs after the services it observes.
-    await Get.putAsync(() => TpsOptimizerService().init().timeout(
+    await Get.putAsync(() => TpsOptimizerService(manageContext: !turboProfile).init().timeout(
           const Duration(seconds: 5),
           onTimeout: () {
             appLog.error('TpsOptimizerService.init timed out');
-            return TpsOptimizerService();
+            return TpsOptimizerService(manageContext: !turboProfile);
           },
         ));
     if (MeshClusterService.isSupported) {

@@ -108,6 +108,13 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      # SwiftPM otherwise clones Firebase and its dependencies again on every run.
+      - name: Cache SwiftPM downloads
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: swiftpm-ios-${{ hashFiles('pubspec.lock') }}
+          restore-keys: swiftpm-ios-
       - name: Build Tarkh engine for iOS
         run: |
           set -euo pipefail
@@ -152,6 +159,13 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      # SwiftPM otherwise clones Firebase and its dependencies again on every run.
+      - name: Cache SwiftPM downloads
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: swiftpm-macos-${{ hashFiles('pubspec.lock') }}
+          restore-keys: swiftpm-macos-
       - run: flutter build macos --release
       - name: zip .app
         run: |

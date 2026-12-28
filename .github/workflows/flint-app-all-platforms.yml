@@ -39,9 +39,18 @@ jobs:
       - run: flutter test
 
   android:
-    name: Android (test APK + test AAB; debug-signed)
+    # The debug APK and release AAB share no compiled output, so each gets a runner.
+    name: Android (${{ matrix.label }}; debug-signed)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: apk
+            label: test APK
+          - variant: aab
+            label: test AAB
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,8 +83,11 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build apk --debug
+      - name: Build test APK
+        if: matrix.variant == 'apk'
+        run: flutter build apk --debug
       - uses: actions/upload-artifact@v4
+        if: matrix.variant == 'apk'
         with:
           name: android-apk
           path: build/app/outputs/flutter-apk/app-debug.apk
@@ -83,10 +95,12 @@ jobs:
       # The release variant is checked too, but this AAB is for testing only.
       # Let compilation/signing failures fail CI rather than hiding them.
       - name: Build test AAB (debug key)
+        if: matrix.variant == 'aab'
         run: flutter build appbundle --release
         env:
           PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING: 'true'
       - uses: actions/upload-artifact@v4
+        if: matrix.variant == 'aab'
         with:
           name: android-test-aab-debug-signed
           path: build/app/outputs/bundle/release/app-release.aab

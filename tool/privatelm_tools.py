@@ -4,12 +4,14 @@ import json
 import re
 import secrets
 import time
-from aiohttp import web, ClientSession, ClientTimeout
+from aiohttp import web, ClientSession, ClientTimeout, ClientError
 from jsonschema import Draft202012Validator
 
 URL = 'http://127.0.0.1:8080/v1'
 MODEL = 'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf'
 lock = asyncio.Lock()
+HEARTBEAT = 5
+DEADLINE = 300
 
 
 def strict_json(text):
@@ -148,16 +150,64 @@ async def chat(req):
         body = await req.json(loads=strict_json)
         if body['model'] != MODEL:
             raise ValueError()
+        limit = body.get('max_completion_tokens', body.get('max_tokens', 4096))
+        if type(limit) is not int or not 1 <= limit < 262144 - 8:
+            raise ValueError()
         msgs, schemas, choice = prepare(body)
     except Exception:
         return web.json_response({'error':{'message':'Invalid tool request or history'}},status=400)
-    async with lock, ClientSession(timeout=ClientTimeout(total=300)) as session:
+    async def bounded():
+        try:
+            return await asyncio.wait_for(
+                complete(body, msgs, schemas, choice, limit), DEADLINE)
+        except asyncio.TimeoutError:
+            return web.json_response({'error': {'type': 'timeout', 'message':
+                'Local request deadline exceeded (queue, prefill and generation). '
+                'Reduce prompt or output size.'}}, status=504)
+        except ClientError:
+            return web.json_response({'error': {'message': 'Local API unavailable'}}, status=502)
+
+    if not body.get('stream'):
+        return await bounded()
+
+    # Keep validating the entire model reply before releasing any tool call.
+    task = asyncio.create_task(bounded())
+    stream = None
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait([task], timeout=HEARTBEAT)
+            if not done:
+                if stream is None:
+                    stream = web.StreamResponse(headers={'Content-Type': 'text/event-stream',
+                                                         'Cache-Control': 'no-cache'})
+                    await stream.prepare(req)
+                await stream.write(b': waiting for local completion\n\n')
+        response = await task
+        if stream is None:
+            return response
+        if response.status >= 400:
+            await stream.write(b'data: ' + response.body + b'\n\n')
+        else:
+            await stream.write(response.body)
+        await stream.write_eof()
+        return stream
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def complete(body, msgs, schemas, choice, limit):
+    async with lock, ClientSession(timeout=ClientTimeout(total=None)) as session:
         payload = dict(model=MODEL, messages=msgs, stream=False,
-                       max_tokens=body.get('max_completion_tokens') or body.get('max_tokens') or 4096)
+                       max_tokens=limit)
         async with session.post(URL+'/chat/completions',json=payload, allow_redirects=False) as r:
             if r.status != 200:
                 status = r.status if r.status >= 400 else 502
-                return web.json_response({'error': {'message': 'Local inference failed'}}, status=status)
+                message = {400: 'Local request rejected. Check prompt and output budget.',
+                           429: 'Local model busy.', 504: 'Local generation timed out. Reduce prompt size.'}
+                return web.json_response({'error': {'message': message.get(status, 'Local inference failed')}},
+                                         status=status)
             raw_answer = await r.read()
     try:
         answer = strict_json(raw_answer)

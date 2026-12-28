@@ -539,9 +539,17 @@ class InferenceEngine {
         if ((imagePath ?? '').isNotEmpty || (audioPath ?? '').isNotEmpty) {
           throw UnsupportedError('LocalMaxxer supports text only');
         }
-        final messages = _buildChatMessages(prompt, conversationHistory, systemPrompt);
+        final history = [...?conversationHistory];
+        // The UI can include the current prompt. Server history excludes it.
+        if (source != 'server' && history.isNotEmpty &&
+            history.last['role'] == 'user' && history.last['content'] == prompt) {
+          history.removeLast();
+        }
         return turbo.generate([
-          for (final m in messages) {'role': m.role, 'content': m.content},
+          {'role': 'system', 'content': systemPrompt},
+          for (final m in history)
+            {'role': m['role'] ?? 'user', 'content': m['content'] ?? ''},
+          {'role': 'user', 'content': prompt},
         ], maxTokens, onToken);
       }
       return _generateLinux(

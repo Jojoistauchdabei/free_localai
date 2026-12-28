@@ -16,3 +16,27 @@ for commands and edits.
 
 Run `python -B -m unittest discover -s tool -p 'test_privatelm_tools*.py'`
 in the adapter environment to check request and response handling.
+
+## Slow prompts and cancellation
+
+A configured 256K context is a capacity, not a latency guarantee. For
+DeepSeek, budget the fully templated input, effective output limit and
+eight reserved tokens. Cached input still occupies context. The app
+caps the requested output at its configured reply limit. Turbo retains
+the supplied history. Reduce it explicitly if the request exceeds budget.
+
+The adapter has one 300-second deadline including queue time. For slow
+streams it emits SSE comments every five seconds until the complete
+response is validated. These are keepalives, not generated tokens.
+A timeout before headers returns HTTP 504. After headers it emits an
+error event without a success terminator. Client/agent deadlines may
+still end a turn earlier. Avoid concurrent calls and automatic retries.
+
+The engine logs input and reused token counts at generation start and
+time to first token on completion. Start time includes IPC, tokenization
+and cache preparation. Prefill progress counts already reused tokens.
+A slow prefill can outlast the deadline even with a small output limit.
+Try a shorter history or smaller tool catalog first.
+
+Run the additional loopback tests with
+`python -B -m unittest discover -s tool -p test_prefill.py`.

@@ -423,17 +423,31 @@ class OpenAiServerService {
         await _streamChatResponse(request, inference, parsed, maxTokens, stop);
       } else {
         final stopsBefore = inference.stopCount;
-        final text = await inference.generate(
-          prompt: parsed.prompt,
-          systemPrompt: parsed.systemPrompt ??
-              _defaultSystemPrompt(inference.loadedModelName.value),
-          conversationHistory: parsed.history,
-          source: 'server',
-          imagePath: parsed.imagePath,
-          audioPath: parsed.audioPath,
-          maxTokens: maxTokens,
-          stopSequences: stop,
-        );
+        var active = true;
+        void disconnected() {
+          if (active && inference.stopCount == stopsBefore &&
+              inference.generationSource.value == 'server') {
+            unawaited(inference.stopGeneration().catchError((_) {}));
+          }
+        }
+        unawaited(request.response.done.then<void>((_) => disconnected(),
+            onError: (Object _, StackTrace __) => disconnected()));
+        late final String text;
+        try {
+          text = await inference.generate(
+            prompt: parsed.prompt,
+            systemPrompt: parsed.systemPrompt ??
+                _defaultSystemPrompt(inference.loadedModelName.value),
+            conversationHistory: parsed.history,
+            source: 'server',
+            imagePath: parsed.imagePath,
+            audioPath: parsed.audioPath,
+            maxTokens: maxTokens,
+            stopSequences: stop,
+          );
+        } finally {
+          active = false;
+        }
         if (inference.stopCount != stopsBefore) {
           await _interrupted(request);
           return;
@@ -731,8 +745,13 @@ class OpenAiServerService {
 
   Future<bool> _reportModelError(HttpRequest request, String result) async {
     if (!result.startsWith('ERROR:')) return false;
-    await _json(request, {'error': result.substring(6).trim()},
-        status: HttpStatus.serviceUnavailable);
+    final error = result.substring(6).trim();
+    final status = error.startsWith('Bad state: Context overflow:')
+        ? HttpStatus.badRequest
+        : error.startsWith('TimeoutException: LocalMaxxer')
+            ? HttpStatus.gatewayTimeout
+            : HttpStatus.serviceUnavailable;
+    await _json(request, {'error': error}, status: status);
     return true;
   }
 

@@ -19,8 +19,9 @@ class LocalMaxxerEngine {
   int _seq = 0;
   bool _closed = false;
   bool _stopping = false;
+  String _phase = 'waiting for engine';
 
-  LocalMaxxerEngine._(this._process, this.model, this.context) {
+  LocalMaxxerEngine.fromProcess(this._process, this.model, this.context) {
     _events = StreamIterator(frames(_process.stdout));
     unawaited(_process.stderr.drain<void>());
   }
@@ -102,7 +103,7 @@ class LocalMaxxerEngine {
       '--parent-pid',
       '$pid'
     ]);
-    final engine = LocalMaxxerEngine._(
+    final engine = LocalMaxxerEngine.fromProcess(
         p, model, context.clamp(2048, deep ? 262144 : 4096));
     try {
       await engine
@@ -130,6 +131,9 @@ class LocalMaxxerEngine {
     _stopping = false;
     final id = _active = (++_seq).toString();
     final text = StringBuffer();
+    _phase = 'waiting for engine or tokenization';
+    String? budgetError;
+    final elapsed = Stopwatch()..start();
     try {
       _send({
         'type': type,
@@ -155,15 +159,39 @@ class LocalMaxxerEngine {
           print('[LocalMaxxer] $model loaded with $context tokens');
           return '';
         }
+        if (e['type'] == 'gen_start') {
+          final prompt = e['prompt_tokens'] as int;
+          final cached = e['prefilled_tokens'] as int;
+          final output = fields['max_tokens'] as int;
+          _phase = 'prefill $cached/$prompt';
+          print(
+              '[LocalMaxxer] prompt=$prompt reused=$cached outputLimit=$output '
+              'startMs=${elapsed.elapsedMilliseconds}');
+          // DeepSeek deep_turn reserves eight positions with fold disabled.
+          if (model == 'deepseek-v4.1-flash' && prompt + output + 8 > context) {
+            budgetError = 'Context overflow: $prompt input + $output output '
+                '+ 8 reserved exceeds $context. Reduce prompt or max_tokens.';
+            await stop();
+          }
+        }
+        if (e['type'] == 'gen_progress') {
+          _phase = 'prefill ${e['read']}/${e['total']}';
+        }
+        if (e['type'] == 'tokens') _phase = 'decoding';
         if (!_stopping && e['type'] == 'tokens' && e['think'] != true) {
           final token = e['text'] as String;
           text.write(token);
           emit?.call(token);
         }
         if (e['type'] == 'done') {
+          if (budgetError != null) throw StateError(budgetError);
+          if (e['stats']?['context_full'] == true) {
+            throw StateError(
+                'LocalMaxxer context full. Reduce prompt or max_tokens.');
+          }
           used = e['stats']?['context_used'] as int? ?? 0;
           print(
-              '[LocalMaxxer] ${e['stats']?['tokens']} tokens, ${e['stats']?['tok_s']} t/s');
+              '[LocalMaxxer] ${e['stats']?['tokens']} tokens, ${e['stats']?['tok_s']} t/s, ttftMs=${e['stats']?['ttft_ms']}');
           return text.toString();
         }
       }
@@ -175,14 +203,18 @@ class LocalMaxxerEngine {
 
   Future<String> generate(List<Map<String, String>> messages, int limit,
       void Function(String)? emit) async {
-    final pending = _request('generate', {
-      'messages': messages,
-      'max_tokens': limit.clamp(1, context),
-      'effort': 'off'
-    }, emit);
+    final pending = _request(
+        'generate',
+        {
+          'messages': messages,
+          'max_tokens': limit.clamp(1, context),
+          'effort': 'off'
+        },
+        emit);
     try {
       return await pending.timeout(const Duration(minutes: 5));
     } on TimeoutException {
+      final phase = _phase;
       // Cancel this turn and drain its terminal frame before accepting another.
       try {
         await stop().timeout(const Duration(seconds: 2));
@@ -190,7 +222,8 @@ class LocalMaxxerEngine {
       } catch (_) {
         await close();
       }
-      rethrow;
+      throw TimeoutException('LocalMaxxer timed out after 300s during $phase. '
+          'Reduce prompt or output size.');
     }
   }
 

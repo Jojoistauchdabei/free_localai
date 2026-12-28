@@ -175,18 +175,21 @@ class LocalMaxxerEngine {
 
   Future<String> generate(List<Map<String, String>> messages, int limit,
       void Function(String)? emit) async {
+    final pending = _request('generate', {
+      'messages': messages,
+      'max_tokens': limit.clamp(1, context),
+      'effort': 'off'
+    }, emit);
     try {
-      return await _request(
-              'generate',
-              {
-                'messages': messages,
-                'max_tokens': limit.clamp(1, context),
-                'effort': 'off'
-              },
-              emit)
-          .timeout(const Duration(minutes: 5));
+      return await pending.timeout(const Duration(minutes: 5));
     } on TimeoutException {
-      await close();
+      // Cancel this turn and drain its terminal frame before accepting another.
+      try {
+        await stop().timeout(const Duration(seconds: 2));
+        await pending.timeout(const Duration(seconds: 10));
+      } catch (_) {
+        await close();
+      }
       rethrow;
     }
   }

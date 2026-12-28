@@ -7,8 +7,12 @@ on:
   workflow_dispatch:
   push:
     branches: [main, 'nova/**']
+    # Jarvis has its own workflow, and docs are not compiled into the app.
+    paths-ignore: ['jarvis/**', 'docs/**', '*.md', LICENSE]
   pull_request:
     branches: [main]
+    # Jarvis has its own workflow, and docs are not compiled into the app.
+    paths-ignore: ['jarvis/**', 'docs/**', '*.md', LICENSE]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

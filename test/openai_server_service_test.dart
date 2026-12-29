@@ -9,6 +9,7 @@ import 'package:privatelm/services/inference_service.dart';
 import 'package:privatelm/services/mesh/mesh_logic.dart';
 import 'package:privatelm/services/mesh_service.dart';
 import 'package:privatelm/services/openai_server_service_io.dart';
+import 'package:privatelm/services/server_monitor.dart';
 import 'package:privatelm/services/system_ai_service.dart';
 
 void main() {
@@ -260,6 +261,147 @@ void main() {
       fake.throwError = null;
       final (next, _) = await post('/v1/completions', {'prompt': 'retry'});
       expect(next, 200, reason: 'generation lease released after failure');
+    });
+
+    group('live monitor', () {
+      test('follows a streamed request under the id the client sees',
+          () async {
+        fake.loadedModelRuntime.value = 'llama';
+        final phases = <ServerRequestPhase>[];
+        server.monitor.addListener(() {
+          for (final r in [
+            ...server.monitor.active,
+            ...server.monitor.finished
+          ]) {
+            if (phases.isEmpty || phases.last != r.phase) phases.add(r.phase);
+          }
+        });
+        final (_, body) = await post('/v1/chat/completions', {
+          'model': 'other',
+          'messages': [{'role': 'user', 'content': 'hi'}],
+          'stream': true,
+          'max_tokens': 9,
+        });
+        expect(phases, [
+          ServerRequestPhase.receiving,
+          ServerRequestPhase.waiting,
+          ServerRequestPhase.processing,
+          ServerRequestPhase.generating,
+          ServerRequestPhase.completed,
+        ]);
+        final r = server.monitor.finished.single;
+        expect(body, contains('"id":"${r.id}"'));
+        expect(r.outputTokens, 3);
+        expect(r.model, 'fake-model');
+        expect(r.requestedModel, 'other');
+        expect(r.requestedMaxTokens, 9);
+        expect(r.fromThisDevice, isTrue);
+        expect(r.promptPreview, isNull, reason: 'content is opt-in');
+      });
+
+      test('single-piece answers are measured and previewed on request',
+          () async {
+        server.monitor.captureContent = true;
+        for (final (path, request) in [
+          ('/v1/chat/completions',
+              {'messages': [{'role': 'user', 'content': 'hi'}]}),
+          ('/v1/completions', {'prompt': 'hi'}),
+        ]) {
+          final (status, body) = await post(path, request);
+          expect(status, 200);
+          final r = server.monitor.finished.first;
+          expect(jsonDecode(body)['id'], r.id);
+          expect(r.phase, ServerRequestPhase.completed);
+          expect(r.timeToFirstOutput, isNotNull);
+          expect(r.promptPreview, 'hi');
+          expect(r.outputPreview, 't0 t1 t2 ');
+        }
+      });
+
+      test('failures, rejections and cancellations are told apart', () async {
+        final monitor = server.monitor;
+        await send('POST', '/v1/chat/completions', headers: json, body: '{');
+        expect(monitor.finished.first.httpStatus, 400);
+
+        fake.isGenerating.value = true;
+        await send('POST', '/v1/chat/completions',
+            headers: json, body: chatBody());
+        expect(monitor.finished.first.httpStatus, 429);
+        expect(monitor.finished.first.reason, 'Model is busy');
+        fake.isGenerating.value = false;
+
+        fake.tokensToEmit = 0;
+        fake.resultOverride = 'ERROR: engine failed';
+        for (final stream in [true, false]) {
+          await send('POST', '/v1/chat/completions',
+              headers: json, body: chatBody(stream: stream));
+          expect(monitor.finished.first.phase, ServerRequestPhase.failed);
+          expect(monitor.finished.first.reason, 'engine failed');
+        }
+        fake.resultOverride = null;
+
+        fake.tokensToEmit = 50;
+        final pending = send('POST', '/v1/chat/completions',
+            headers: json, body: chatBody());
+        await Future.delayed(const Duration(milliseconds: 100));
+        await fake.stopGeneration();
+        await pending;
+        expect(monitor.finished.first.phase, ServerRequestPhase.cancelled);
+        expect(monitor.active, isEmpty);
+      });
+
+      test('stopping the server ends the running requests', () async {
+        fake.tokensToEmit = 100;
+        final pending = send('POST', '/v1/chat/completions',
+                headers: json, body: chatBody(stream: true))
+            .then<void>((_) {}, onError: (_) {});
+        await Future.delayed(const Duration(milliseconds: 100));
+        expect(server.monitor.active, hasLength(1));
+        await server.stop();
+        await pending;
+        expect(server.monitor.active, isEmpty);
+        expect(server.monitor.finished.single.reason, 'Server stopped');
+      });
+
+      test('an answer that began with previews off stays unrecorded',
+          () async {
+        fake.tokensToEmit = 10;
+        final pending = post('/v1/chat/completions', {
+          'messages': [{'role': 'user', 'content': 'synthetic private'}],
+        });
+        await Future.delayed(const Duration(milliseconds: 80));
+        server.monitor.captureContent = true;
+        expect((await pending).$1, 200);
+        final r = server.monitor.finished.single;
+        expect(r.outputChars, greaterThan(0));
+        expect(r.promptPreview, isNull);
+        expect(r.outputPreview, isNull);
+      });
+
+      test('forwarded requests are not treated as own', () async {
+        server.monitor.captureContent = true;
+        for (final extra in [
+          {'X-Forwarded-For': '203.0.113.5'},
+          {'Forwarded': 'for=203.0.113.5'},
+          {'Host': 'chat.example.org'},
+        ]) {
+          final res = await send('POST', '/v1/chat/completions',
+              headers: {...json, ...extra}, body: chatBody());
+          expect(res.statusCode, 200, reason: 'only the preview is affected');
+          final r = server.monitor.finished.first;
+          expect(r.fromThisDevice, isFalse, reason: '$extra');
+          expect(r.outputPreview, isNull);
+        }
+      });
+
+      test('requests without a valid key leave no trace', () async {
+        server.updateApiKey('k');
+        final res = await send('POST', '/v1/chat/completions',
+            headers: json, body: chatBody());
+        expect(res.statusCode, 401);
+        expect(server.monitor.active, isEmpty);
+        expect(server.monitor.finished, isEmpty);
+      });
     });
 
     test('passes max_tokens through to the model', () async {

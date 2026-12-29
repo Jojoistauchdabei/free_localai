@@ -12,12 +12,16 @@ import '../services/hive_service.dart';
 import '../services/inference_service.dart';
 import '../services/cluster_service.dart';
 import '../services/openai_server_service.dart';
+import '../services/server_monitor.dart';
 import '../services/system_ai_service.dart';
 
 class ServerController extends GetxController {
   final HiveService _hive = Get.find<HiveService>();
   final InferenceService inference = Get.find<InferenceService>();
   final OpenAiServerService _server = OpenAiServerService();
+
+  /// Live request view. In memory only; survives server restarts, not the app.
+  ServerMonitor get monitor => _server.monitor;
 
   final isRunning = false.obs;
   final isStarting = false.obs;
@@ -227,7 +231,7 @@ class ServerController extends GetxController {
   @override
   void onClose() {
     apiKeyCtrl.dispose();
-    unawaited(stopServer());
+    unawaited(stopServer().whenComplete(monitor.dispose));
     super.onClose();
   }
 }

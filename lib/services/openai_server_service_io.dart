@@ -13,10 +13,20 @@ import '../core/constants.dart';
 import 'inference_service.dart';
 import 'mesh/mesh_logic.dart';
 import 'mesh_service.dart';
+import 'server_monitor.dart';
 import 'system_ai_service.dart';
 import 'stop_sequence_filter.dart';
 
 class OpenAiServerService {
+  OpenAiServerService({ServerMonitor? monitor})
+      : monitor = monitor ?? ServerMonitor() {
+    this.monitor.secrets = () => [if (_apiKey != null) _apiKey!];
+  }
+
+  /// Observes requests for the UI. Never influences how they are served.
+  final ServerMonitor monitor;
+  final _tracked = Expando<ServerRequest>();
+
   HttpServer? _server;
   bool _starting = false;
   int _listenerEpoch = 0;
@@ -69,6 +79,7 @@ class OpenAiServerService {
         return;
       }
       _server = server;
+      monitor.note('Server started');
       _onLog?.call('Server listening on ${localUrl ?? 'http://localhost:$port'}');
       unawaited(_serve(server));
     } catch (_) {
@@ -97,6 +108,10 @@ class OpenAiServerService {
     ++_listenerEpoch;
     final server = _server;
     _server = null;
+    if (server != null) {
+      monitor.cancelActive('Server stopped');
+      monitor.note('Server stopped');
+    }
     for (final stream in _activeStreams.toList()) {
       stream.abort();
     }
@@ -166,10 +181,12 @@ class OpenAiServerService {
         return;
       }
       if (request.method == 'POST' && path == '/v1/chat/completions') {
+        _track(request, 'chatcmpl');
         await _handleChatCompletions(request);
         return;
       }
       if (request.method == 'POST' && path == '/v1/completions') {
+        _track(request, 'cmpl');
         await _handleCompletions(request);
         return;
       }
@@ -205,7 +222,95 @@ class OpenAiServerService {
           await request.response.close();
         } catch (_) {}
       }
+    } finally {
+      _tracked[request]?.fail('Ended without a response');
     }
+  }
+
+  // ── Live monitor ─────────────────────────────────────────────────────
+
+  void _track(HttpRequest request, String idPrefix) {
+    _tracked[request] = monitor.begin(
+      id: '$idPrefix-${_id()}',
+      endpoint: request.uri.path,
+      fromThisDevice: _isFromThisDevice(request),
+    );
+  }
+
+  /// Strict on purpose: a proxy or tunnel on this device also connects from
+  /// loopback, but passes on requests of other people.
+  static bool _isFromThisDevice(HttpRequest request) {
+    final headers = request.headers;
+    const forwarding = ['forwarded', 'via', 'x-forwarded-for', 'x-real-ip'];
+    if (forwarding.any((name) => headers[name] != null)) return false;
+    final host = headers.host ?? '';
+    return (request.connectionInfo?.remoteAddress.isLoopback ?? false) &&
+        (host == 'localhost' ||
+            (InternetAddress.tryParse(host.replaceAll(RegExp(r'[\[\]]'), ''))
+                    ?.isLoopback ??
+                false));
+  }
+
+  /// The id reported to the client is the one shown in the monitor.
+  String _responseId(HttpRequest request, String prefix) =>
+      _tracked[request]?.id ?? '$prefix-${_id()}';
+
+  void _trackSubmitted(
+    HttpRequest request, {
+    required ServerEngine engine,
+    required String model,
+    required String prompt,
+    String? systemPrompt,
+    int messageCount = 1,
+    int? maxTokens,
+    List<String> stop = const [],
+    InferenceService? inference,
+  }) {
+    final tracked = _tracked[request];
+    if (tracked == null) return;
+    tracked.submitted(
+      engine: engine,
+      model: model,
+      prompt: prompt,
+      systemPrompt: systemPrompt,
+      messageCount: messageCount,
+      maxTokens: maxTokens,
+      mergesPieces: stop.isNotEmpty,
+    );
+    if (inference == null) return;
+    // generate() may first wait for a reply the app itself is producing; the
+    // source changes to 'server' at the moment the engine takes over.
+    final started = inference.generationSource.listen((source) {
+      if (source == 'server') tracked.engineStarted();
+    });
+    tracked.onEnd(() => unawaited(started.cancel()));
+  }
+
+  void Function(String) _trackOutput(HttpRequest request) =>
+      (text) => _tracked[request]?.output(text);
+
+  static ServerEngine _localEngine(InferenceService inference) =>
+      inference.loadedModelRuntime.value == 'litert'
+          ? ServerEngine.litert
+          : ServerEngine.llama;
+
+  /// Every plain JSON answer ends the request it belongs to.
+  void _trackAnswer(HttpRequest request, Map<String, dynamic> data, int status) {
+    final tracked = _tracked[request];
+    if (tracked == null || tracked.isFinished) return;
+    if (status >= 400) {
+      tracked.fail('${data['error'] ?? 'HTTP $status'}', status: status);
+      return;
+    }
+    final choices = data['choices'];
+    final choice = choices is List && choices.isNotEmpty ? choices.first : null;
+    final message = choice is Map ? choice['message'] : null;
+    final text = message is Map
+        ? message['content']
+        : choice is Map
+            ? choice['text']
+            : null;
+    tracked.complete(text: text is String ? text : null, status: status);
   }
 
   bool _isAuthorized(HttpRequest request) {
@@ -413,6 +518,15 @@ class OpenAiServerService {
 
       final maxTokens = _maxTokens(body);
       final stop = _stop(body);
+      _trackSubmitted(request,
+          engine: _localEngine(inference),
+          model: inference.loadedModelName.value,
+          prompt: parsed.prompt,
+          systemPrompt: parsed.systemPrompt,
+          messageCount: (body['messages'] as List).length,
+          maxTokens: maxTokens,
+          stop: stop,
+          inference: inference);
       if (body['stream'] == true) {
         await _streamChatResponse(request, inference, parsed, maxTokens, stop);
       } else {
@@ -427,6 +541,7 @@ class OpenAiServerService {
           audioPath: parsed.audioPath,
           maxTokens: maxTokens,
           stopSequences: stop,
+          onToken: _trackOutput(request),
         );
         if (inference.stopCount != stopsBefore) {
           await _interrupted(request);
@@ -434,7 +549,9 @@ class OpenAiServerService {
         }
         if (await _reportModelError(request, text)) return;
         await _json(
-            request, _chatResponse(inference.loadedModelName.value, text));
+            request,
+            _chatResponse(
+                request, inference.loadedModelName.value, text));
       }
     } finally {
       _release(lease);
@@ -480,6 +597,14 @@ class OpenAiServerService {
       }
       final maxTokens = _maxTokens(body);
       final stop = _stop(body);
+      _trackSubmitted(request,
+          engine: ServerEngine.mesh,
+          model: '${hosted.modelName} on ${hosted.nodeName}',
+          prompt: parsed.prompt,
+          systemPrompt: parsed.systemPrompt,
+          messageCount: (body['messages'] as List).length,
+          maxTokens: maxTokens,
+          stop: stop);
       if (body['stream'] == true) {
         await _streamMeshChatResponse(
             request, mesh, hosted, modelId, parsed, maxTokens, stop);
@@ -492,9 +617,10 @@ class OpenAiServerService {
           systemPrompt: parsed.systemPrompt,
           conversationHistory: parsed.history,
           maxTokens: maxTokens,
+          onToken: _trackOutput(request),
         );
         if (await _reportModelError(request, text)) return;
-        await _json(request, _chatResponse(modelId, _applyStop(text, stop)));
+        await _json(request, _chatResponse(request, modelId, _applyStop(text, stop)));
       }
     } on _ApiRequestError {
       rethrow;
@@ -517,7 +643,7 @@ class OpenAiServerService {
   ) async {
     final sse = await _openStream(request, onDisconnect: () {});
     final writer = _CompletionStreamWriter(
-      sse, id: 'chatcmpl-${_id()}', model: modelId, chat: true, stops: stop,
+      sse, tracked: _tracked[request], id: _responseId(request, 'chatcmpl'), model: modelId, chat: true, stops: stop,
     );
     try {
       final result = await mesh.generateRemoteTo(
@@ -578,6 +704,14 @@ class OpenAiServerService {
       }
       final maxTokens = _maxTokens(body);
       final stop = _stop(body);
+      _trackSubmitted(request,
+          engine: ServerEngine.system,
+          model: system.platformEngineName,
+          prompt: parsed.prompt,
+          systemPrompt: parsed.systemPrompt,
+          messageCount: (body['messages'] as List).length,
+          maxTokens: maxTokens,
+          stop: stop);
       if (body['stream'] == true) {
         await _streamSystemChatResponse(request, system, parsed, maxTokens, stop);
       } else {
@@ -586,13 +720,14 @@ class OpenAiServerService {
           systemPrompt: parsed.systemPrompt,
           conversationHistory: parsed.history,
           maxTokens: maxTokens,
+          onToken: _trackOutput(request),
         );
         if (text.startsWith('ERROR:')) {
           await _json(request, {'error': text.substring(6).trim()},
               status: HttpStatus.serviceUnavailable);
           return;
         }
-        await _json(request, _chatResponse(_systemModelId, _applyStop(text, stop)));
+        await _json(request, _chatResponse(request, _systemModelId, _applyStop(text, stop)));
       }
     } finally {
       _release(lease);
@@ -613,7 +748,7 @@ class OpenAiServerService {
       }
     });
     final writer = _CompletionStreamWriter(
-      sse, id: 'chatcmpl-${_id()}', model: _systemModelId, chat: true, stops: stop,
+      sse, tracked: _tracked[request], id: _responseId(request, 'chatcmpl'), model: _systemModelId, chat: true, stops: stop,
     );
     try {
       final result = await system.generate(
@@ -676,11 +811,14 @@ class OpenAiServerService {
     return (raw as String?)?.trim();
   }
 
-  Future<void> _interrupted(HttpRequest request) => _json(
+  Future<void> _interrupted(HttpRequest request) {
+    _tracked[request]?.cancel('Interrupted by the app');
+    return _json(
         request,
         {'error': 'Generation was interrupted (the app started its own response)'},
         status: HttpStatus.serviceUnavailable,
       );
+  }
 
   /// OpenAI `stop`: a string or a list of up to 4 strings.
   List<String> _stop(Map<String, dynamic> body) {
@@ -740,6 +878,13 @@ class OpenAiServerService {
 
       final maxTokens = _maxTokens(body);
       final stop = _stop(body);
+      _trackSubmitted(request,
+          engine: _localEngine(inference),
+          model: inference.loadedModelName.value,
+          prompt: prompt,
+          maxTokens: maxTokens,
+          stop: stop,
+          inference: inference);
       if (body['stream'] == true) {
         await _streamCompletionResponse(
             request, inference, prompt, maxTokens, stop);
@@ -751,6 +896,7 @@ class OpenAiServerService {
           source: 'server',
           maxTokens: maxTokens,
           stopSequences: stop,
+          onToken: _trackOutput(request),
         );
         if (inference.stopCount != stopsBefore) {
           await _interrupted(request);
@@ -758,7 +904,7 @@ class OpenAiServerService {
         }
         if (await _reportModelError(request, text)) return;
         await _json(request, {
-          'id': 'cmpl-${_id()}',
+          'id': _responseId(request, 'cmpl'),
           'object': 'text_completion',
           'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
           'model': inference.loadedModelName.value,
@@ -970,7 +1116,7 @@ class OpenAiServerService {
     });
     final model = inference.loadedModelName.value;
     final writer = _CompletionStreamWriter(
-      sse, id: 'chatcmpl-${_id()}', model: model, chat: true,
+      sse, tracked: _tracked[request], id: _responseId(request, 'chatcmpl'), model: model, chat: true,
     );
     try {
       final stopsBefore = inference.stopCount;
@@ -1012,7 +1158,7 @@ class OpenAiServerService {
     });
     final model = inference.loadedModelName.value;
     final writer = _CompletionStreamWriter(
-      sse, id: 'cmpl-${_id()}', model: model, chat: false,
+      sse, tracked: _tracked[request], id: _responseId(request, 'cmpl'), model: model, chat: false,
     );
     try {
       final stopsBefore = inference.stopCount;
@@ -1043,7 +1189,10 @@ class OpenAiServerService {
   }) async {
     final response = request.response;
     _addCorsHeaders(response);
-    final stream = await _SseStream.open(response, onDisconnect: onDisconnect);
+    final stream = await _SseStream.open(response, onDisconnect: () {
+      _tracked[request]?.cancel('Client disconnected');
+      onDisconnect();
+    });
     _activeStreams.add(stream);
     return stream;
   }
@@ -1053,9 +1202,10 @@ class OpenAiServerService {
     await stream.close();
   }
 
-  Map<String, dynamic> _chatResponse(String model, String text) {
+  Map<String, dynamic> _chatResponse(
+      HttpRequest request, String model, String text) {
     return {
-      'id': 'chatcmpl-${_id()}',
+      'id': _responseId(request, 'chatcmpl'),
       'object': 'chat.completion',
       'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
       'model': model,
@@ -1084,6 +1234,10 @@ class OpenAiServerService {
       if (decoded is! Map<String, dynamic>) {
         throw const FormatException('JSON body must be an object');
       }
+      final model = decoded['model'];
+      _tracked[request]?.bodyRead(
+          requestedModel: model is String ? model : null,
+          streaming: decoded['stream'] == true);
       return decoded;
     } on FormatException {
       throw const _ApiRequestError(HttpStatus.badRequest, 'Invalid JSON object');
@@ -1096,6 +1250,7 @@ class OpenAiServerService {
   // For an oversized or stalled upload, detach and close the connection
   // instead of waiting for attacker-controlled data to finish arriving.
   Future<void> _rejectBody(HttpRequest request, _ApiRequestError error) async {
+    _tracked[request]?.fail(error.message, status: error.status);
     final response = request.response;
     final payload = utf8.encode(jsonEncode({'error': error.message}));
     _addCorsHeaders(response);
@@ -1119,6 +1274,7 @@ class OpenAiServerService {
     Map<String, dynamic> data, {
     int status = HttpStatus.ok,
   }) async {
+    _trackAnswer(request, data, status);
     _addCorsHeaders(request.response);
     request.response.statusCode = status;
     request.response.headers.contentType = ContentType.json;
@@ -1315,7 +1471,11 @@ class _CompletionStreamWriter {
     required this.model,
     required this.chat,
     List<String> stops = const [],
-  }) : _filter = StopSequenceFilter(stops);
+    ServerRequest? tracked,
+  })  : _tracked = tracked,
+        _filter = StopSequenceFilter(stops);
+
+  final ServerRequest? _tracked;
 
   final _SseStream _sse;
   final String id;
@@ -1360,10 +1520,14 @@ class _CompletionStreamWriter {
     _chunk(content: text);
   }
 
-  void token(String text) {
+  void token(String text) => _token(text, generated: true);
+
+  void _token(String text, {required bool generated}) {
     if (text.isEmpty || _filter.stopped) return;
     _received.write(text);
-    _content(_filter.add(text));
+    final visible = _filter.add(text);
+    _tracked?.output(visible, generated: generated);
+    _content(visible);
   }
 
   void finish(String result, {String errorType = 'model_error'}) {
@@ -1373,16 +1537,24 @@ class _CompletionStreamWriter {
     }
     final streamed = _received.toString();
     if (!_filter.stopped && result.startsWith(streamed)) {
-      token(result.substring(streamed.length));
+      _token(result.substring(streamed.length), generated: false);
     }
-    _content(_filter.flush());
+    final rest = _filter.flush();
+    if (rest.isNotEmpty) _tracked?.output(rest, generated: false);
+    _content(rest);
     _role();
     _chunk(reason: 'stop');
     _sse.raw('data: [DONE]\n\n');
+    _tracked?.complete(status: HttpStatus.ok);
   }
 
   void error(String message, String type) {
     // No successful finish or [DONE] after an error/partial generation.
     _sse.event({'error': {'message': message, 'type': type}});
+    if (type == 'interrupted') {
+      _tracked?.cancel('Interrupted by the app');
+    } else {
+      _tracked?.fail(message);
+    }
   }
 }

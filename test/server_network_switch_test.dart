@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/widgets.dart' show Scrollable;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:hive/hive.dart';
@@ -9,6 +10,7 @@ import 'package:privatelm/controllers/server_controller.dart';
 import 'package:privatelm/core/constants.dart';
 import 'package:privatelm/services/hive_service.dart';
 import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/services/server_monitor.dart';
 import 'package:privatelm/views/server_view.dart';
 
 /// Redirects every bind to a random loopback port. These tests can therefore
@@ -172,6 +174,7 @@ void main() {
       });
 
       expect(asked, [1]);
+      expect(server.monitor.active, hasLength(1));
       expect(server.allowNetwork.value, isFalse);
       inference.emit!('second');
       inference.answer.complete('first second');
@@ -189,6 +192,11 @@ void main() {
       await server.setAllowNetwork(true, confirmRestart: (_) async => true);
 
       await cutOff;
+      final shown = server.monitor.finished.single;
+      expect(shown.phase, ServerRequestPhase.cancelled);
+      expect(shown.reason, 'Server stopped');
+      expect(server.monitor.active, isEmpty);
+      expect(server.monitor.captureContent, isFalse);
       expect(server.allowNetwork.value, isTrue);
       expect(server.isRunning.value, isTrue);
       expect(await status('/v1/models'), 401);
@@ -249,6 +257,10 @@ void main() {
     controller = _ViewController();
     Get.put<ServerController>(controller);
     await tester.pumpWidget(const GetMaterialApp(home: ServerView()));
+    // The switch sits below the live activity section.
+    await tester.scrollUntilVisible(find.text('Allow network access'), 200,
+        scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
 
     Future<void> answer(Future<void> Function() act) async {
       await tester.tap(find.text('Allow network access'));

@@ -1,6 +1,13 @@
 import 'dart:async';
 
+import 'server_monitor.dart';
+
 class OpenAiServerService {
+  OpenAiServerService({ServerMonitor? monitor})
+      : monitor = monitor ?? ServerMonitor();
+
+  final ServerMonitor monitor;
+
   bool get isRunning => false;
   String? get localUrl => null;
 

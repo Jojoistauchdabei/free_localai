@@ -11,20 +11,17 @@ class ToolTests(unittest.TestCase):
         _, self.schemas, _ = prepare(self.body)
 
     def test_roundtrip(self):
-        call = result('{"tool":"read","arguments":{"path":"a"}}',self.schemas,'auto')
+        call = result('[[lmx:call]]{"text":"","calls":[{"name":"read","args":{"path":"a"}}]}',self.schemas,'auto')
         self.body['messages'].extend([dict(role='assistant',**call),
             dict(role='tool',tool_call_id=call['tool_calls'][0]['id'],content='ok')])
-        prompt = prepare(self.body)[0][-1]['content']
-        self.assertIn('tool_result', prompt)
-        self.assertIn('final answer in plain text', prompt)
-        self.assertNotIn('Copy the full absolute file path', prompt)
+        self.assertEqual(prepare(self.body)[0][-1]['content'], '[[lmx:result]]ok')
         self.body['tool_choice'] = 'required'
-        self.assertIn('Copy the full absolute file path', prepare(self.body)[0][-1]['content'])
+        self.assertIn('Call the tool read now', prepare(self.body)[0][-1]['content'])
 
     def test_invalid_calls(self):
-        for text in ['{"tool":"delete","arguments":{}}',
-                     '{"tool":"read","arguments":{"path":1}}',
-                     '{"tool":"read","arguments":{}}','not a call']:
+        for call in ('{"name":"delete","args":{}}', '{"name":"read","args":{"file":"a"}}',
+                     '{"name":"read","args":{}}', None):
+            text = '[[lmx:call]]{"text":"","calls":[%s]}' % call if call else 'not a call'
             with self.assertRaises(ValueError):
                 result(text,self.schemas,'required')
 

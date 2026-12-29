@@ -1,0 +1,127 @@
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -716,14 +716,16 @@
+     pub name: bool,
+     pub real: bool,
+     pub form: Option<Arc<crate::form::Form>>,
++    /// What was said before earlier calls. Starting like that again leads in circles.
++    pub told: Vec<String>,
+ }
+ 
+ impl GenParams {
+     pub fn for_effort(effort: Effort, max_tokens: usize) -> GenParams {
+         if effort == Effort::Off {
+-            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
++            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None, told: Vec::new() }
+         } else {
+-            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
++            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None, told: Vec::new() }
+         }
+     }
+ }
+@@ -986,7 +988,8 @@
+                 }
+                 let plans = !aside && leads.len() < 6 && params.no_tools && params.form.is_some() && out.quiet && !out.thinking && out.call.is_none() && out.n <= 60 && crate::leash::plans(&out.raw);
+                 let notes = plans || !aside && leads.len() < 4 && out.notes();
+-                if notes || !aside && leads.len() < 2 && (out.strays(params.plain) || turbo && params.early && out.boasts() || dodge && !firm) {
++                let parrots = leads.len() < 6 && !out.thinking && out.calls.is_empty() && out.call.as_ref().map(|c| c.len() < 120).unwrap_or(true) && parrots(&out.raw, &params.told);
++                if parrots || notes || !aside && leads.len() < 2 && (out.strays(params.plain) || turbo && params.early && out.boasts() || dodge && !firm) {
+                     leads.extend(out.lead());
+                     out = fresh();
+                     redo(id);
+@@ -2255,6 +2258,68 @@
+     ipc::log("info", format!("moved {total} experts to match earlier answers in {:.1}s", t0.elapsed().as_secs_f64()));
+ }
+ 
++// Tools that run in the program on the other side of the API. The engine only
++// writes the call in its own format and reports it. Nothing is run here.
++const CLIENT_TOOLS: &str = "[[lmx:tools]]\n";
++const CLIENT_TOOLS_END: &str = "[[lmx:end]]\n";
++const CLIENT_CALL: &str = "[[lmx:call]]";
++const CLIENT_RESULT: &str = "[[lmx:result]]";
++const CLIENT_CUT: &str = "[[lmx:cut]]";
++
++/// Takes the tool list out of the first system message and turns marked
++/// messages into real calls and results.
++fn client_tools(messages: &mut [ChatMessage]) -> Option<String> {
++    let first = messages.first_mut().filter(|m| m.role == "system")?;
++    let (tools, rest) = first.content.strip_prefix(CLIENT_TOOLS)?.split_once(CLIENT_TOOLS_END)?;
++    let (tools, rest) = (tools.to_string(), rest.to_string());
++    first.content = rest;
++    for m in messages.iter_mut().skip(1) {
++        if let Some(text) = m.content.strip_prefix(CLIENT_RESULT).filter(|_| m.role == "user") {
++            m.content = text.to_string();
++            m.role = "tool".to_string();
++        } else if let Some(j) = m.content.strip_prefix(CLIENT_CALL).filter(|_| m.role == "assistant").and_then(|t| crate::json::parse(t).ok()) {
++            for c in j.get("calls").and_then(|c| c.as_arr()).unwrap_or(&[]) {
++                let Some(name) = c.str_of("name") else { continue };
++                let args = match c.get("args") {
++                    Some(Json::Obj(kv)) => kv.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect(),
++                    _ => Vec::new(),
++                };
++                m.tool_calls.push(tokenizer::ToolCall { name: name.to_string(), args });
++            }
++            m.content = j.str_of("text").unwrap_or("").to_string();
++        }
++    }
++    Some(tools)
++}
++
++/// Whether a reply starts word for word like an earlier one.
++fn parrots(text: &str, told: &[String]) -> bool {
++    let text = text.trim();
++    told.iter().any(|t| {
++        let same = text.chars().zip(t.chars()).take_while(|(a, b)| a == b).count();
++        same >= 40 || same >= 16 && text == t
++    })
++}
++
++/// The reply as the client gets it, or None if plain text already says it all.
++fn client_reply(t: &Turn, most: usize) -> Option<String> {
++    if t.cancelled {
++        return None;
++    }
++    if t.n >= most {
++        return Some(CLIENT_CUT.to_string());
++    }
++    if t.calls.is_empty() {
++        return None;
++    }
++    let calls = t.calls.iter().map(|c| {
++        let mut args = Json::obj();
++        c.args.iter().for_each(|(k, v)| args.push(k, v.as_str()));
++        Json::obj().set("name", c.name.as_str()).set("args", args)
++    });
++    Some(format!("{CLIENT_CALL}{}", Json::obj().set("text", t.text.as_str()).set("calls", Json::Arr(calls.collect())).to_string()))
++}
++
+ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
+     let _perf = crate::os::perf_hold();
+     let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
+@@ -2264,7 +2329,15 @@
+     if engine.deep.is_none() {
+         messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
+     }
+-    let mut ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
++    let client = if engine.deep.is_some() { client_tools(&mut messages) } else { None };
++    if let Some(t) = &client {
++        params.tools = true;
++        params.told = messages.iter().filter(|m| !m.tool_calls.is_empty()).map(|m| m.content.trim().to_string()).filter(|t| !t.is_empty()).collect();
++        params.form = Some(Arc::new(crate::form::Form::new(t)));
++        // Absolute paths only: lets the engine compare an edit with the file.
++        params.place = Some(std::path::PathBuf::from("/"));
++    }
++    let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, client.as_deref()) {
+         Ok(ids) => ids,
+         Err(e) => {
+             ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
+@@ -2286,6 +2359,9 @@
+     }
+     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
+         Ok(t) => {
++            if let Some(text) = client.as_ref().and_then(|_| client_reply(&t, params.max_tokens)) {
++                ipc::send(&Json::obj().set("type", "tokens").set("id", &id).set("text", text).set("count", 0usize).set("think", false).set("redo", true));
++            }
+             ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, None, t.n))));
+             if params.name && engine.deep.is_some() {
+                 messages.push(ChatMessage::new("assistant", t.text.trim()));

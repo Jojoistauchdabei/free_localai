@@ -8,20 +8,28 @@ Use the private loopback profile only. Do not expose either port externally.
 
 Configure OpenCode's privatelm provider with @ai-sdk/openai-compatible,
 baseURL http://127.0.0.1:18081/v1 and tool_call enabled for the model.
-The adapter serializes requests, buffers one model reply before returning
-OpenAI chat chunks and validates one call per turn against the supplied
-schema. If a reply starts with a valid call, only that call is used and
-anything after it is dropped. External schema references are unsupported. Tool selection and
-argument accuracy depend on the model. Keep client approval checks enabled
-for commands and edits.
+The adapter serializes requests and buffers one model reply before returning
+OpenAI chat chunks. Every call is validated against the supplied schema.
+External schema references are unsupported. Tool selection and argument
+accuracy depend on the model. Keep client approval checks enabled for
+commands and edits.
+
+The engine must be built with both patches in patches/, chat-snapshots first.
+client-tools makes it write calls in DeepSeek's own format, where file
+contents need no JSON escaping, and report them instead of running them.
+The adapter and engine talk through `[[lmx:...]]` marks inside the messages.
+Marks in user text are defused. An engine without the patch does not work.
 
 A malformed call never runs and is not guessed. The model is told what was
 wrong and gets two more tries, then the request fails with HTTP 422.
 Finished calls in the history are context only, so a session survives a
 change of model, agent or tool set.
 
-A model that repeats the call it just made (commands: twice in a row) is
-told so. If it does not move on, the turn ends with a plain message.
+A model that walks in circles (reads something again although nothing
+changed, or runs a command a third time with the same result) is reminded
+of the task. If that does not help, it is asked to sum up what is done and
+what is missing, and the turn ends. The engine also refuses to open a reply
+with the words of an earlier step, the usual start of such a circle.
 
 ## Agent setup
 

@@ -55,6 +55,8 @@ void main() {
                 : const ServerView()));
         await tester.pump();
         await body(tester);
+        // The engine delivers font-change notifications outside fake time.
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
         await tester.pumpWidget(const SizedBox());
       });
 

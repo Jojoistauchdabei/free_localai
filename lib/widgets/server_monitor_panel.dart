@@ -368,7 +368,7 @@ class _PreviewSwitch extends StatelessWidget {
           icon: on ? Icons.visibility_outlined : Icons.visibility_off_outlined,
           title: 'Show prompts and replies',
           subtitle: on
-              ? 'Only requests from this device. Known key and password formats '
+              ? 'New requests from this device only. Known key and password formats '
                   'are masked. Kept in memory until you turn this off or close the app.'
               : 'Off: only technical details are recorded, no text.',
           onTap: () => set(!on),
@@ -550,7 +550,7 @@ class _RequestCard extends StatelessWidget {
         }
       ),
       ('Endpoint', r.endpoint),
-      ('Sent from', r.fromThisDevice ? 'This device' : 'Another device'),
+      ('Sent from', r.fromThisDevice ? 'This device' : 'Another device or a proxy'),
       if (r.httpStatus != null) ('HTTP status', '${r.httpStatus}'),
       ('Request ID', r.id),
     ];
@@ -559,7 +559,7 @@ class _RequestCard extends StatelessWidget {
   List<Widget> _content(AppTokens t, ServerRequest r) {
     if (!r.fromThisDevice) {
       return [
-        const AppNotice('Text of requests from other devices is never shown.',
+        const AppNotice('Text of requests from other devices or proxies is never shown.',
             icon: Icons.lock_outline_rounded),
       ];
     }
@@ -569,32 +569,21 @@ class _RequestCard extends StatelessWidget {
       return [
         AppNotice(
             capturing
-                ? 'No text was recorded for this request.'
+                ? 'No text was recorded: previews were off when this request arrived.'
                 : 'Text is hidden. Turn on “Show prompts and replies” to see '
                     'it for new requests.',
             icon: Icons.visibility_off_outlined),
       ];
     }
     return [
-      if (prompt != null)
-        _TextPreview(
-            title: r.promptTruncated ? 'Prompt (beginning)' : 'Prompt',
-            subtitle: (r.messageCount ?? 1) > 1
-                ? 'Last message only'
-                : null,
-            text: prompt)
-      else
-        const AppNotice(
-            'The prompt was not recorded because previews were off when it arrived.',
-            icon: Icons.visibility_off_outlined),
+      _TextPreview(
+          title: r.promptTruncated ? 'Prompt (beginning)' : 'Prompt',
+          subtitle: (r.messageCount ?? 1) > 1 ? 'Last message only' : null,
+          text: prompt ?? ''),
       const SizedBox(height: 12),
       _TextPreview(
         title: r.isFinished ? 'Reply' : 'Reply so far',
-        subtitle: r.outputPreviewIsPartial
-            ? 'Recorded from the moment previews were turned on'
-            : r.outputTruncated
-                ? 'Most recent part'
-                : null,
+        subtitle: r.outputTruncated ? 'Most recent part' : null,
         text: output ?? '',
         placeholder: r.isFinished ? 'No reply text' : 'No reply text yet',
         followEnd: !r.isFinished,

@@ -236,8 +236,9 @@ class ServerRequest {
   _Preview? _prompt;
   _Preview? _output;
 
-  /// Output was already flowing when the preview was switched on.
-  bool outputPreviewIsPartial = false;
+  /// Decided once, when the prompt arrives. Text that passed while previews
+  /// were off, or that was wiped, can therefore never show up later.
+  bool _recording = false;
 
   final _onEnd = <void Function()>[];
 
@@ -295,8 +296,6 @@ class ServerRequest {
 
   // ── Fed by the server ──
 
-  bool get _mayCapture => _monitor._captureContent && fromThisDevice;
-
   void bodyRead({String? requestedModel, bool? streaming}) {
     this.requestedModel = _shortLabel(requestedModel);
     this.streaming = streaming ?? false;
@@ -324,7 +323,8 @@ class ServerRequest {
     systemChars = systemPrompt?.length;
     requestedMaxTokens = maxTokens;
     _mergedPieces = mergesPieces;
-    if (_mayCapture) {
+    _recording = _monitor._captureContent && fromThisDevice;
+    if (_recording) {
       _prompt = _newPreview(keepStart: true)..add(prompt);
     }
     _submitted = _monitor._elapsed();
@@ -355,13 +355,7 @@ class ServerRequest {
       _firstOutput = now;
       _setPhase(ServerRequestPhase.generating, 'First output');
     }
-    if (_mayCapture && text.isNotEmpty) {
-      if (_output == null) {
-        _output = _newPreview();
-        outputPreviewIsPartial = outputChars > text.length;
-      }
-      _output!.add(text);
-    }
+    if (_recording) (_output ??= _newPreview()).add(text);
     _monitor._notifyOutput();
   }
 
@@ -371,10 +365,7 @@ class ServerRequest {
     httpStatus = status;
     if (text != null) {
       outputChars = text.length;
-      if (_mayCapture) {
-        outputPreviewIsPartial = false;
-        _output = _newPreview()..add(text);
-      }
+      if (_recording) _output = _newPreview()..add(text);
     }
     _end(ServerRequestPhase.completed, 'Completed');
   }
@@ -399,6 +390,8 @@ class ServerRequest {
   void _end(ServerRequestPhase phase, String event) {
     _ended = _monitor._elapsed();
     _phase = phase;
+    _prompt?.seal();
+    _output?.seal();
     _monitor._finish(this);
     for (final callback in _onEnd) {
       callback();
@@ -417,7 +410,7 @@ class ServerRequest {
   void _forgetContent() {
     _prompt = null;
     _output = null;
-    outputPreviewIsPartial = false;
+    _recording = false;
   }
 
   _Preview _newPreview({bool keepStart = false}) => _Preview(
@@ -489,6 +482,7 @@ class _Preview {
   final bool keepStart;
   final String Function(String) _mask;
   var _buffer = StringBuffer();
+  String? _sealed;
   bool truncated = false;
 
   static final _lastWord = RegExp(r'[!-~]+$');
@@ -521,7 +515,15 @@ class _Preview {
     _buffer = StringBuffer(head)..write(word);
   }
 
+  /// Nothing more will come: keep the masked text only.
+  void seal() {
+    _sealed = read(finished: true);
+    _buffer = StringBuffer();
+  }
+
   String read({required bool finished}) {
+    final sealed = _sealed;
+    if (sealed != null) return sealed;
     var raw = _buffer.toString();
     // A half-streamed key can't be recognised yet, so wait for the word end.
     if (!finished || (keepStart && truncated)) {

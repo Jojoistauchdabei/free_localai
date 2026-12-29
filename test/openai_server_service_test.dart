@@ -363,6 +363,37 @@ void main() {
         expect(server.monitor.finished.single.reason, 'Server stopped');
       });
 
+      test('an answer that began with previews off stays unrecorded',
+          () async {
+        fake.tokensToEmit = 10;
+        final pending = post('/v1/chat/completions', {
+          'messages': [{'role': 'user', 'content': 'synthetic private'}],
+        });
+        await Future.delayed(const Duration(milliseconds: 80));
+        server.monitor.captureContent = true;
+        expect((await pending).$1, 200);
+        final r = server.monitor.finished.single;
+        expect(r.outputChars, greaterThan(0));
+        expect(r.promptPreview, isNull);
+        expect(r.outputPreview, isNull);
+      });
+
+      test('forwarded requests are not treated as own', () async {
+        server.monitor.captureContent = true;
+        for (final extra in [
+          {'X-Forwarded-For': '203.0.113.5'},
+          {'Forwarded': 'for=203.0.113.5'},
+          {'Host': 'chat.example.org'},
+        ]) {
+          final res = await send('POST', '/v1/chat/completions',
+              headers: {...json, ...extra}, body: chatBody());
+          expect(res.statusCode, 200, reason: 'only the preview is affected');
+          final r = server.monitor.finished.first;
+          expect(r.fromThisDevice, isFalse, reason: '$extra');
+          expect(r.outputPreview, isNull);
+        }
+      });
+
       test('requests without a valid key leave no trace', () async {
         server.updateApiKey('k');
         final res = await send('POST', '/v1/chat/completions',

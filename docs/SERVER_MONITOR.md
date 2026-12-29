@@ -27,8 +27,11 @@ The request ID is the `id` of the API response.
 
 - Off by default: prompt and reply text is not stored at all. The switch is not
   saved, so it is off again after a restart; switching it off wipes the text.
-- Only requests from this device (loopback) are recorded, never those of other
-  devices. A reverse proxy or SSH tunnel on this device counts as this device.
+- Whether text is recorded is decided when a request arrives. A request that
+  arrived while the switch was off, or whose text was wiped, never gets text.
+- Only accepted requests (valid API key, if one is required) made directly on
+  this device are recorded: loopback connection, local host name, no proxy
+  headers. A tunnel that hides all of these cannot be told apart.
 - Only the last user message and the reply, at most 4,000 characters each, in
   memory. No log, file, export or endpoint. Headers and keys are never passed in.
 - The API key in use and common key, password, e-mail, card and IBAN formats are

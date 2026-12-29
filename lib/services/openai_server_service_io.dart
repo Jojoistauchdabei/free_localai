@@ -227,9 +227,22 @@ class OpenAiServerService {
     _tracked[request] = monitor.begin(
       id: '$idPrefix-${_id()}',
       endpoint: request.uri.path,
-      fromThisDevice:
-          request.connectionInfo?.remoteAddress.isLoopback ?? false,
+      fromThisDevice: _isFromThisDevice(request),
     );
+  }
+
+  /// Strict on purpose: a proxy or tunnel on this device also connects from
+  /// loopback, but passes on requests of other people.
+  static bool _isFromThisDevice(HttpRequest request) {
+    final headers = request.headers;
+    const forwarding = ['forwarded', 'via', 'x-forwarded-for', 'x-real-ip'];
+    if (forwarding.any((name) => headers[name] != null)) return false;
+    final host = headers.host ?? '';
+    return (request.connectionInfo?.remoteAddress.isLoopback ?? false) &&
+        (host == 'localhost' ||
+            (InternetAddress.tryParse(host.replaceAll(RegExp(r'[\[\]]'), ''))
+                    ?.isLoopback ??
+                false));
   }
 
   /// The id reported to the client is the one shown in the monitor.

@@ -139,8 +139,27 @@ void main() {
       expect([running.promptPreview, running.outputPreview], [null, null]);
       expect([done.promptPreview, done.outputPreview], [null, null]);
       running.output('later ');
-      expect(running.outputPreview, 'later ');
-      expect(running.outputPreviewIsPartial, isTrue);
+      running.complete(text: 'text later ');
+      expect(running.outputPreview, isNull);
+      final next = start('c');
+      submit(next);
+      expect(next.promptPreview, 'hi', reason: 'new requests are recorded');
+    });
+
+    test('text from while it was off never appears later', () {
+      final streamed = start('a');
+      final single = start('b');
+      submit(streamed, prompt: 'private question');
+      submit(single, prompt: 'private question');
+      streamed.output('private answer ');
+      monitor.captureContent = true;
+      streamed.output('more private ');
+      streamed.complete();
+      single.complete(text: 'private answer');
+      for (final r in monitor.finished) {
+        expect(r.promptPreview, isNull);
+        expect(r.outputPreview, isNull);
+      }
     });
 
     test('is truncated: prompt keeps its start, output its end', () {

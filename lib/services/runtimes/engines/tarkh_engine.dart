@@ -60,6 +60,7 @@ class TarkhEngine extends RuntimeEngine {
   int _activeConnections = 0;
   int _chatGeneration = 0;
   HttpClient? _chatClient;
+  bool get isGenerating => _chatClient != null;
 
   HiveService? get _hive =>
       Get.isRegistered<HiveService>() ? Get.find<HiveService>() : null;
@@ -214,7 +215,7 @@ class TarkhEngine extends RuntimeEngine {
   /// Stellt sicher, dass ein Tarkh-Server bekannt ist: erst die gespeicherte
   /// Adresse, sonst automatische Suche im lokalen Netz. Gibt die Basis-URL
   /// zurück oder null, wenn kein Server erreichbar ist.
-  Future<String?> ensureServer() async {
+  Future<String?> ensureServer({bool Function()? cancelled}) async {
     // Do not silently reroute a configured endpoint to another host (which
     // would also change where credentials and private prompts are sent).
     if (baseUrl.isNotEmpty) return baseUrl;
@@ -222,6 +223,7 @@ class TarkhEngine extends RuntimeEngine {
     if (_baseUrlOverride != null || hive == null) return null;
     final prior = savedRemoteConnection(hive);
     final peers = await TarkhDiscoveryService().scan();
+    if (cancelled?.call() == true) return null;
     if (baseUrl.isNotEmpty) return baseUrl;
     if (savedRemoteConnection(hive) != prior || peers.length != 1) return null;
     final url = peers.single.url;

@@ -19,7 +19,7 @@ import '../services/runtimes/engines/tarkh_engine.dart';
 const _tabular = [FontFeature.tabularFigures()];
 
 String _prettyModel(String name) => name.replaceAll(
-    RegExp(r'\.(gguf|litertlm|task|bin)$', caseSensitive: false), '');
+    RegExp(r'\.(gguf|litertlm|tarkh|task|bin)$', caseSensitive: false), '');
 
 /// Input decoration for fields inside sheets. In dark mode the sheet itself
 /// is the default field colour, so use a translucent fill that stays visible.
@@ -56,7 +56,7 @@ class ModelView extends GetView<ModelController> {
               icon: Icons.add_rounded,
               label: 'Import',
               color: t.accent,
-              onTap: controller.isImporting.value
+              onTap: controller.isImporting.value || controller.isLoadingTarkh
                   ? null
                   : () => _showImportSheet(context),
             );
@@ -113,8 +113,9 @@ class ModelView extends GetView<ModelController> {
   Widget _buildLocalActions(BuildContext context) {
     final inference = Get.find<InferenceService>();
     return Obx(() {
-      final busy =
-          controller.isImporting.value || inference.isLoadingModel.value;
+      final busy = controller.isImporting.value ||
+          inference.isLoadingModel.value ||
+          controller.isLoadingTarkh;
       return PillButton(
         label: 'Import file',
         icon: Icons.file_upload_outlined,
@@ -149,7 +150,7 @@ class ModelView extends GetView<ModelController> {
     showAppSheet<void>(
       context,
       title: 'Import model',
-      subtitle: 'Add .gguf, .litertlm or .safetensors files from this device.',
+      subtitle: 'Add .gguf, .tarkh, .litertlm or .safetensors files from this device.',
       builder: (ctx) => AppGroup(dividerIndent: 60, children: [
         AppRow(
           icon: Icons.insert_drive_file_outlined,
@@ -181,7 +182,7 @@ class ModelView extends GetView<ModelController> {
     if (files == null || !context.mounted) return;
     if (files.isEmpty) {
       showToast('No models found',
-          'That folder has no .gguf, .litertlm or .safetensors files.',
+          'That folder has no .gguf, .tarkh, .litertlm or .safetensors files.',
           tone: ToastTone.warning);
       return;
     }
@@ -225,8 +226,9 @@ class ModelView extends GetView<ModelController> {
       }
       final inference = Get.find<InferenceService>();
       final localImage = Get.find<LocalImageService>();
-      final busy =
-          controller.isImporting.value || inference.isLoadingModel.value;
+      final busy = controller.isImporting.value ||
+          inference.isLoadingModel.value ||
+          controller.isLoadingTarkh;
 
       final String name;
       final String meta;
@@ -439,9 +441,10 @@ class ModelView extends GetView<ModelController> {
       final imageLoading = localImage.isLoadingModel.value &&
           (localImage.loadingModelName.value == model.filename ||
               localImage.loadingModelName.value == unzipped);
-      final modelController = Get.find<ModelController>();
-      final tarkhLoading = modelController.isLoadingTarkh.value &&
-          modelController.loadingTarkhModelName.value == model.filename;
+      final phase = controller.loadingTarkhModelName.value == model.filename
+          ? controller.tarkhLoadPhase.value
+          : null;
+      final tarkhLoading = phase != null;
       if (!textLoading && !imageLoading && !tarkhLoading) {
         return const SizedBox.shrink();
       }
@@ -462,8 +465,16 @@ class ModelView extends GetView<ModelController> {
               ),
               const SizedBox(width: 8),
               Expanded(
-                child: Text('Loading into memory',
-                    style: t.caption.copyWith(color: t.text)),
+                child: Text(
+                  switch (phase) {
+                    TarkhLoadPhase.preparing => 'Starting Tarkh…',
+                    TarkhLoadPhase.waiting => 'Waiting for Tarkh to be ready…',
+                    TarkhLoadPhase.cancelling => 'Cancelling…',
+                    TarkhLoadPhase.activating => 'Selecting model for chat…',
+                    null => 'Loading into memory',
+                  },
+                  style: t.caption.copyWith(color: t.text),
+                ),
               ),
               if (progress > 0)
                 Text(
@@ -1583,14 +1594,17 @@ class ModelView extends GetView<ModelController> {
           TarkhEngine.loadedModelName.value == actualFilename;
       final isCurrentlyDownloading =
           controller.isDownloadingModel(model.filename);
-      final isAnyModelLoading =
-          inference.isLoadingModel.value || localImage.isLoadingModel.value;
+      final isAnyModelLoading = inference.isLoadingModel.value ||
+          localImage.isLoadingModel.value ||
+          controller.isLoadingTarkh;
+      final isThisTarkhLoading = controller.isLoadingTarkh &&
+          controller.loadingTarkhModelName.value == actualFilename;
       final isThisTextModelLoading = inference.isLoadingModel.value &&
           inference.loadingModelName.value == actualFilename;
       final isThisImageModelLoading = localImage.isLoadingModel.value &&
           localImage.loadingModelName.value == actualFilename;
       final isThisModelLoading =
-          isThisTextModelLoading || isThisImageModelLoading;
+          isThisTextModelLoading || isThisImageModelLoading || isThisTarkhLoading;
       final disableActions = controller.isImporting.value ||
           isAnyModelLoading ||
           isCurrentlyDownloading;
@@ -1612,7 +1626,13 @@ class ModelView extends GetView<ModelController> {
       if (isCurrentlyDownloading) {
         primaryAction = _DownloadRing(filename: model.filename);
       } else if (isDownloaded) {
-        if (isThisModelLoading) {
+        if (isThisTarkhLoading) {
+          final phase = controller.tarkhLoadPhase.value;
+          primaryAction = phase == TarkhLoadPhase.cancelling ||
+                  phase == TarkhLoadPhase.activating
+              ? const SizedBox.shrink()
+              : _SoftButton(label: 'Cancel', onPressed: controller.cancelTarkhLoad);
+        } else if (isThisModelLoading) {
           primaryAction = Text(
               isThisImageModelLoading ? 'Loading…' : '$loadPercent%',
               style: t.small.copyWith(
@@ -1698,7 +1718,7 @@ class ModelView extends GetView<ModelController> {
           (library || filter != 'uncensored');
       final subtitle = [
         controller.modelSizeLabel(model),
-        if (runtime == 'LiteRT') 'LiteRT',
+        if (runtime == 'LiteRT' || runtime == 'Tarkh') runtime!,
         if (variant != null) variant,
         if (!library && controller.isVisionModel(model) && filter != 'vision')
           'Vision',

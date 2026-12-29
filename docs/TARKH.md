@@ -7,11 +7,7 @@ OpenAI-kompatiblen HTTP-API. PrivateLM bindet sie auf zwei Wegen ein:
 | Weg | Wo | Was |
 | --- | --- | --- |
 | **Netzwerk** | Android, iPad, iPhone, Linux, macOS, Windows | Die App verbindet sich mit einem Tarkh-Server. Das Modell liegt nur auf dem Host-Gerät. |
-| **Lokal** | Android | `quanta_core` wird mit der App ausgeliefert und als lokaler Server gestartet (Foreground-Service). |
-
-Damit gilt: Ein Modell wird **einmal** heruntergeladen. iPad und Android
-greifen über dieselbe Server-Adresse darauf zu, statt es auf jedem Gerät
-erneut zu laden. Paralleles Laden auf mehreren Geräten ist nicht nötig.
+| **Lokal** | Android und Apple-Builds mit eingebetteter Engine | PrivateLM startet `quanta_core` auf dem Gerät. |
 
 ## 1. Server starten (Host-Gerät)
 
@@ -26,44 +22,35 @@ tool/tarkh_server.sh /pfad/zum/modell.tarkh
 Das Skript startet `quanta_core --server` auf `0.0.0.0:8080`. Alternativ als
 systemd-Dienst: `tool/tarkh-server.service` anpassen und installieren.
 
-Auf Android kann der Server direkt in der App gestartet werden
-(Einstellungen → Tarkh server → „Lokal auf diesem Gerät“).
+## 2. Servermodell auswählen
 
-## 2. Verbindung (läuft unter der Haube)
+Unter **Settings → Tarkh server** die Adresse eintragen oder mit
+**Find servers on LAN** auswählen. Bei Bedarf den API-Key eintragen.
+**Test connection & list models** zeigt die angebotenen Modelle.
+Das gewünschte Modell auswählen und mit **Save & use for chat** bestätigen.
+Der Chat sendet Nachrichten an diesen Server. Eine lokale Kopie ist dafür
+nicht erforderlich.
 
-Es gibt keine manuelle Server-Konfiguration mehr. Beim Laden eines
-Tarkh-Modells startet die App die Engine selbst:
+## 3. Modelle über die Modellliste laden
 
-1. Läuft Tarkh auf dem Gerät (Android/iPad), wird die Modelldatei lokal über
-   `quanta_core` geladen.
-2. Sonst sucht die App automatisch im lokalen Netz nach einem Tarkh-Server
-   (Port `8080`, `/health`) und merkt sich die Adresse.
-3. Einen **API-Key** fragt sie nur dann ab, wenn der Server einen verlangt
-   (HTTP 401).
+1. Unter **Models → Import** das Modell und bei Bedarf seine Begleitdateien
+   importieren. In **My models** beim Hauptmodell auf **Load** tippen.
+2. Für `.tarkh` verwendet die App direkt Tarkh. Bei GGUF erscheint die
+   Engine-Auswahl, wenn auch Tarkh verfügbar ist. Auf Geräten ohne lokale
+   Tarkh-Engine muss der Server ein eindeutig passendes Modell anbieten.
+3. **Cancel** bricht den Ladevorgang ab. Ein bereits gestarteter nativer
+   Aufruf kann noch kurz laufen. Sobald die Bereinigung abgeschlossen ist,
+   steht **Load** wieder zur Verfügung.
+4. **Use in chat** öffnet den Chat. **Unload** beendet eine lokale
+   Tarkh-Sitzung und stellt den lokalen Chatmodus wieder her.
 
-Für GGUF-Modelle, die mit beiden Engines laufen können, fragt die App beim
-Laden: **llama.cpp** oder **Tarkh**. `.tarkh`-Dateien laufen ausschließlich
-über Tarkh und werden ohne Auswahl geladen.
-
-## 3. Modelle laden (normale Modell-UI)
-
-`.tarkh`-Modelle erscheinen wie jedes andere Modell in der Model-Ansicht
-(Modelle, die auf dem Gerät liegen) und werden über denselben Load-Button
-geladen. Beim Laden fragt die App, welche Engine laufen soll:
-
-- **llama.cpp** – GGUF on-device
-- **Tarkh (dieses Gerät)** – quanta_core lokal (Android/iPad)
-- **Tarkh (Server)** – quanta_core auf einem anderen Gerät im LAN
-
-Nach der Wahl schaltet der Chat automatisch auf Tarkh um; das aktive
-Tarkh-Modell erscheint oben in der Modell-Ansicht.
-
-Zugehörige Dateien werden automatisch neben dem Modell gesucht:
+Die App sucht im selben Ordner nach Begleitdateien derselben erkannten
+Modellfamilie. Diese Dateien erscheinen nicht als eigene Modelle.
 
 | Datei | Zweck |
 | --- | --- |
 | `*.tarkh` | Hauptmodell |
-| `*ple*.tarkh` | PLE-Tabelle (Qwen4) |
+| `qwen4_ple.tarkh` | PLE-Tabelle mit eigenständigem Namensbestandteil `ple` |
 | `*dflash2*.pack` | DFLASH-2-Drafter (Speed) |
 | `*eagle3*.pack/.bin` | EAGLE-3-Drafter (Speed) |
 

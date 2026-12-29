@@ -153,15 +153,40 @@ class ServerController extends GetxController {
     await saveSettings();
   }
 
-  Future<void> setAllowNetwork(bool enabled) async {
-    if (enabled == allowNetwork.value || isStarting.value) return;
-    lastError.value = null;
-    // Stop the network listener before changing its authentication policy.
-    final restart = isRunning.value;
-    if (restart) await stopServer();
-    allowNetwork.value = enabled;
-    await saveSettings();
-    if (restart) await startServer();
+  bool _switchingNetwork = false;
+
+  /// Switching rebinds a running server, which cuts off every open request.
+  /// While requests are running nothing changes unless [confirmRestart],
+  /// called with their number, returns true.
+  Future<void> setAllowNetwork(
+    bool enabled, {
+    Future<bool> Function(int activeRequests)? confirmRestart,
+  }) async {
+    if (enabled == allowNetwork.value ||
+        isStarting.value ||
+        _switchingNetwork) return;
+    _switchingNetwork = true;
+    try {
+      final active = isRunning.value ? _server.activeRequests : 0;
+      if (active > 0) {
+        if (confirmRestart == null) {
+          lastError.value = 'Network access was not changed because the server '
+              'is still answering a request. Try again when it is done.';
+          return;
+        }
+        if (!await confirmRestart(active)) return;
+        if (isStarting.value) return;
+      }
+      lastError.value = null;
+      // Stop the network listener before changing its authentication policy.
+      final restart = isRunning.value;
+      if (restart) await stopServer();
+      allowNetwork.value = enabled;
+      await saveSettings();
+      if (restart) await startServer();
+    } finally {
+      _switchingNetwork = false;
+    }
   }
 
   void onApiKeyEdited(String value) {

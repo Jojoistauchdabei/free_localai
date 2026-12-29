@@ -14,6 +14,20 @@ import '../core/haptics.dart';
 class ServerView extends GetView<ServerController> {
   const ServerView({super.key});
 
+  Future<void> _setAllowNetwork(BuildContext context, bool enabled) =>
+      controller.setAllowNetwork(enabled,
+          confirmRestart: (active) async =>
+              context.mounted &&
+              await confirmSheet(
+                context,
+                title: 'Requests are still running',
+                message: 'Changing network access restarts the server and cuts '
+                    'off $active running request${active == 1 ? '' : 's'}. '
+                    'Cancel to let them finish.',
+                confirmLabel: 'Restart anyway',
+                destructive: true,
+              ));
+
   @override
   Widget build(BuildContext context) {
     final t = AppTokens.of(context);
@@ -60,14 +74,14 @@ class ServerView extends GetView<ServerController> {
               AppRow(
                 icon: Icons.lan_outlined,
                 title: 'Allow network access',
-                onTap: isStarting ? null : () => controller.setAllowNetwork(!allowNetwork),
+                onTap: isStarting ? null : () => _setAllowNetwork(context, !allowNetwork),
                 subtitle: allowNetwork
                     ? 'Reachable from other devices on your network'
                     : 'Only apps on this device can connect',
                 trailing: Switch(
                   value: allowNetwork,
                   onChanged:
-                      isStarting ? null : (v) => controller.setAllowNetwork(v),
+                      isStarting ? null : (v) => _setAllowNetwork(context, v),
                 ),
               ),
               AppRow(

@@ -1,0 +1,266 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:hive/hive.dart';
+import 'package:privatelm/controllers/server_controller.dart';
+import 'package:privatelm/core/constants.dart';
+import 'package:privatelm/services/hive_service.dart';
+import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/views/server_view.dart';
+
+/// Redirects every bind to a random loopback port. These tests can therefore
+/// never touch a server the user is running or open a port to the network.
+base class _LoopbackOnly extends IOOverrides {
+  final requested = <(Object, int)>[];
+
+  @override
+  Future<ServerSocket> serverSocketBind(address, int port,
+      {int backlog = 0, bool v6Only = false, bool shared = false}) {
+    requested.add((address, port));
+    return super.serverSocketBind(InternetAddress.loopbackIPv4, 0,
+        backlog: backlog, v6Only: v6Only, shared: shared);
+  }
+}
+
+/// Answers only when the test says so.
+class _SlowInference extends InferenceService {
+  final started = StreamController<void>.broadcast();
+  var answer = Completer<String>();
+  void Function(String)? emit;
+
+  @override
+  // ignore: must_call_super
+  void onInit() {}
+
+  @override
+  Future<String> generate({
+    required String prompt,
+    String? systemPrompt,
+    List<Map<String, String>>? conversationHistory,
+    String source = 'chat',
+    String? imagePath,
+    String? audioPath,
+    int? maxTokens,
+    List<String> stopSequences = const [],
+    void Function(String token)? onToken,
+  }) {
+    emit = onToken;
+    started.add(null);
+    return answer.future;
+  }
+
+  @override
+  Future<void> stopGeneration() async {
+    if (!answer.isCompleted) answer.complete('');
+  }
+}
+
+class _ViewController extends ServerController {
+  final decisions = <bool>[];
+
+  @override
+  Future<void> setAllowNetwork(bool enabled,
+      {Future<bool> Function(int)? confirmRestart}) async {
+    decisions.add(await confirmRestart!(2));
+  }
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('switching network access', () {
+    late Directory dir;
+    late HiveService hive;
+    late _SlowInference inference;
+    late ServerController server;
+    late HttpClient client;
+    final net = _LoopbackOnly();
+    final widgetHttp = HttpOverrides.current;
+
+    setUp(() async {
+      HttpOverrides.global = null;
+      IOOverrides.global = net;
+      net.requested.clear();
+      dir = await Directory.systemTemp.createTemp('server_network_switch');
+      Hive.init(dir.path);
+      Get.testMode = true;
+      hive = Get.put(await HiveService().init());
+      inference = _SlowInference();
+      Get.put<InferenceService>(inference);
+      inference.isModelLoaded.value = true;
+      inference.loadedModelName.value = 'synthetic.gguf';
+      client = HttpClient();
+      server = Get.put(ServerController());
+      await server.startServer();
+      expect(server.isRunning.value, isTrue, reason: '${server.lastError}');
+    });
+
+    tearDown(() async {
+      client.close(force: true);
+      await inference.stopGeneration();
+      await server.stopServer();
+      Get.reset();
+      await Hive.close();
+      await dir.delete(recursive: true);
+      IOOverrides.global = null;
+      HttpOverrides.global = widgetHttp;
+    });
+
+    Uri url(String path) => Uri.parse(
+        'http://127.0.0.1:${Uri.parse(server.localUrl.value!).port}$path');
+
+    Future<HttpClientResponse> chat({bool stream = false}) async {
+      final request = await client.postUrl(url('/v1/chat/completions'));
+      request.headers.contentType = ContentType.json;
+      request.write(jsonEncode({
+        'stream': stream,
+        'messages': [
+          {'role': 'user', 'content': 'synthetic'}
+        ],
+      }));
+      return request.close();
+    }
+
+    Future<int> status(String path, {String? key}) async {
+      final request = await client.getUrl(url(path));
+      request.persistentConnection = false;
+      if (key != null) request.headers.set('Authorization', 'Bearer $key');
+      final response = await request.close();
+      await response.drain<void>();
+      return response.statusCode;
+    }
+
+    test('a running request finishes and nothing changes by default',
+        () async {
+      final started = inference.started.stream.first;
+      final response = chat();
+      await started;
+      final before = server.localUrl.value;
+
+      await server.setAllowNetwork(true);
+
+      expect(server.allowNetwork.value, isFalse);
+      expect(server.isRunning.value, isTrue);
+      expect(server.localUrl.value, before);
+      expect(server.apiKey.value, isEmpty);
+      expect(server.lastError.value, contains('still answering'));
+      expect(hive.getSetting<bool>(AppConstants.keyServerAllowNetwork),
+          isNot(true));
+      expect(net.requested, hasLength(1), reason: 'no second listener');
+
+      inference.answer.complete('finished');
+      final body = await (await response).transform(utf8.decoder).join();
+      expect(body, contains('finished'));
+    });
+
+    test('declining keeps a running stream alive to its end', () async {
+      final started = inference.started.stream.first;
+      final response = await () async {
+        final pending = chat(stream: true);
+        await started;
+        inference.emit!('first ');
+        return pending;
+      }();
+      final asked = <int>[];
+
+      await server.setAllowNetwork(true, confirmRestart: (active) async {
+        asked.add(active);
+        return false;
+      });
+
+      expect(asked, [1]);
+      expect(server.allowNetwork.value, isFalse);
+      inference.emit!('second');
+      inference.answer.complete('first second');
+      final body = await response.transform(utf8.decoder).join();
+      expect(body, contains('second'));
+      expect(body, contains('[DONE]'));
+    });
+
+    test('an explicit confirmation restarts with a key required', () async {
+      final started = inference.started.stream.first;
+      final response = chat();
+      final cutOff = expectLater(response, throwsA(isA<Exception>()));
+      await started;
+
+      await server.setAllowNetwork(true, confirmRestart: (_) async => true);
+
+      await cutOff;
+      expect(server.allowNetwork.value, isTrue);
+      expect(server.isRunning.value, isTrue);
+      expect(await status('/v1/models'), 401);
+      expect(await status('/v1/models', key: server.apiKey.value), 200);
+    });
+
+    test('an idle server rebinds both ways without asking', () async {
+      expect(await status('/health'), 200);
+      Future<bool> never(int _) async => fail('must not ask while idle');
+
+      await server.setAllowNetwork(true, confirmRestart: never);
+      expect(server.isRunning.value, isTrue);
+      expect(net.requested.last.$1, InternetAddress.anyIPv4);
+      expect(await status('/v1/models'), 401);
+      expect(await status('/v1/models', key: server.apiKey.value), 200);
+
+      await server.setAllowNetwork(false, confirmRestart: never);
+      expect(server.isRunning.value, isTrue);
+      expect(net.requested.last.$1, InternetAddress.loopbackIPv4);
+      expect(await status('/v1/models'), 200);
+    });
+
+    test('a finished request no longer blocks switching', () async {
+      final started = inference.started.stream.first;
+      final response = chat();
+      await started;
+      inference.answer.complete('done');
+      await (await response).drain<void>();
+
+      await server.setAllowNetwork(true);
+      expect(server.allowNetwork.value, isTrue);
+    });
+
+    test('a stopped server switches without starting', () async {
+      await server.stopServer();
+      await server.setAllowNetwork(true);
+      expect(server.allowNetwork.value, isTrue);
+      expect(server.isRunning.value, isFalse);
+      expect(net.requested, hasLength(1));
+    });
+  });
+
+  testWidgets('the warning names the requests and cancels by default',
+      (tester) async {
+    Get.put(HiveService());
+    Get.put<InferenceService>(_SlowInference());
+    late _ViewController controller;
+    await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('server_view');
+      Hive.init(dir.path);
+      await Get.find<HiveService>().init();
+      addTearDown(() => tester.runAsync(() async {
+            await Hive.close();
+            await dir.delete(recursive: true);
+          }));
+    });
+    addTearDown(Get.reset);
+    controller = _ViewController();
+    Get.put<ServerController>(controller);
+    await tester.pumpWidget(const GetMaterialApp(home: ServerView()));
+
+    Future<void> answer(Future<void> Function() act) async {
+      await tester.tap(find.text('Allow network access'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('2 running requests'), findsOneWidget);
+      await act();
+      await tester.pumpAndSettle();
+    }
+
+    await answer(() => tester.tap(find.text('Cancel')));
+    await answer(() => tester.tapAt(const Offset(5, 5)));
+    await answer(() => tester.tap(find.text('Restart anyway')));
+    expect(controller.decisions, [false, false, true]);
+  });
+}

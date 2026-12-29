@@ -15,5 +15,7 @@ class OpenAiServerService {
 
   void updateApiKey(String? apiKey) {}
 
+  int get activeRequests => 0;
+
   Future<void> stop() async {}
 }

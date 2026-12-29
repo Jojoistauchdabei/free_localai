@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import '../controllers/server_controller.dart';
 import '../core/ui.dart';
 import '../core/haptics.dart';
+import '../widgets/server_monitor_panel.dart';
 
 class ServerView extends GetView<ServerController> {
   const ServerView({super.key});
@@ -35,6 +36,8 @@ class ServerView extends GetView<ServerController> {
               const SizedBox(height: 12),
               AppNotice(error, icon: Icons.error_outline_rounded, color: t.red),
             ],
+
+            _LiveActivity(controller),
 
             // ── Model ──
             const SectionHeader('Model'),
@@ -245,6 +248,37 @@ class _StatusHero extends StatelessWidget {
       ]),
     );
   }
+}
+
+// ── Live activity ───────────────────────────────────────────────────────
+
+class _LiveActivity extends StatelessWidget {
+  final ServerController controller;
+  const _LiveActivity(this.controller);
+
+  @override
+  Widget build(BuildContext context) => Obx(() {
+        final model = controller.inference;
+        final source = model.generationSource.value;
+        return ServerMonitorPanel(
+          monitor: controller.monitor,
+          activity: ServerActivity(
+            running: controller.isRunning.value,
+            starting: controller.isStarting.value,
+            canServe: controller.hasLocalModel || controller.hasSystemModel,
+            loadingModel: model.isLoadingModel.value
+                ? model.loadingModelName.value
+                : null,
+            loadProgress: model.modelLoadProgress.value,
+            otherSource: model.isGenerating.value && source != 'server'
+                ? (source.isEmpty ? 'app' : source)
+                : '',
+            contextUsed: model.contextTokensUsed.value,
+            contextTotal: model.contextTokensTotal.value,
+            error: controller.lastError.value,
+          ),
+        );
+      });
 }
 
 // ── Copy button with inline confirmation ────────────────────────────────

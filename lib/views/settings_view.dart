@@ -83,7 +83,7 @@ class SettingsView extends GetView<SettingsController> {
                   'system' => 'System AI',
                   _ => 'Cloud',
                 },
-                builder: (ctx) => _buildInferenceGroup(ctx),
+                builder: _buildInferenceGroup,
               ),
               if (PlatformCaps.current != 'web')
                 _navRow(
@@ -171,7 +171,7 @@ class SettingsView extends GetView<SettingsController> {
               if (Get.isRegistered<ClusterService>())
                 AppRow(
                   icon: Icons.memory_rounded,
-                  title: 'Ressourcen',
+                  title: 'Resources',
                   chevron: true,
                   onTap: () => Get.to(() => const ResourcesView()),
                 ),
@@ -283,54 +283,55 @@ class SettingsView extends GetView<SettingsController> {
   }
 
   Widget _buildInferenceGroup(BuildContext context) {
-    return Obx(() => AppGroup(dividerIndent: 60, children: [
-          AppRow(
-            icon: Icons.phone_iphone_rounded,
-            title: 'Local (on-device)',
-            subtitle: _localSubtitle(),
-            selected: controller.inferenceMode.value == 'local',
-            onTap: () => controller.setInferenceMode('local'),
-          ),
-          AppRow(
-            icon: Icons.hub_rounded,
-            title: 'Tarkh',
-            subtitle: _tarkhInferenceSubtitle(),
-            selected: controller.inferenceMode.value == 'tarkh',
-            onTap: () => controller.setInferenceMode('tarkh'),
-          ),
-          AppRow(
-            icon: Icons.cloud_outlined,
-            title: 'Cloud API',
-            subtitle: providerLabel(controller),
-            selected: controller.inferenceMode.value == 'cloud',
-            onTap: () => controller.setInferenceMode('cloud'),
-          ),
-          AppRow(
-            icon: Icons.auto_awesome_rounded,
-            title: 'System AI (built-in)',
-            subtitle: _systemAiSubtitle(),
-            selected: controller.inferenceMode.value == 'system',
-            onTap: () {
-              controller.setInferenceMode('system');
-              // Downloads Gemini Nano when Android reports it as downloadable.
-              Get.find<SystemAiService>().prepare();
-            },
-          ),
-          AppRow(
-            icon: Icons.terminal_rounded,
-            title: 'T3 Code',
-            subtitle: _t3CodeSubtitle(),
-            selected: controller.inferenceMode.value == 't3code',
-            onTap: () => controller.setInferenceMode('t3code'),
-          ),
-          AppRow(
-            icon: Icons.link_rounded,
-            title: 'Agent Mesh',
-            subtitle: _agentMeshSubtitle(),
-            chevron: true,
-            onTap: () => _showAgentMeshSheet(context),
-          ),
-        ]));
+    // _SettingsPage observes these values and rebuilds the list.
+    return AppGroup(dividerIndent: 60, children: [
+      AppRow(
+        icon: Icons.phone_iphone_rounded,
+        title: 'Local (on-device)',
+        subtitle: _localSubtitle(),
+        selected: controller.inferenceMode.value == 'local',
+        onTap: () => controller.setInferenceMode('local'),
+      ),
+      AppRow(
+        icon: Icons.hub_rounded,
+        title: 'Tarkh',
+        subtitle: _tarkhInferenceSubtitle(),
+        selected: controller.inferenceMode.value == 'tarkh',
+        onTap: () => controller.setInferenceMode('tarkh'),
+      ),
+      AppRow(
+        icon: Icons.cloud_outlined,
+        title: 'Cloud API',
+        subtitle: providerLabel(controller),
+        selected: controller.inferenceMode.value == 'cloud',
+        onTap: () => controller.setInferenceMode('cloud'),
+      ),
+      AppRow(
+        icon: Icons.auto_awesome_rounded,
+        title: 'System AI (built-in)',
+        subtitle: _systemAiSubtitle(),
+        selected: controller.inferenceMode.value == 'system',
+        onTap: () {
+          controller.setInferenceMode('system');
+          // Downloads Gemini Nano when Android reports it as downloadable.
+          Get.find<SystemAiService>().prepare();
+        },
+      ),
+      AppRow(
+        icon: Icons.terminal_rounded,
+        title: 'T3 Code',
+        subtitle: _t3CodeSubtitle(),
+        selected: controller.inferenceMode.value == 't3code',
+        onTap: () => controller.setInferenceMode('t3code'),
+      ),
+      AppRow(
+        icon: Icons.link_rounded,
+        title: 'Agent Mesh',
+        subtitle: _agentMeshSubtitle(),
+        chevron: true,
+        onTap: () => _showAgentMeshSheet(context),
+      ),
+    ]);
   }
 
   String _agentMeshSubtitle() {
@@ -1913,7 +1914,7 @@ class _SettingsPage extends StatelessWidget {
 // ── Agent Mesh Sheet ────────────────────────────────────────────────────────
 
 class _AgentMeshSheet extends StatefulWidget {
-  const _AgentMeshSheet({super.key});
+  const _AgentMeshSheet();
 
   @override
   State<_AgentMeshSheet> createState() => _AgentMeshSheetState();

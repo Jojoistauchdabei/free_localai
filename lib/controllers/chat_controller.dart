@@ -107,6 +107,8 @@ class ChatController extends GetxController {
   final isListening = false.obs;
   final sttAvailable = false.obs;
   final _speech = stt.SpeechToText();
+  bool _speechPending = false;
+  int _speechSession = 0;
 
   final textController = TextEditingController();
   final inputFocus = FocusNode();
@@ -127,7 +129,6 @@ class ChatController extends GetxController {
             defaultValue: false) ??
         false;
     loadSessions();
-    _initSpeech();
   }
 
   Future<void> _initSpeech() async {
@@ -135,7 +136,9 @@ class ChatController extends GetxController {
       sttAvailable.value = await _speech.initialize(
         onError: (_) => isListening.value = false,
         onStatus: (status) {
-          if (status == 'done' || status == 'notListening') {
+          if (status == 'listening') {
+            isListening.value = true;
+          } else if (status == 'done' || status == 'notListening') {
             isListening.value = false;
           }
         },
@@ -146,38 +149,61 @@ class ChatController extends GetxController {
   }
 
   Future<void> toggleListening() async {
+    if (_speechPending || isClosed) return;
+    _speechPending = true;
     try {
       if (isListening.value) {
         await _speech.stop();
         isListening.value = false;
         return;
       }
+      final session = ++_speechSession;
+      // Initializing the platform recognizer may prompt for microphone access.
+      if (!sttAvailable.value) await _initSpeech();
+      if (isClosed || session != _speechSession) return;
       if (!sttAvailable.value) {
-        try {
-          final ok = await _speech.initialize();
-          sttAvailable.value = ok;
-        } catch (_) {
-          sttAvailable.value = false;
-        }
-        if (!sttAvailable.value) return;
+        showToast('Dictation unavailable',
+            'Check microphone access and speech recognition in device settings.',
+            tone: ToastTone.warning);
+        return;
       }
       await _speech.listen(
         onResult: (result) {
-          textController.text = result.recognizedWords;
-          inputText.value = result.recognizedWords;
+          if (isClosed || session != _speechSession) return;
+          final words = result.recognizedWords;
+          textController.value = TextEditingValue(
+            text: words,
+            selection: TextSelection.collapsed(offset: words.length),
+          );
+          inputText.value = words;
         },
-        listenFor: const Duration(seconds: 60),
-        pauseFor: const Duration(seconds: 4),
-        localeId: 'en_US',
+        listenOptions: stt.SpeechListenOptions(
+          listenFor: const Duration(seconds: 60),
+          pauseFor: const Duration(seconds: 4),
+        ),
       );
-      isListening.value = true;
     } catch (_) {
       isListening.value = false;
+      if (!isClosed) {
+        showToast('Dictation unavailable', 'Try again or type your message.',
+            tone: ToastTone.warning);
+      }
+    } finally {
+      _speechPending = false;
+    }
+  }
+
+  void cancelDictation() {
+    _speechSession++;
+    if (isListening.value || _speechPending) {
+      isListening.value = false;
+      if (sttAvailable.value) unawaited(_speech.cancel());
     }
   }
 
   @override
   void onClose() {
+    cancelDictation();
     _scrollTimer?.cancel();
     if (_scrollListenerAttached) {
       scrollController.removeListener(_handleUserScroll);
@@ -236,6 +262,7 @@ class ChatController extends GetxController {
   }
 
   void openChat(String sessionId) {
+    cancelDictation();
     stopGenerating();
     currentSessionId.value = sessionId;
     final session = sessions.firstWhereOrNull((s) => s.id == sessionId);
@@ -258,6 +285,7 @@ class ChatController extends GetxController {
     _hive.deleteSession(sessionId);
     sessions.removeWhere((s) => s.id == sessionId);
     if (currentSessionId.value == sessionId) {
+      cancelDictation();
       currentSessionId.value = '';
       currentWorkspaceId.value = null;
       messages.clear();
@@ -635,6 +663,7 @@ class ChatController extends GetxController {
         ? '$visibleText\n\nAttached file: $fileName\n```text\n$fileContent\n```'
         : visibleText;
 
+    cancelDictation();
     // Create a session if none selected
     if (currentSessionId.value.isEmpty) {
       createNewChat();
@@ -1073,6 +1102,12 @@ class ChatController extends GetxController {
     if (lastUser < 0) return;
     // Nothing to regenerate when no answer followed the last prompt.
     if (!messages.skip(lastUser + 1).any((m) => m.role == 'assistant')) return;
+
+    if (textController.text.isNotEmpty || selectedFileName.value != null ||
+        selectedImagePath.value != null || selectedImageBase64.value != null) {
+      showToast('Unsent draft', 'Send or clear your draft before regenerating.');
+      return;
+    }
 
     final userMsg = messages[lastUser];
     // Remove the prompt and every reply after it; sendMessage() re-adds the

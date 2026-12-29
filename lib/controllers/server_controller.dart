@@ -66,9 +66,16 @@ class ServerController extends GetxController {
         (service.availability.value?.available ?? false);
   }
 
-  String get modelName => inference.loadedModelName.value.isEmpty
-      ? 'No model loaded'
-      : inference.loadedModelName.value;
+  bool get canServe => hasLocalModel || hasSystemModel;
+
+  String get modelName {
+    if (hasLocalModel) return inference.loadedModelName.value;
+    if (hasSystemModel) return Get.find<SystemAiService>().platformEngineName;
+    return 'No model loaded';
+  }
+
+  String get apiModelId => hasLocalModel ? inference.loadedModelName.value
+      : hasSystemModel ? 'system-ai' : 'MODEL_ID';
 
   Future<void> toggleServer(bool enabled) async {
     if (enabled) {
@@ -81,8 +88,8 @@ class ServerController extends GetxController {
   Future<void> startServer() async {
     if (isRunning.value || isStarting.value) return;
     lastError.value = null;
-    if (!hasLocalModel && !hasSystemModel) {
-      lastError.value = 'Load a local GGUF or LiteRT-LM model first.';
+    if (!canServe) {
+      lastError.value = 'Load a local model or prepare System AI first.';
       showToast('Server not started', lastError.value!,
           tone: ToastTone.warning);
       return;
@@ -146,13 +153,39 @@ class ServerController extends GetxController {
     await saveSettings();
   }
 
-  Future<void> setAllowNetwork(bool enabled) async {
-    allowNetwork.value = enabled;
-    await saveSettings();
-    if (isRunning.value) {
-      // Switching between loopback and all interfaces needs a rebind.
-      await stopServer();
-      await startServer();
+  bool _switchingNetwork = false;
+
+  /// Switching rebinds a running server, which cuts off every open request.
+  /// While requests are running nothing changes unless [confirmRestart],
+  /// called with their number, returns true.
+  Future<void> setAllowNetwork(
+    bool enabled, {
+    Future<bool> Function(int activeRequests)? confirmRestart,
+  }) async {
+    if (enabled == allowNetwork.value ||
+        isStarting.value ||
+        _switchingNetwork) return;
+    _switchingNetwork = true;
+    try {
+      final active = isRunning.value ? _server.activeRequests : 0;
+      if (active > 0) {
+        if (confirmRestart == null) {
+          lastError.value = 'Network access was not changed because the server '
+              'is still answering a request. Try again when it is done.';
+          return;
+        }
+        if (!await confirmRestart(active)) return;
+        if (isStarting.value) return;
+      }
+      lastError.value = null;
+      // Stop the network listener before changing its authentication policy.
+      final restart = isRunning.value;
+      if (restart) await stopServer();
+      allowNetwork.value = enabled;
+      await saveSettings();
+      if (restart) await startServer();
+    } finally {
+      _switchingNetwork = false;
     }
   }
 

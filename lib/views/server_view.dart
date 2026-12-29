@@ -6,11 +6,27 @@ import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 
 import '../controllers/server_controller.dart';
+import '../controllers/home_controller.dart';
+import '../controllers/model_controller.dart';
 import '../core/ui.dart';
 import '../core/haptics.dart';
 
 class ServerView extends GetView<ServerController> {
   const ServerView({super.key});
+
+  Future<void> _setAllowNetwork(BuildContext context, bool enabled) =>
+      controller.setAllowNetwork(enabled,
+          confirmRestart: (active) async =>
+              context.mounted &&
+              await confirmSheet(
+                context,
+                title: 'Requests are still running',
+                message: 'Changing network access restarts the server and cuts '
+                    'off $active running request${active == 1 ? '' : 's'}. '
+                    'Cancel to let them finish.',
+                confirmLabel: 'Restart anyway',
+                destructive: true,
+              ));
 
   @override
   Widget build(BuildContext context) {
@@ -44,8 +60,9 @@ class ServerView extends GetView<ServerController> {
                 title: controller.modelName,
                 subtitle: controller.hasLocalModel
                     ? 'Loaded on this device'
-                    : 'Load a GGUF or LiteRT-LM model to serve it',
-                trailing: controller.hasLocalModel
+                    : controller.hasSystemModel ? 'System AI on this device'
+                    : 'Choose a local model or prepare System AI',
+                trailing: controller.canServe
                     ? AppTag('Ready', color: t.green)
                     : AppTag('Not loaded', color: t.orange),
               ),
@@ -57,18 +74,20 @@ class ServerView extends GetView<ServerController> {
               AppRow(
                 icon: Icons.lan_outlined,
                 title: 'Allow network access',
+                onTap: isStarting ? null : () => _setAllowNetwork(context, !allowNetwork),
                 subtitle: allowNetwork
                     ? 'Reachable from other devices on your network'
                     : 'Only apps on this device can connect',
                 trailing: Switch(
                   value: allowNetwork,
                   onChanged:
-                      isStarting ? null : (v) => controller.setAllowNetwork(v),
+                      isStarting ? null : (v) => _setAllowNetwork(context, v),
                 ),
               ),
               AppRow(
                 icon: Icons.key_outlined,
                 title: 'Require API key',
+                onTap: allowNetwork ? null : () => controller.setUseApiKey(!controller.useApiKey.value),
                 subtitle: allowNetwork
                     ? 'Always on while network access is enabled'
                     : 'Clients send Authorization: Bearer <key>',
@@ -145,14 +164,14 @@ class ServerView extends GetView<ServerController> {
                 title: 'Chat completion',
                 lang: 'curl',
                 code:
-                    'curl ${controller.baseUrl}/v1/chat/completions \\\n  -H "Content-Type: application/json"${_authHeader()} \\\n  -d \'{"model":"${controller.inference.loadedModelName.value}","messages":[{"role":"user","content":"Hello"}]}\'',
+                    'curl ${controller.baseUrl}/v1/chat/completions \\\n  -H "Content-Type: application/json"${_authHeader()} \\\n  -d \'{"model":"${controller.apiModelId}","messages":[{"role":"user","content":"Hello"}]}\'',
               ),
               const SizedBox(height: 12),
               _CodeBlock(
                 title: 'OpenAI SDK',
                 lang: 'python',
                 code:
-                    'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${controller.baseUrl}/v1",\n    api_key="${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}"\n)\n\nresponse = client.chat.completions.create(\n    model="${controller.inference.loadedModelName.value}",\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(response.choices[0].message.content)',
+                    'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${controller.baseUrl}/v1",\n    api_key="${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}"\n)\n\nresponse = client.chat.completions.create(\n    model="${controller.apiModelId}",\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(response.choices[0].message.content)',
               ),
               const SizedBox(height: 12),
               _CodeBlock(
@@ -204,7 +223,7 @@ class _StatusHero extends StatelessWidget {
     } else {
       dot = t.faint;
       title = 'Stopped';
-      meta = controller.hasLocalModel
+      meta = controller.canServe
           ? 'Expose ${controller.modelName} as an OpenAI-compatible API'
           : 'Expose a local model as an OpenAI-compatible API';
     }
@@ -231,6 +250,16 @@ class _StatusHero extends StatelessWidget {
               Haptics.mediumImpact();
               controller.toggleServer(false);
             }),
+          )
+        else if (!controller.canServe && !isStarting)
+          PrimaryButton(
+            label: 'Choose a model',
+            icon: Icons.layers_outlined,
+            onPressed: () {
+              final models = Get.find<ModelController>();
+              models.modelScope.value = models.downloadedCount == 0 ? 'browse' : 'local';
+              Get.find<HomeController>().changeTab(1);
+            },
           )
         else
           PrimaryButton(

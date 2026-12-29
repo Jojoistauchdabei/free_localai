@@ -707,7 +707,12 @@ class PrimaryButton extends StatelessWidget {
         ),
       ),
     );
-    return expand ? SizedBox(width: double.infinity, child: button) : button;
+    return Semantics(
+      container: true,
+      button: true,
+      enabled: enabled,
+      child: expand ? SizedBox(width: double.infinity, child: button) : button,
+    );
   }
 }
 

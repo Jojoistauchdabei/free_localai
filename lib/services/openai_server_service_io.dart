@@ -109,9 +109,15 @@ class OpenAiServerService {
 
   Future<void> _serve(HttpServer server) async {
     await for (final request in server) {
-      unawaited(_handle(request));
+      _activeRequests++;
+      unawaited(_handle(request).whenComplete(() => _activeRequests--));
     }
   }
+
+  int _activeRequests = 0;
+
+  /// Requests that are still being answered. [stop] would cut them off.
+  int get activeRequests => _activeRequests;
 
   Future<void> _handle(HttpRequest request) async {
     try {

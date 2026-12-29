@@ -11,6 +11,8 @@ import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../core/distribution.dart';
+
 import '../core/constants.dart';
 import '../core/ui.dart';
 import '../widgets/update_sheet.dart';
@@ -65,8 +67,10 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
   bool _sheetOpen = false;
 
   static const bool isTestPackage = bool.fromEnvironment('PRIVATELM_TEST_PACKAGE');
-  // The stable release feed contains a different package/signing identity.
-  static bool get isSupported => !isTestPackage && !kIsWeb && Platform.isAndroid;
+  // Store builds update through the store. The stable release feed contains a
+  // different package/signing identity than test packages.
+  static bool get isSupported =>
+      directDistribution && !isTestPackage && !kIsWeb && Platform.isAndroid;
 
   @override
   void onInit() {

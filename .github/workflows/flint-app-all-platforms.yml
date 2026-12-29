@@ -126,6 +126,16 @@ jobs:
         run: flutter build appbundle --release
         env:
           PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING: 'true'
+      # The AAB above keeps every feature. This merges the opt-in store manifest
+      # and checks its permissions, plus the 16 KiB alignment of the libraries.
+      - name: Check store manifest and native libraries
+        if: matrix.variant == 'aab'
+        run: |
+          (cd android && ./gradlew --quiet :app:processReleaseManifest \
+            "-Pdart-defines=$(printf 'PRIVATELM_STORE=true' | base64)")
+          python3 tool/check_store.py --android
+        env:
+          PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING: 'true'
       - uses: actions/upload-artifact@v4
         if: matrix.variant == 'aab'
         with:

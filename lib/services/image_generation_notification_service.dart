@@ -6,6 +6,8 @@ import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import '../core/distribution.dart';
+
 class ImageGenerationNotificationService {
   static const int _progressNotificationId = 4201;
   static const int _foregroundNotificationId = 4202;
@@ -66,7 +68,9 @@ class ImageGenerationNotificationService {
             AndroidFlutterLocalNotificationsPlugin>()
         ?.requestNotificationsPermission();
     await Permission.notification.request();
-    await Permission.ignoreBatteryOptimizations.request();
+    if (directDistribution) {
+      await Permission.ignoreBatteryOptimizations.request();
+    }
   }
 
   Future<void> start({

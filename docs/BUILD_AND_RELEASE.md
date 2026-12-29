@@ -70,3 +70,22 @@ A successful stable release or test prerelease requires Android APK/AAB, iOS IPA
 Windows ZIP and macOS ZIP. The release job verifies all expected files before
 publishing. It does not publish to any app store and does not sign iOS or
 notarize macOS. Run the normal CI workflow first if you only need test builds.
+
+## Store packages
+
+Store packages are opt-in. Normal builds, including the APK and AAB made by
+`release.yml`, keep in-app updates, Shizuku and all-files access.
+
+```bash
+flutter build appbundle --release --dart-define=PRIVATELM_STORE=true
+python3 tool/check_store.py --android --production
+```
+
+`PRIVATELM_STORE=true` uses `android/app/src/play/AndroidManifest.xml`, which
+removes the install, broad storage, boot, battery exemption and Shizuku
+entries. The check reads the last merged release manifest, checks 16 KiB
+library alignment and, with `--production`, rejects the debug certificate.
+
+Still open before a store submission: `targetSdk` is a preview SDK, iOS allows
+unrestricted HTTP (reported by `--production`), and there is no published
+privacy policy or report form. Nothing here uploads to a store.

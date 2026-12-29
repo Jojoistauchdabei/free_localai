@@ -1,3 +1,4 @@
+import java.util.Base64
 import java.util.Properties
 import java.io.FileInputStream
 import com.android.build.api.dsl.ApplicationExtension
@@ -36,6 +37,15 @@ if (file("google-services.json").exists() && !isTestPackage) {
 
 extensions.configure<ApplicationExtension> {
     namespace = "com.orailnoor.privatelm"
+    // Same switch as lib/core/distribution.dart. Flutter passes Dart defines base64-encoded.
+    val storeBuild = providers.gradleProperty("dart-defines").orNull
+        ?.split(",")?.any {
+            String(Base64.getDecoder().decode(it), Charsets.UTF_8) == "PRIVATELM_STORE=true"
+        } == true
+    if (storeBuild) {
+        sourceSets.getByName("release").manifest.srcFile("src/play/AndroidManifest.xml")
+    }
+    buildFeatures { buildConfig = true }
     compileSdk = 38
     ndkVersion = flutter.ndkVersion
 
@@ -64,6 +74,7 @@ extensions.configure<ApplicationExtension> {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true
+        buildConfigField("boolean", "DIRECT_APK", "true")
     }
 
 
@@ -86,6 +97,7 @@ extensions.configure<ApplicationExtension> {
 
     buildTypes {
         release {
+            buildConfigField("boolean", "DIRECT_APK", (!storeBuild).toString())
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {

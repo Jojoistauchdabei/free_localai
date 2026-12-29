@@ -78,7 +78,9 @@ class MainActivity : FlutterActivity() {
         }
         importChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, importChannelName)
         systemAiChannel = SystemAiChannel(flutterEngine.dartExecutor.binaryMessenger)
-        shizukuChannel = ShizukuChannel(this, flutterEngine.dartExecutor.binaryMessenger)
+        if (BuildConfig.DIRECT_APK) {
+            shizukuChannel = ShizukuChannel(this, flutterEngine.dartExecutor.binaryMessenger)
+        }
         tarkhEngineChannel =
             TarkhEngineChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         importChannel?.setMethodCallHandler { call, result ->
@@ -247,6 +249,10 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "installApk" -> {
+                    if (!BuildConfig.DIRECT_APK) {
+                        result.notImplemented()
+                        return@setMethodCallHandler
+                    }
                     val path = call.argument<String>("path")
                     if (path.isNullOrBlank() || !File(path).exists()) {
                         result.error("BAD_ARGS", "APK not found", null)

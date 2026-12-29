@@ -3,7 +3,8 @@
 Run privatelm_tools.py with aiohttp 3.14.5 and jsonschema 4.26.0.
 The local user service privatelm-tools listens on 127.0.0.1:18081.
 It needs the DeepSeek model loaded in PrivateLM on 127.0.0.1:8080
-with the local API enabled. It does not forward API keys or execute tools.
+with the local API enabled. Set PLM_API_PORT for both the app and the
+adapter to use another port, since 8080 is often taken. It does not forward API keys or execute tools.
 Use the private loopback profile only. Do not expose either port externally.
 
 Configure OpenCode's privatelm provider with @ai-sdk/openai-compatible,

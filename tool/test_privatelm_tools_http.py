@@ -27,6 +27,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.requests.append(await req.json())
             if self.answer is None:
                 raise web.HTTPTemporaryRedirect(location='/v1/other')
+            if self.answer == 'html':
+                return web.Response(status=501, text='<html>', content_type='text/html')
             if isinstance(self.answer, int):
                 return web.json_response({'error': 'busy'}, status=self.answer)
             answer = json.loads(json.dumps(self.answer))
@@ -280,6 +282,11 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.answer = None
         await self.send(502)
         self.assertEqual([r['model'] for r in self.requests], [adapter.MODEL])
+
+    async def test_stranger_on_the_port_is_named(self):
+        self.answer = 'html'
+        self.assertIn('Another program', await self.send(409))
+        self.assertEqual(len(self.requests), 1)
 
     async def test_waits_for_a_busy_model(self):
         ok, self.answer = self.answer, 429

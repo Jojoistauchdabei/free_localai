@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -34,7 +35,14 @@ class ServerController extends GetxController {
 
   late final TextEditingController apiKeyCtrl;
 
-  static const int port = 8080;
+  /// 8080 unless the app profile sets its own, so that other local servers
+  /// on this popular port cannot take the place of the API.
+  static final int port = portFrom(Platform.environment['PLM_API_PORT']);
+
+  static int portFrom(String? value) {
+    final port = int.tryParse(value ?? '');
+    return port != null && port >= 1024 && port <= 65535 ? port : 8080;
+  }
 
   @override
   void onInit() {

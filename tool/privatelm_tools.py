@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import re
 import secrets
 import time
@@ -10,7 +11,8 @@ from aiohttp import web, ClientSession, ClientTimeout, ClientError, ClientConnec
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-URL = 'http://127.0.0.1:8080/v1'
+# The app's port. Its profile sets the same variable.
+URL = f"http://127.0.0.1:{os.environ.get('PLM_API_PORT', '8080')}/v1"
 MODEL = 'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf'
 lock = asyncio.Lock()
 HEARTBEAT = 5
@@ -467,7 +469,12 @@ async def ask_once(session, msgs, limit):
             message = {400: 'Local request rejected. Check prompt and output budget.',
                        429: 'Local model busy.', 504: 'Local generation timed out. Reduce prompt size.'}
             detail = (await r.text())[:300]
-            print(f'local API answered {r.status}: {detail}', flush=True)
+            print(f'local API answered {r.status}: {detail!r}', flush=True)
+            if r.content_type == 'text/html':
+                # The app only speaks JSON. 409, since a retry would not help.
+                return None, web.json_response({'error': {'message':
+                    f'Another program is using the port of PrivateLM ({URL}). '
+                    'Stop it, then restart PrivateLM.'}}, status=409), False
             failure = web.json_response(
                 {'error': {'message': message.get(status, 'Local inference failed')}}, status=status)
             # A full context or a deliberate stop would only fail again.

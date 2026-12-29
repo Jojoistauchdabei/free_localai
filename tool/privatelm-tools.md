@@ -28,8 +28,10 @@ change of model, agent or tool set.
 
 A model that walks in circles (reads something again although nothing
 changed, or runs a command a third time with the same result) is reminded
-of the task. If that does not help, it is asked to sum up what is done and
-what is missing, and the turn ends. The engine also refuses to open a reply
+of the task, and the engine blocks the repeated tool for the next reply. If
+that does not help, the turn ends. Its closing message lists which files and
+commands were really requested, since the model may claim work it never did.
+The engine also refuses to open a reply
 with the words of an earlier step, the usual start of such a circle.
 A file that was just written whole has to be edited before the model may
 write it whole again.

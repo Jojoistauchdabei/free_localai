@@ -53,7 +53,7 @@
                      leads.extend(out.lead());
                      out = fresh();
                      redo(id);
-@@ -2255,6 +2258,84 @@
+@@ -2255,6 +2258,103 @@
      ipc::log("info", format!("moved {total} experts to match earlier answers in {:.1}s", t0.elapsed().as_secs_f64()));
  }
  
@@ -64,15 +64,34 @@
 +const CLIENT_CALL: &str = "[[lmx:call]]";
 +const CLIENT_RESULT: &str = "[[lmx:result]]";
 +const CLIENT_CUT: &str = "[[lmx:cut]]";
++const CLIENT_TALK: &str = "[[lmx:talk]]";
++const CLIENT_NOT: &str = "[[lmx:not:";
++
++/// The client's tools, and what the last message rules out for this reply.
++struct Client {
++    tools: String,
++    talk: bool,
++    refused: Vec<String>,
++}
 +
 +/// Takes the tool list out of the first system message and turns marked
 +/// messages into real calls and results.
-+fn client_tools(messages: &mut [ChatMessage]) -> Option<String> {
++fn client_tools(messages: &mut [ChatMessage]) -> Option<Client> {
 +    let first = messages.first_mut().filter(|m| m.role == "system")?;
 +    let (tools, rest) = first.content.strip_prefix(CLIENT_TOOLS)?.split_once(CLIENT_TOOLS_END)?;
 +    let (tools, rest) = (tools.to_string(), rest.to_string());
 +    first.content = rest;
++    let (mut talk, mut refused) = (false, Vec::new());
 +    for m in messages.iter_mut().skip(1) {
++        talk = m.role == "user" && m.content.starts_with(CLIENT_TALK);
++        if talk {
++            m.content = m.content[CLIENT_TALK.len()..].to_string();
++        }
++        refused.clear();
++        if let Some((names, text)) = m.content.strip_prefix(CLIENT_NOT).filter(|_| m.role == "user").and_then(|t| t.split_once("]]")) {
++            refused.extend(names.split(',').map(str::to_string));
++            m.content = text.to_string();
++        }
 +        if let Some(text) = m.content.strip_prefix(CLIENT_RESULT).filter(|_| m.role == "user") {
 +            m.content = text.to_string();
 +            m.role = "tool".to_string();
@@ -88,7 +107,7 @@
 +            m.content = j.str_of("text").unwrap_or("").to_string();
 +        }
 +    }
-+    Some(tools)
++    Some(Client { tools, talk, refused })
 +}
 +
 +/// Files that were last changed by writing them whole. The next change should
@@ -138,25 +157,29 @@
  pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
      let _perf = crate::os::perf_hold();
      let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
-@@ -2264,7 +2345,16 @@
+@@ -2264,7 +2364,20 @@
      if engine.deep.is_none() {
          messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
      }
 -    let mut ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
 +    let client = if engine.deep.is_some() { client_tools(&mut messages) } else { None };
-+    if let Some(t) = &client {
-+        params.tools = true;
++    if let Some(c) = &client {
++        params.tools = !c.talk;
++        params.no_tools = c.talk;
++        params.refused = c.refused.clone();
 +        params.told = messages.iter().filter(|m| !m.tool_calls.is_empty()).map(|m| m.content.trim().to_string()).filter(|t| !t.is_empty()).collect();
-+        params.form = Some(Arc::new(crate::form::Form::new(t)));
++        params.form = Some(Arc::new(crate::form::Form::new(&c.tools)));
 +        // Absolute paths only: lets the engine compare an edit with the file.
 +        params.place = Some(std::path::PathBuf::from("/"));
 +        params.made = Some(just_written(&messages));
++        // An edit just failed because old and new were the same text.
++        params.twice = messages.iter().rev().take(6).any(|m| m.role == "tool" && m.content.len() < 600 && m.content.contains("identical"));
 +    }
-+    let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, client.as_deref()) {
++    let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, client.as_ref().map(|c| c.tools.as_str())) {
          Ok(ids) => ids,
          Err(e) => {
              ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
-@@ -2286,6 +2376,9 @@
+@@ -2286,6 +2399,9 @@
      }
      match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
          Ok(t) => {

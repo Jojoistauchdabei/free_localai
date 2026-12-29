@@ -183,12 +183,26 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('read probe', nudge)
         turn['content'] = [other, other, other, 'Half done.']
         end = json.loads(await self.send())['choices'][0]
-        self.assertEqual((end['finish_reason'], end['message']['content']), ('stop', 'Half done.'))
+        self.assertEqual(end['finish_reason'], 'stop')
+        # Nothing was changed, so what the model claims is not passed on.
+        self.assertNotIn('Half done.', end['message']['content'])
+        self.assertIn('File changes requested in this turn: none.', end['message']['content'])
+        self.assertTrue(self.requests[-2]['messages'][-1]['content'].startswith('[[lmx:not:glob,grep,list,read]]'))
+        self.assertTrue(self.requests[-1]['messages'][-1]['content'].startswith('[[lmx:talk]]'))
+        self.assertFalse(self.requests[-2]['messages'][-1]['content'].startswith('[[lmx:talk]]'))
         turn['content'] = other
         end = json.loads(await self.send())['choices'][0]
         self.assertIn('kept repeating', end['message']['content'])
         self.body['messages'].append(dict(role='user', content='read it again'))
         self.assertIn('tool_calls', await self.send())
+
+    def test_closing_words_name_what_really_happened(self):
+        calls = [dict(function=dict(name=n, arguments=json.dumps(a))) for n, a in (
+            ('write', {'filePath': '/a.py'}), ('shell', {'command': 'python3 a.py'}), ('read', {'filePath': '/b'}))]
+        text = adapter.ended([dict(role='user', content='go'), dict(role='assistant', tool_calls=calls)], 'All done.')
+        for part in ('All done.', 'may be unfinished', 'write /a.py.', 'Commands run in this turn: 1, last: python3 a.py'):
+            self.assertIn(part, text)
+        self.assertNotIn('/b', text)
 
     def test_what_counts_as_a_repeat(self):
         def history(*steps):
@@ -203,6 +217,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(read, history(('read', 'f', 'x'), ('edit', 'f', 'ok')))
         self.assertEqual(history(('shell', 'ls', 'x'), ('edit', 'f', 'ok'), ('shell', 'ls', 'x'))[shell], 1)
         self.assertEqual(history(*[('shell', 'ls', 'x'), ('read', 'f', 'x')] * 2)[shell], 2)
+        ls = [dict(name='shell', arguments=json.dumps(dict(command=c, description=d)))
+              for c, d in (('ls  -l', 'x'), ('ls -l', 'y'), ('ls', 'x'))]
+        self.assertEqual([adapter.same_call(f) == adapter.same_call(ls[0]) for f in ls], [True, True, False])
         self.assertEqual(history(('shell', 'ls', 'busy'), ('shell', 'ls', 'done'))[shell], 1)
 
     async def test_same_answer_elsewhere_is_left_alone(self):

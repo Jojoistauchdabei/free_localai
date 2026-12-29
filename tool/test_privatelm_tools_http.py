@@ -215,6 +215,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         for part in ('All done.', 'may be unfinished', 'write /a.py.', 'Commands run in this turn: 1, last: python3 a.py'):
             self.assertIn(part, text)
         self.assertNotIn('/b', text)
+        text = adapter.ended([dict(role='assistant', tool_calls=calls)], 'Fine.\n\n<pre>made up</pre>\nmore')
+        self.assertTrue(text.startswith('Fine.\n\nStopped:'), text)
 
     def test_what_counts_as_a_repeat(self):
         def history(*steps):

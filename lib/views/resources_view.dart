@@ -1,4 +1,4 @@
-/// "Ressourcen" dashboard: task-manager across all mesh devices + NAS,
+/// "Resources" dashboard: task-manager across all mesh devices + NAS,
 /// live CPU/RAM/GPU/disk, what's running, and resource locks.
 library;
 
@@ -136,7 +136,7 @@ class _ResourcesViewState extends State<ResourcesView> {
     final t = AppTokens.of(context);
     return Scaffold(
       backgroundColor: t.bg,
-      appBar: appScreenBar(context, title: 'Ressourcen', showBack: true, actions: [
+      appBar: appScreenBar(context, title: 'Resources', showBack: true, actions: [
         IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: _reload),
       ]),
       body: Obx(() {
@@ -150,25 +150,26 @@ class _ResourcesViewState extends State<ResourcesView> {
             if (_error.value.isNotEmpty)
               AppNotice(_error.value, icon: Icons.error_outline_rounded, color: t.orange),
             // ── global pool ───────────────────────────────────────────
-            SectionHeader('Gesamt (${_nodes.length} Geräte)'),
+            SectionHeader('Total (${_nodes.length} '
+                '${_nodes.length == 1 ? 'device' : 'devices'})'),
             _summaryCard(t),
             const SizedBox(height: 16),
             // ── tasks ─────────────────────────────────────────────────
-            SectionHeader('Läuft gerade'),
+            const SectionHeader('Running now'),
             _tasksCard(t),
             const SizedBox(height: 16),
             // ── locks ─────────────────────────────────────────────────
-            SectionHeader('Ressourcen-Locks'),
+            const SectionHeader('Resource locks'),
             _locksCard(t),
             const SizedBox(height: 16),
             // ── shared storage ────────────────────────────────────────
             if (shared != null) ...[
-              SectionHeader('Shared Storage'),
+              const SectionHeader('Shared storage'),
               _storageCard(t, shared),
               const SizedBox(height: 16),
             ],
             // ── per device ────────────────────────────────────────────
-            SectionHeader('Pro Gerät'),
+            const SectionHeader('Per device'),
             for (final n in _nodes) ...[
               _nodeCard(t, n),
               const SizedBox(height: 12),
@@ -195,10 +196,10 @@ class _ResourcesViewState extends State<ResourcesView> {
       }
     }
     return _card(t, child: Wrap(spacing: 16, runSpacing: 8, children: [
-      _stat('CPU-Kerne', '$cores'),
-      _stat('RAM frei', '${_gb(ramFree)} / ${_gb(ramTotal)}'),
-      _stat('VRAM frei', '${_gb(vramFree)} / ${_gb(vramTotal)}'),
-      _stat('Disk frei', '${_gb(diskFree)} / ${_gb(diskTotal)}'),
+      _stat('CPU cores', '$cores'),
+      _stat('RAM free', '${_gb(ramFree)} / ${_gb(ramTotal)}'),
+      _stat('VRAM free', '${_gb(vramFree)} / ${_gb(vramTotal)}'),
+      _stat('Disk free', '${_gb(diskFree)} / ${_gb(diskTotal)}'),
     ]));
   }
 
@@ -209,7 +210,7 @@ class _ResourcesViewState extends State<ResourcesView> {
         (node: n.name, task: ClusterTask(taskId: 'inference', nodeId: n.nodeId, kind: TaskKind.inference, title: n.modelName ?? 'inference', startedAtMs: 0)),
     ];
     if (tasks.isEmpty) {
-      return _card(t, child: Text('nichts aktiv', style: TextStyle(color: t.muted)));
+      return _card(t, child: Text('Nothing is running', style: TextStyle(color: t.muted)));
     }
     return _card(t, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       for (final x in tasks)
@@ -228,7 +229,7 @@ class _ResourcesViewState extends State<ResourcesView> {
   Widget _locksCard(AppTokens t) {
     final locks = mesh.lockStore.list();
     if (locks.isEmpty) {
-      return _card(t, child: Text('keine Locks', style: TextStyle(color: t.muted)));
+      return _card(t, child: Text('No locks', style: TextStyle(color: t.muted)));
     }
     return _card(t, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       for (final l in locks)
@@ -247,13 +248,13 @@ class _ResourcesViewState extends State<ResourcesView> {
   Widget _storageCard(AppTokens t, SharedStorageService shared) {
     return _card(t, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (shared.shares.isEmpty)
-        Text('keine Shares eingebunden', style: TextStyle(color: t.muted))
+        Text('No shared folders', style: TextStyle(color: t.muted))
       else
         for (final e in shared.shares.entries)
           Text('📁 ${e.key} → ${e.value}', style: TextStyle(color: t.text)),
       const SizedBox(height: 4),
       Text(
-        'Port ${SharedStorageService.storagePort} · Range + Content-Hash + Multi-Source · NAS via SMB/NFS-Mount',
+        'Port ${SharedStorageService.storagePort} · range requests, content hashes, multiple sources · NAS via SMB/NFS mount',
         style: TextStyle(color: t.muted, fontSize: 12),
       ),
     ]));
@@ -272,17 +273,17 @@ class _ResourcesViewState extends State<ResourcesView> {
       ]),
       const SizedBox(height: 8),
       Wrap(spacing: 16, runSpacing: 6, children: [
-        _stat('CPU', n.cpu.usagePct == null ? '${n.cpu.effectiveCores} Kerne' : '${n.cpu.usagePct!.toStringAsFixed(0)}% · ${n.cpu.effectiveCores}'),
-        _stat('RAM', '${_gb(n.ram.usableFreeMb)} frei / ${_gb(n.ram.totalMb)}'),
-        _stat('Plattform', n.platform),
-        if (n.modelLoaded) _stat('Modell', n.modelName ?? 'geladen'),
+        _stat('CPU', n.cpu.usagePct == null ? '${n.cpu.effectiveCores} cores' : '${n.cpu.usagePct!.toStringAsFixed(0)}% · ${n.cpu.effectiveCores}'),
+        _stat('RAM', '${_gb(n.ram.usableFreeMb)} free / ${_gb(n.ram.totalMb)}'),
+        _stat('Platform', n.platform),
+        if (n.modelLoaded) _stat('Model', n.modelName ?? 'loaded'),
       ]),
       if (n.gpus.isNotEmpty) ...[
         const SizedBox(height: 6),
         for (final g in n.gpus)
           Text(
-            'GPU ${g.index}: ${g.name}${g.integrated ? ' (iGPU)' : ''} · VRAM ${_gb(g.vramFreeMb)} frei / ${_gb(g.vramTotalMb)}'
-            '${g.usagePct != null ? ' · ${g.usagePct!.toStringAsFixed(0)}%' : ''}${g.selected ? '' : ' · aus'}',
+            'GPU ${g.index}: ${g.name}${g.integrated ? ' (iGPU)' : ''} · VRAM ${_gb(g.vramFreeMb)} free / ${_gb(g.vramTotalMb)}'
+            '${g.usagePct != null ? ' · ${g.usagePct!.toStringAsFixed(0)}%' : ''}${g.selected ? '' : ' · off'}',
             style: TextStyle(color: t.muted, fontSize: 12),
           ),
       ],
@@ -291,7 +292,7 @@ class _ResourcesViewState extends State<ResourcesView> {
         for (final d in (n.disks.toList()
               ..sort((a, b) => b.totalMb.compareTo(a.totalMb)))
             .take(6))
-          Text('${d.kind} ${d.mount}: ${_gb(d.freeMb)} frei / ${_gb(d.totalMb)}',
+          Text('${d.kind} ${d.mount}: ${_gb(d.freeMb)} free / ${_gb(d.totalMb)}',
               style: TextStyle(color: t.muted, fontSize: 12)),
       ],
     ]));

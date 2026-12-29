@@ -65,7 +65,10 @@ class ModelView extends GetView<ModelController> {
       ),
       body: RefreshIndicator(
         onRefresh: () async {
-          if (controller.modelScope.value != 'online') {
+          if (controller.modelScope.value == 'online') {
+            final cloud = Get.find<CloudModelController>();
+            await cloud.refreshModels(cloud.activeProvider);
+          } else {
             await controller.refreshDownloaded();
           }
         },
@@ -146,7 +149,7 @@ class ModelView extends GetView<ModelController> {
     showAppSheet<void>(
       context,
       title: 'Import model',
-      subtitle: 'Add .gguf, .litertlm or .safetensors files from your phone.',
+      subtitle: 'Add .gguf, .litertlm or .safetensors files from this device.',
       builder: (ctx) => AppGroup(dividerIndent: 60, children: [
         AppRow(
           icon: Icons.insert_drive_file_outlined,
@@ -196,9 +199,9 @@ class ModelView extends GetView<ModelController> {
   Widget _buildEmptyLibrary(BuildContext context) {
     return EmptyState(
       icon: Icons.download_rounded,
-      title: 'No models on this phone yet',
+      title: 'No models on this device yet',
       message: 'Download one from Browse, or import a model file.',
-      action: Wrap(spacing: 8, children: [
+      action: Wrap(spacing: 8, runSpacing: 8, children: [
         PillButton(
           label: 'Browse models',
           primary: true,
@@ -1490,7 +1493,7 @@ class ModelView extends GetView<ModelController> {
       context,
       title: isToDownloadsFolder ? 'Save to Downloads' : 'Download model',
       subtitle: isToDownloadsFolder
-          ? 'Save ${model.name} to your phone\'s public Downloads folder.'
+          ? 'Save ${model.name} to the public Downloads folder.'
           : 'Download ${model.name} for use in the app.',
       builder: (ctx) {
         final t = AppTokens.of(ctx);
@@ -1826,7 +1829,7 @@ class ModelView extends GetView<ModelController> {
         child: Row(children: [
           Expanded(
               child:
-                  Text('On this phone · ${models.length}', style: t.caption)),
+                  Text('On this device · ${models.length}', style: t.caption)),
           _sortAction(),
         ]),
       ),

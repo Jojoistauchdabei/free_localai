@@ -68,6 +68,12 @@ class _ViewController extends ServerController {
       {Future<bool> Function(int)? confirmRestart}) async {
     decisions.add(await confirmRestart!(2));
   }
+
+  @override
+  Future<void> toggleServer(bool enabled,
+      {Future<bool> Function(int)? confirmStop}) async {
+    decisions.add(await confirmStop!(1));
+  }
 }
 
 void main() {
@@ -230,6 +236,44 @@ void main() {
       expect(server.allowNetwork.value, isTrue);
     });
 
+    test('stopping asks only while requests run and can be declined',
+        () async {
+      final started = inference.started.stream.first;
+      final response = chat();
+      await started;
+      final asked = <int>[];
+      final answer = Completer<bool>();
+      Future<bool> confirm(int active) {
+        asked.add(active);
+        return answer.future;
+      }
+
+      final first = server.toggleServer(false, confirmStop: confirm);
+      await server.toggleServer(false, confirmStop: confirm);
+      expect(asked, [1], reason: 'one question at a time');
+      answer.complete(false);
+      await first;
+      expect(server.isRunning.value, isTrue);
+
+      inference.answer.complete('finished');
+      final body = await (await response).transform(utf8.decoder).join();
+      expect(body, contains('finished'));
+
+      await server.toggleServer(false,
+          confirmStop: (_) async => fail('must not ask while idle'));
+      expect(server.isRunning.value, isFalse);
+    });
+
+    test('a confirmed stop cuts off the running request', () async {
+      final started = inference.started.stream.first;
+      final cutOff = expectLater(chat(), throwsA(isA<Exception>()));
+      await started;
+      await server.toggleServer(false, confirmStop: (_) async => true);
+      await cutOff;
+      expect(server.isRunning.value, isFalse);
+      expect(server.monitor.finished.single.reason, 'Server stopped');
+    });
+
     test('a stopped server switches without starting', () async {
       await server.stopServer();
       await server.setAllowNetwork(true);
@@ -274,5 +318,21 @@ void main() {
     await answer(() => tester.tapAt(const Offset(5, 5)));
     await answer(() => tester.tap(find.text('Restart anyway')));
     expect(controller.decisions, [false, false, true]);
+
+    controller.decisions.clear();
+    controller.isRunning.value = true;
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Stop server'), -200,
+        scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
+    for (final choice in ['Cancel', 'Stop anyway']) {
+      await tester.tap(find.text('Stop server'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('cuts off 1 running request.'),
+          findsOneWidget);
+      await tester.tap(find.text(choice));
+      await tester.pumpAndSettle();
+    }
+    expect(controller.decisions, [false, true]);
   });
 }

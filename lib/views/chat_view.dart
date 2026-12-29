@@ -28,6 +28,7 @@ import '../widgets/chat_drawer.dart';
 import '../widgets/home_empty_state.dart';
 import 'workspace_view.dart';
 import '../core/ui.dart';
+import '../widgets/send_shortcut.dart';
 import '../widgets/thought_disclosure.dart';
 import '../core/haptics.dart';
 
@@ -1015,36 +1016,40 @@ class ChatView extends GetView<ChatController> {
                         child: Container(
                           constraints: const BoxConstraints(minHeight: 40),
                           alignment: Alignment.centerLeft,
-                          child: TextField(
-                            enabled: !noModel,
-                            controller: controller.textController,
-                            focusNode: controller.inputFocus,
-                            textCapitalization: TextCapitalization.sentences,
-                            onChanged: (v) => controller.inputText.value = v,
-                            maxLines: 5,
-                            minLines: 1,
-                            style: GoogleFonts.inter(
-                                fontSize: 15,
-                                color: isDark ? Colors.white : Colors.black),
-                            decoration: InputDecoration(
-                              hintText: !noModel
-                                  ? 'Ask anything'
-                                  : loadingModel
-                                      ? 'Loading model…'
-                                      : 'Load a model to start chatting',
-                              hintStyle: GoogleFonts.inter(
+                          // Enter keeps adding a line; Ctrl/Cmd+Enter sends.
+                          child: SendShortcut(
+                            onSend: controller.sendMessage,
+                            child: TextField(
+                              enabled: !noModel,
+                              controller: controller.textController,
+                              focusNode: controller.inputFocus,
+                              textCapitalization: TextCapitalization.sentences,
+                              onChanged: (v) => controller.inputText.value = v,
+                              maxLines: 5,
+                              minLines: 1,
+                              style: GoogleFonts.inter(
                                   fontSize: 15,
-                                  color: Theme.of(context).hintColor),
-                              border: InputBorder.none,
-                              enabledBorder: InputBorder.none,
-                              focusedBorder: InputBorder.none,
-                              disabledBorder: InputBorder.none,
-                              contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12, vertical: 8),
-                              isDense: true,
-                              filled: false,
+                                  color: isDark ? Colors.white : Colors.black),
+                              decoration: InputDecoration(
+                                hintText: !noModel
+                                    ? 'Ask anything'
+                                    : loadingModel
+                                        ? 'Loading model…'
+                                        : 'Load a model to start chatting',
+                                hintStyle: GoogleFonts.inter(
+                                    fontSize: 15,
+                                    color: Theme.of(context).hintColor),
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                disabledBorder: InputBorder.none,
+                                contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 8),
+                                isDense: true,
+                                filled: false,
+                              ),
+                              onSubmitted: (_) => controller.sendMessage(),
                             ),
-                            onSubmitted: (_) => controller.sendMessage(),
                           ),
                         ));
                   })),
@@ -1059,33 +1064,6 @@ class ChatView extends GetView<ChatController> {
                       return Padding(
                         padding: const EdgeInsets.only(right: 6),
                         child: GestureDetector(
-                          onLongPress: () {
-                            // Testing mode: Populate batch with 15 fresh alternative prompts
-                            final testPrompts = [
-                              "Portrait of a goth girl with dark makeup, realistic photography, 8k",
-                              "Realistic photo of an elf girl in a forest, cinematic lighting",
-                              "A fluffy orange cat sleeping on a sunny couch, photorealistic",
-                              "A handsome man in a sharp suit, realistic portrait, studio lighting",
-                              "A futuristic city street at night, realistic photography",
-                              "A beautiful young woman with freckles, natural sunlight",
-                              "A majestic lion resting in the savanna, highly detailed",
-                              "An old man with a weathered face, realistic portrait, high detail",
-                              "A delicious looking cup of coffee on a wooden table, macro photography",
-                              "A medieval knight holding a sword, realistic cinematic lighting",
-                              "A golden retriever playing fetch, sharp focus, photography",
-                              "A realistic cyberpunk character with neon reflections",
-                              "A vintage muscle car driving down a desert highway, photorealistic",
-                              "A serene mountain lake at sunrise, realistic landscape photography",
-                              "A close-up of a beautiful eye with detailed iris, macro shot"
-                            ];
-                            // Shuffle them before adding
-                            testPrompts.shuffle();
-                            controller.batchPrompts.clear();
-                            controller.batchPrompts.addAll(testPrompts);
-                            showToast('Test mode',
-                                'Added 15 test prompts to the batch.',
-                                tone: ToastTone.success);
-                          },
                           onTap: () async {
                             final text = controller.textController.text.trim();
                             if (text.isEmpty) return;

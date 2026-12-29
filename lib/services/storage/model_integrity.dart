@@ -11,6 +11,8 @@ import 'dart:convert';
 import 'dart:io';
 
 final _sha256Pattern = RegExp(r'^[0-9a-f]{64}$');
+final _etagSha256Pattern = RegExp(r'^(?:W/)?(?:"([0-9a-f]{64})"|([0-9a-f]{64}))$',
+    caseSensitive: false);
 
 /// Splits a Hugging Face resolve URL into repo, revision and file path.
 /// Example: `https://huggingface.co/Qwen/Qwen4/resolve/main/model.gguf`
@@ -18,15 +20,25 @@ final _sha256Pattern = RegExp(r'^[0-9a-f]{64}$');
 ({String repo, String revision, String path})? parseHuggingFaceUrl(
     String url) {
   final uri = Uri.tryParse(url);
-  if (uri == null || uri.host != 'huggingface.co') return null;
+  if (uri == null ||
+      uri.scheme != 'https' ||
+      uri.host.toLowerCase() != 'huggingface.co' ||
+      uri.userInfo.isNotEmpty ||
+      (uri.hasPort && uri.port != 443)) return null;
   final parts = uri.pathSegments;
   final resolve = parts.indexOf('resolve');
   // owner/repo/resolve/<revision>/<path…
-  if (resolve < 2 || parts.length < resolve + 3) return null;
+  if (resolve != 2 || parts.length < resolve + 3) return null;
+  final revision = parts[resolve + 1];
+  final path = parts.sublist(resolve + 2);
+  if (parts[0].isEmpty || parts[1].isEmpty || revision.isEmpty ||
+      path.any((part) => part.isEmpty || part == '.' || part == '..')) {
+    return null;
+  }
   return (
     repo: parts.sublist(0, resolve).join('/'),
-    revision: parts[resolve + 1],
-    path: parts.sublist(resolve + 2).join('/'),
+    revision: revision,
+    path: path.join('/'),
   );
 }
 
@@ -53,10 +65,8 @@ String? sha256FromHfTree(Object? tree, String path) {
 /// (`"<hex>"` or `W/"<hex>"`), or null when it isn't a content hash.
 String? sha256FromEtag(String? etag) {
   if (etag == null) return null;
-  final value = etag.replaceAll('"', '').replaceFirst('W/', '').trim();
-  return _sha256Pattern.hasMatch(value.toLowerCase())
-      ? value.toLowerCase()
-      : null;
+  final match = _etagSha256Pattern.firstMatch(etag.trim());
+  return (match?.group(1) ?? match?.group(2))?.toLowerCase();
 }
 
 /// Fetches the SHA-256 Hugging Face publishes for [url] (a resolve URL).

@@ -19,6 +19,18 @@ void main() {
               'https://huggingface.co/Qwen/Qwen4-35B-A3B-GGUF'),
           isNull);
     });
+
+    test('rejects insecure, spoofed, credentialed and malformed URLs', () {
+      for (final url in [
+        'http://huggingface.co/Qwen/Qwen4/resolve/main/model.gguf',
+        'https://huggingface.co.example.com/Qwen/Qwen4/resolve/main/model.gguf',
+        'https://user@huggingface.co/Qwen/Qwen4/resolve/main/model.gguf',
+        'https://huggingface.co/Qwen/Qwen4/resolve/main/../model.gguf',
+        'https://huggingface.co/Qwen/Qwen4/resolve/main/',
+      ]) {
+        expect(parseHuggingFaceUrl(url), isNull, reason: url);
+      }
+    });
   });
 
   group('hash extraction', () {
@@ -47,7 +59,10 @@ void main() {
     test('reads a sha256 out of an ETag', () {
       expect(sha256FromEtag('"$hash"'), hash);
       expect(sha256FromEtag('W/"$hash"'), hash);
+      expect(sha256FromEtag(' $hash '), hash);
       expect(sha256FromEtag('"not-a-hash"'), isNull);
+      expect(sha256FromEtag('"$hash"junk'), isNull);
+      expect(sha256FromEtag('"$hash'), isNull);
       expect(sha256FromEtag(null), isNull);
     });
   });

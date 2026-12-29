@@ -352,7 +352,7 @@ def ended(messages, text=''):
     """
     files, commands = record(messages)
     facts = ['Stopped: the model kept repeating itself. The task may be unfinished.',
-             'File changes requested in this turn: ' + (', '.join(files) or 'none') + '.',
+             'Requested with the file tools in this turn: ' + (', '.join(files) or 'none') + '.',
              f'Commands run in this turn: {len(commands)}' + (f', last: {commands[-1]}' if commands else '') + '.']
     said = [text.strip()] if text.strip() and (files or commands) else []
     return '\n\n'.join(said + ['\n'.join(facts)])

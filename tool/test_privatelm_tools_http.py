@@ -188,7 +188,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(end['finish_reason'], 'stop')
         # Nothing was changed, so what the model claims is not passed on.
         self.assertNotIn('Half done.', end['message']['content'])
-        self.assertIn('File changes requested in this turn: none.', end['message']['content'])
+        self.assertIn('Requested with the file tools in this turn: none.', end['message']['content'])
         self.assertTrue(self.requests[-2]['messages'][-1]['content'].startswith('[[lmx:not:glob,grep,list,read]]'))
         self.assertTrue(self.requests[-1]['messages'][-1]['content'].startswith('[[lmx:talk]]'))
         self.assertFalse(self.requests[-2]['messages'][-1]['content'].startswith('[[lmx:talk]]'))

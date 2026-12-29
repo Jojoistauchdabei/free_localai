@@ -46,12 +46,15 @@ class _Hive extends HiveService {
           : defaultValue;
   @override
   Future<void> setSetting(String key, dynamic value) async {
-    if (failModeWrite && key == AppConstants.keyInferenceMode) {
+    if (failModeWrite &&
+        key == AppConstants.keyInferenceMode &&
+        (failModeValue == null || failModeValue == value)) {
       throw const FileSystemException('Synthetic storage failure');
     }
   }
 
   bool failModeWrite = false;
+  String? failModeValue;
 }
 
 class _Downloads extends DownloadService {
@@ -368,6 +371,29 @@ void main() {
     expect(Get.find<ModelController>().downloadedFiles,
         unorderedEquals(['Example.tarkh', 'Tiny.TARKH']));
     expect(find.text('Load'), findsNWidgets(2));
+  });
+
+  testWidgets('unload still stops the engine when saving chat mode fails',
+      (tester) async {
+    final engine = await _openModels(tester, ['Tiny.tarkh']);
+    final settings = Get.find<SettingsController>();
+    settings.inferenceMode.value = 'tarkh';
+    TarkhEngine.localServerUrl.value = 'http://127.0.0.1:8081';
+    TarkhEngine.loadedModelName.value = 'Tiny.tarkh';
+    (Get.find<HiveService>() as _Hive)
+      ..failModeWrite = true
+      ..failModeValue = 'local';
+    await tester.pump();
+    await tester.tap(find.text('Unload'));
+    await tester.pumpAndSettle();
+    // Drain the test font-change notification queued outside fake time.
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+    expect(engine.stops, 1);
+    expect(settings.inferenceMode.value, 'local');
+    expect(TarkhEngine.localServerUrl.value, isEmpty);
+    expect(TarkhEngine.loadedModelName.value, isEmpty);
+    expect(find.text('Load'), findsOneWidget);
   });
 
   testWidgets('Load shows progress and allows cancelling a pending start',

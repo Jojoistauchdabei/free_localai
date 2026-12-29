@@ -1647,7 +1647,13 @@ class ModelController extends GetxController {
       // Clearing loopback exposes the saved remote endpoint. Never silently
       // switch a local chat to that server after unloading or a failed swap.
       if (_settings.inferenceMode.value == 'tarkh') {
-        await _settings.setInferenceMode('local');
+        try {
+          await _settings.setInferenceMode('local');
+        } catch (_) {
+          // Never let a failed settings write prevent engine cleanup or
+          // leave chat pointed at a saved remote server.
+          _settings.inferenceMode.value = 'local';
+        }
       }
       await _stopTarkhNativeServices();
     }

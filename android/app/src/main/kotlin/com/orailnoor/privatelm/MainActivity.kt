@@ -738,11 +738,10 @@ class MainActivity : FlutterActivity() {
         }
 
         val filename = displayNameFor(uri)
-        val lower = filename.lowercase()
-        if (!lower.endsWith(".gguf") && !lower.endsWith(".litertlm") && !lower.endsWith(".safetensors")) {
+        if (!isModelImport(filename)) {
             finishImportError(
                 "UNSUPPORTED_MODEL",
-                "Only .gguf, .litertlm, and .safetensors files can be imported."
+                "Choose a .gguf, .tarkh, .litertlm, .safetensors or Tarkh drafter file."
             )
             return
         }
@@ -805,8 +804,15 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /** Model files (.gguf, .litertlm, .safetensors) in a picked folder and
-     *  up to three levels of subfolders. */
+    private fun isModelImport(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.endsWith(".gguf") || lower.endsWith(".litertlm") ||
+            lower.endsWith(".safetensors") || lower.endsWith(".tarkh") ||
+            (lower.endsWith(".pack") && (lower.contains("dflash2") || lower.contains("eagle3"))) ||
+            (lower.endsWith(".bin") && lower.contains("eagle3"))
+    }
+
+    /** Models and companions in a picked folder and up to three levels of subfolders. */
     private fun scanModelTree(treeUri: Uri): List<Map<String, Any>> {
         val found = mutableListOf<Map<String, Any>>()
         val columns = arrayOf(
@@ -826,10 +832,7 @@ class MainActivity : FlutterActivity() {
                         if (depth < 3) walk(id, depth + 1)
                         continue
                     }
-                    val lower = name.lowercase()
-                    if (!lower.endsWith(".gguf") && !lower.endsWith(".litertlm") &&
-                        !lower.endsWith(".safetensors")
-                    ) continue
+                    if (!isModelImport(name)) continue
                     val size = if (c.isNull(3)) 0L else c.getLong(3)
                     if (size <= 0L) continue
                     found.add(

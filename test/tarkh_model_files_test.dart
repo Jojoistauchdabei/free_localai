@@ -2,6 +2,36 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:privatelm/services/tarkh_model_files.dart';
 
 void main() {
+  test('remote selection requires an unambiguous compatible model', () {
+    String? select(List<String> ids) =>
+        TarkhModelFiles.selectModelId('Tiny.tarkh', ids, embedded: false);
+    expect(select(['Tiny.gguf']), isNull);
+    expect(select(['another-model']), isNull);
+    expect(select(['a/Tiny', 'b/Tiny']), isNull);
+    expect(select(['Tiny.gguf', 'a/Tiny.TARKH']), 'a/Tiny.TARKH');
+    expect(select(['a/tiny']), 'a/tiny');
+  });
+
+  test('ordinary names containing ple are not PLE tables', () {
+    final files = TarkhModelFiles.resolve(
+      modelPath: '/models/Qwen4.tarkh',
+      siblingPaths: const ['/models/Example.tarkh', '/models/qwen4_PLE.tarkh'],
+    );
+    expect(files.plePath, '/models/qwen4_PLE.tarkh');
+  });
+
+  test('unknown models do not inherit another family’s companions', () {
+    final files = TarkhModelFiles.resolve(
+      modelPath: '/models/Other.gguf',
+      siblingPaths: const [
+        '/models/qwen4_ple.tarkh',
+        '/models/inkling-eagle3.bin'
+      ],
+    );
+    expect(files.plePath, isNull);
+    expect(files.draftPath, isNull);
+  });
+
   test('finds PLE table and DFLASH-2 drafter next to the model', () {
     final files = TarkhModelFiles.resolve(
       modelPath: '/models/Qwen4-35B-A3B-Tarkh-v2-M.tarkh',

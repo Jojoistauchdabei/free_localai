@@ -17,6 +17,31 @@ class TarkhModelFiles {
 
   bool get hasDrafter => draftPath != null;
 
+  static final _ple = RegExp(r'(^|[._ -])ple([._ -]|$)', caseSensitive: false);
+
+  static bool isPleTable(String path) {
+    final name = _basename(path);
+    return name.toLowerCase().endsWith('.tarkh') && _ple.hasMatch(name);
+  }
+
+  /// A remote server may offer both formats or several repositories with
+  /// the same basename. Only the embedded engine owns a single-model alias.
+  static String? selectModelId(String filename, List<String> ids,
+      {required bool embedded}) {
+    if (ids.contains(filename)) return filename;
+    if (embedded && ids.length == 1) return ids.single;
+    final name = _basename(filename).toLowerCase();
+    final stem = name.replaceFirst(RegExp(r'\.(tarkh|gguf)$'), '');
+    for (final candidate in [name, stem]) {
+      final matches =
+          ids.where((id) => _basename(id).toLowerCase() == candidate);
+      if (matches.isNotEmpty) {
+        return matches.length == 1 ? matches.single : null;
+      }
+    }
+    return null;
+  }
+
   /// Findet PLE-Tabelle und Drafter neben [modelPath].
   static TarkhModelFiles resolve({
     required String modelPath,
@@ -32,11 +57,11 @@ class TarkhModelFiles {
       // Begleitdateien müssen zur selben Modellfamilie gehören – ein
       // Qwen4-Modell darf z. B. nie den Inkling-Drafter bekommen.
       final siblingFamily = _family(sibling);
-      if (family != null && siblingFamily != null && family != siblingFamily) {
+      if (family == null || family != siblingFamily) {
         continue;
       }
       final lower = _basename(sibling).toLowerCase();
-      if (ple == null && lower.endsWith('.tarkh') && lower.contains('ple')) {
+      if (ple == null && isPleTable(lower)) {
         ple = sibling;
       } else if (dflash2 == null &&
           lower.endsWith('.pack') &&

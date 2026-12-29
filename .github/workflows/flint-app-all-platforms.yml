@@ -59,18 +59,19 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.cache/ccache
-          key: ccache-android-${{ matrix.variant }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('local_plugins/*/android/CMakeLists.txt', 'local_plugins/*/android/build.gradle*', 'local_plugins/*/android/src/main/cpp/**') }}
-          restore-keys: ccache-android-${{ matrix.variant }}-${{ env.FLUTTER_VERSION }}-
+          key: ccache-v2-android-${{ matrix.variant }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('local_plugins/*/android/CMakeLists.txt', 'local_plugins/*/android/build.gradle*', 'local_plugins/*/android/src/main/cpp/**') }}
+          restore-keys: ccache-v2-android-${{ matrix.variant }}-${{ env.FLUTTER_VERSION }}-
       - name: Install ccache
         run: sudo apt-get update && sudo apt-get install -y ccache
       # CMake reads these launcher variables itself; no build file changes needed.
-      # Compiler contents are hashed, so a toolchain update never reuses old objects.
+      # Objects are tied to the compiler's version string, so a toolchain update
+      # never reuses old ones. Hashing the binary on every call is far slower.
       - name: Compile native code through ccache
         run: |
           {
             echo CMAKE_C_COMPILER_LAUNCHER=ccache
             echo CMAKE_CXX_COMPILER_LAUNCHER=ccache
-            echo CCACHE_COMPILERCHECK=content
+            echo 'CCACHE_COMPILERCHECK=%compiler% --version'
             echo CCACHE_MAXSIZE=1G
           } >> "$GITHUB_ENV"
           ccache --zero-stats
@@ -249,16 +250,17 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.cache/ccache
-          key: ccache-linux-${{ env.FLUTTER_VERSION }}-${{ hashFiles('linux/**/CMakeLists.txt', 'bridge/**', 'local_plugins/llama_flutter_android/android/src/main/cpp/**') }}
-          restore-keys: ccache-linux-${{ env.FLUTTER_VERSION }}-
+          key: ccache-v2-linux-${{ env.FLUTTER_VERSION }}-${{ hashFiles('linux/**/CMakeLists.txt', 'bridge/**', 'local_plugins/llama_flutter_android/android/src/main/cpp/**') }}
+          restore-keys: ccache-v2-linux-${{ env.FLUTTER_VERSION }}-
       # CMake reads these launcher variables itself; no build file changes needed.
-      # Compiler contents are hashed, so a toolchain update never reuses old objects.
+      # Objects are tied to the compiler's version string, so a toolchain update
+      # never reuses old ones. Hashing the binary on every call is far slower.
       - name: Compile native code through ccache
         run: |
           {
             echo CMAKE_C_COMPILER_LAUNCHER=ccache
             echo CMAKE_CXX_COMPILER_LAUNCHER=ccache
-            echo CCACHE_COMPILERCHECK=content
+            echo 'CCACHE_COMPILERCHECK=%compiler% --version'
             echo CCACHE_MAXSIZE=1G
           } >> "$GITHUB_ENV"
           ccache --zero-stats

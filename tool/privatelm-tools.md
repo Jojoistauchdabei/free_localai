@@ -36,6 +36,13 @@ with the words of an earlier step, the usual start of such a circle.
 A file that was just written whole has to be edited before the model may
 write it whole again.
 
+## Sharing the graphics card
+
+If another program fills the graphics memory, the driver may reset the card
+and the engine ends. The app starts it again on the next request. While less
+than 5.5 GB are free, the adapter tries every 15 seconds for up to 20 minutes
+and then passes the reason on. The history is read once more after that.
+
 ## Agent setup
 
 OpenCode's default agent sends about 11000 tokens of instructions, skills

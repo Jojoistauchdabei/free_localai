@@ -22,6 +22,9 @@ ATTEMPTS = 3
 # How long to wait for a model that is busy, stopping or being restarted.
 PATIENCE = 60
 PAUSE = 1
+# Other programs use the graphics card for minutes. Every try starts the engine.
+CARD_PATIENCE = 1200
+CARD_PAUSE = 15
 # Marks of the engine's client tools mode (patches/localmaxxer-*-client-tools).
 # The engine writes and checks calls in the model's own format, in which file
 # contents need no escaping, and reports them here. It never runs one.
@@ -511,17 +514,20 @@ def invalid_output():
 
 
 async def ask(session, msgs, limit):
-    until = time.monotonic() + PATIENCE
+    start = time.monotonic()
     while True:
+        patience, pause = PATIENCE, PAUSE
         try:
             text, failure, retry = await ask_once(session, msgs, limit)
         except ClientConnectorError:
-            if time.monotonic() >= until:
+            if time.monotonic() >= start + patience:
                 raise
         else:
-            if failure is None or not retry or time.monotonic() >= until:
+            if retry == 'card':
+                patience, pause = CARD_PATIENCE, CARD_PAUSE
+            if failure is None or not retry or time.monotonic() >= start + patience:
                 return text, failure
-        await asyncio.sleep(PAUSE)
+        await asyncio.sleep(pause)
 
 
 async def ask_once(session, msgs, limit):
@@ -533,13 +539,15 @@ async def ask_once(session, msgs, limit):
             status = r.status if r.status >= 400 else 502
             message = {400: 'Local request rejected. Check prompt and output budget.',
                        429: 'Local model busy.', 504: 'Local generation timed out. Reduce prompt size.'}
-            detail = (await r.text())[:300]
+            detail = (await r.text())[:500]
             print(f'local API answered {r.status}: {detail!r}', flush=True)
             if r.content_type == 'text/html':
                 # The app only speaks JSON. 409, since a retry would not help.
                 return None, web.json_response({'error': {'message':
                     f'Another program is using the port of PrivateLM ({URL}). '
                     'Stop it, then restart PrivateLM.'}}, status=409), False
+            if full := re.search(r'Not enough free graphics memory[^"]*', detail):
+                return None, web.json_response({'error': {'message': full[0]}}, status=503), 'card'
             failure = web.json_response(
                 {'error': {'message': message.get(status, 'Local inference failed')}}, status=status)
             # A full context or a deliberate stop would only fail again.

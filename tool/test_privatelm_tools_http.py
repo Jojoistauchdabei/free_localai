@@ -27,6 +27,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.requests.append(await req.json())
             if self.answer is None:
                 raise web.HTTPTemporaryRedirect(location='/v1/other')
+            if self.answer == 'card':
+                return web.json_response({'error': 'Exception: Not enough free graphics memory: 0.2 of 8.0 GB'}, status=503)
             if self.answer == 'html':
                 return web.Response(status=501, text='<html>', content_type='text/html')
             if isinstance(self.answer, int):
@@ -304,6 +306,17 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.answer = 'html'
         self.assertIn('Another program', await self.send(409))
         self.assertEqual(len(self.requests), 1)
+
+    async def test_waits_longer_while_the_card_is_in_use(self):
+        ok, self.answer = self.answer, 'card'
+        with patch.object(adapter, 'CARD_PAUSE', .02), patch.object(adapter, 'PATIENCE', 0):
+            task = asyncio.create_task(self.send())
+            await asyncio.sleep(.1)
+            self.answer = ok
+            self.assertIn('tool_calls', await task)
+            self.answer = 'card'
+            with patch.object(adapter, 'CARD_PATIENCE', .05):
+                self.assertIn('0.2 of 8.0 GB', await self.send(503))
 
     async def test_waits_for_a_busy_model(self):
         ok, self.answer = self.answer, 429

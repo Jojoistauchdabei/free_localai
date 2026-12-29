@@ -43,8 +43,11 @@ class _ImageViewerState extends State<ImageViewer> {
     try {
       // Request permission if needed
       final hasAccess = await Gal.hasAccess();
-      if (!hasAccess) {
-        await Gal.requestAccess();
+      if (!hasAccess && !await Gal.requestAccess()) {
+        if (mounted) {
+          showToast('Not saved', 'Allow photo access in your device settings to save images.');
+        }
+        return;
       }
       await Gal.putImageBytes(_bytes);
       if (mounted) {
@@ -72,8 +75,11 @@ class _ImageViewerState extends State<ImageViewer> {
       final fileName = 'privatelm_${DateTime.now().millisecondsSinceEpoch}.png';
       final file = File('${tempDir.path}/$fileName');
       await file.writeAsBytes(_bytes);
+      if (!mounted) return;
+      final box = context.findRenderObject() as RenderBox;
       await Share.shareXFiles(
         [XFile(file.path)],
+        sharePositionOrigin: box.localToGlobal(Offset.zero) & box.size,
         text: 'Generated with PrivateLM',
       );
     } catch (e) {

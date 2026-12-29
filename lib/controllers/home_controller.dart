@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
+import 'chat_controller.dart';
+
 class HomeController extends GetxController {
   final currentTab = 0.obs;
 
@@ -22,6 +24,12 @@ class HomeController extends GetxController {
   final scaffoldKey = GlobalKey<ScaffoldState>();
 
   void changeTab(int index) {
+    if (index != currentTab.value) {
+      FocusManager.instance.primaryFocus?.unfocus();
+      if (currentTab.value == 0 && Get.isRegistered<ChatController>()) {
+        Get.find<ChatController>().cancelDictation();
+      }
+    }
     if (index == agentTab) agentReady.value = true;
     if (index == appsTab) appsReady.value = true;
     currentTab.value = index;

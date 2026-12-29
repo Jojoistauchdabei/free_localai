@@ -39,7 +39,7 @@ class HomeEmptyState extends StatelessWidget {
       return SingleChildScrollView(
         padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 8),
         child: ConstrainedBox(
-          constraints: BoxConstraints(minHeight: box.maxHeight - 16),
+          constraints: BoxConstraints(minHeight: (box.maxHeight - 16).clamp(0.0, double.infinity)),
           child: IntrinsicHeight(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -265,6 +265,11 @@ class _ModelCard extends StatelessWidget {
 
   void _openModels() {
     Haptics.selectionClick();
+    final models = Get.find<ModelController>();
+    models.modelScope.value =
+        Get.find<SettingsController>().inferenceMode.value == 'cloud'
+            ? 'online'
+            : models.downloadedCount == 0 ? 'browse' : 'local';
     Get.find<HomeController>().changeTab(1);
   }
 

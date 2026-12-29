@@ -59,16 +59,18 @@ static std::atomic<bool> g_worker_starting{false};
 static std::thread g_worker_thread;
 static std::mutex g_gpu_info_mutex;
 static std::vector<std::string> g_gpu_names;
-static std::vector<size_t> g_gpu_free;
 static std::vector<size_t> g_gpu_total;
 static std::vector<double> g_gpu_speed;
 static std::vector<double> g_gpu_check_speed;
 // true when the device is an integrated GPU (its memory is system RAM).
 static std::vector<bool> g_gpu_is_igpu;
 static std::vector<int> g_gpu_errors;
-static bool g_gpu_info_benchmarked = false;
+static std::vector<bool> g_gpu_benchmarked;
 static std::mutex g_gpu_selection_mutex;
 static std::unordered_set<int> g_gpu_selection;
+// false: no selection was ever made, every GPU may be used. true with an empty
+// set: the user deselected every GPU (CPU only).
+static bool g_gpu_selection_set = false;
 
 // Background load state, polled from Dart.
 static std::atomic<int> g_load_state{0}; // 0 idle, 1 running, 2 done, 3 failed
@@ -145,17 +147,20 @@ static void set_gen_error(std::string message) {
     g_gen_error = std::move(message);
 }
 
+static bool gpu_selected(int index) {
+    std::lock_guard<std::mutex> lock(g_gpu_selection_mutex);
+    return !g_gpu_selection_set || g_gpu_selection.count(index) != 0;
+}
+
 static std::vector<ggml_backend_dev_t> gpu_devices(bool respect_selection = false) {
     std::vector<ggml_backend_dev_t> devices;
-    std::lock_guard<std::mutex> selection_lock(g_gpu_selection_mutex);
     int gpu_index = 0;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         auto device = ggml_backend_dev_get(i);
         const auto type = ggml_backend_dev_type(device);
         if (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
             type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            if (!respect_selection || g_gpu_selection.empty() ||
-                g_gpu_selection.count(gpu_index) != 0) {
+            if (!respect_selection || gpu_selected(gpu_index)) {
                 devices.push_back(device);
             }
             ++gpu_index;
@@ -271,42 +276,37 @@ static GpuMemoryBenchmark benchmark_gpu(ggml_backend_dev_t device) {
 
 static void refresh_gpu_info(bool benchmark) {
     std::lock_guard<std::mutex> lock(g_gpu_info_mutex);
-    if (!g_gpu_names.empty() &&
-        (!benchmark || g_gpu_info_benchmarked)) {
-        return;
-    }
-    g_gpu_names.clear();
-    g_gpu_free.clear();
-    g_gpu_total.clear();
-    g_gpu_speed.clear();
-    g_gpu_check_speed.clear();
-    g_gpu_is_igpu.clear();
-    g_gpu_errors.clear();
-    g_gpu_info_benchmarked = false;
-    for (auto device : gpu_devices()) {
-        size_t free = 0;
-        size_t total = 0;
-        ggml_backend_dev_memory(device, &free, &total);
-        // dev_name() is just "Vulkan0" etc.; dev_description() carries the
-        // real card name ("AMD Radeon RX 5700 XT …").
-        const char *desc = ggml_backend_dev_description(device);
-        g_gpu_names.emplace_back(desc && *desc ? desc
-                                               : ggml_backend_dev_name(device));
-        g_gpu_free.push_back(free);
-        g_gpu_total.push_back(total);
-        GpuMemoryBenchmark bench;
-        if (benchmark) {
-            bench = benchmark_gpu(device);
-        } else {
-            bench.ok = true; // probing only: no test run, nothing failed
+    const auto devices = gpu_devices();
+    if (g_gpu_names.empty()) {
+        for (auto device : devices) {
+            size_t free = 0;
+            size_t total = 0;
+            ggml_backend_dev_memory(device, &free, &total);
+            // dev_name() is just "Vulkan0" etc.; dev_description() carries the
+            // real card name ("AMD Radeon RX 5700 XT …").
+            const char *desc = ggml_backend_dev_description(device);
+            g_gpu_names.emplace_back(
+                desc && *desc ? desc : ggml_backend_dev_name(device));
+            g_gpu_total.push_back(total);
+            g_gpu_speed.push_back(0.0);
+            g_gpu_check_speed.push_back(0.0);
+            g_gpu_errors.push_back(0);
+            g_gpu_benchmarked.push_back(false);
+            g_gpu_is_igpu.push_back(ggml_backend_dev_type(device) ==
+                                    GGML_BACKEND_DEVICE_TYPE_IGPU);
         }
-        g_gpu_speed.push_back(bench.ok ? bench.write_bps : 0.0);
-        g_gpu_check_speed.push_back(bench.ok ? bench.check_bps : 0.0);
-        g_gpu_errors.push_back(bench.ok ? 0 : 1);
-        g_gpu_is_igpu.push_back(ggml_backend_dev_type(device) ==
-                                GGML_BACKEND_DEVICE_TYPE_IGPU);
     }
-    g_gpu_info_benchmarked = benchmark;
+    if (!benchmark) return;
+    // Never stress a GPU the user deselected: it is reserved for other work.
+    // It is measured on the next benchmark after it is selected again.
+    for (size_t i = 0; i < devices.size() && i < g_gpu_names.size(); ++i) {
+        if (g_gpu_benchmarked[i] || !gpu_selected((int)i)) continue;
+        const auto bench = benchmark_gpu(devices[i]);
+        g_gpu_speed[i] = bench.ok ? bench.write_bps : 0.0;
+        g_gpu_check_speed[i] = bench.ok ? bench.check_bps : 0.0;
+        g_gpu_errors[i] = bench.ok ? 0 : 1;
+        g_gpu_benchmarked[i] = true;
+    }
 }
 
 static bool load_progress_cb(float progress, void * /*user*/) {
@@ -408,6 +408,12 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
                 }
                 params.tensor_split = tensor_split.data();
             }
+        } else {
+            // CPU only. An empty, null-terminated list is required: leaving
+            // params.devices unset makes llama.cpp pick every GPU itself.
+            cluster_devices.push_back(nullptr);
+            params.devices = cluster_devices.data();
+            params.n_gpu_layers = 0;
         }
     }
 
@@ -748,9 +754,11 @@ int plm_gpu_count() {
     return (int)g_gpu_names.size();
 }
 
+// count 0 clears the selection (all GPUs); a single -1 means "no GPU".
 void plm_set_gpu_selection(const int *indices, int count) {
     std::lock_guard<std::mutex> lock(g_gpu_selection_mutex);
     g_gpu_selection.clear();
+    g_gpu_selection_set = indices && count > 0;
     for (int i = 0; i < count; ++i) {
         if (indices && indices[i] >= 0) g_gpu_selection.insert(indices[i]);
     }
@@ -765,10 +773,15 @@ const char *plm_gpu_name(int index) {
 }
 
 uint64_t plm_gpu_free_memory(int index) {
-    refresh_gpu_info(false);
-    std::lock_guard<std::mutex> lock(g_gpu_info_mutex);
-    return index >= 0 && (size_t)index < g_gpu_free.size()
-               ? g_gpu_free[index]
+    // Queried live: this is how the user sees which card is busy right now.
+    const auto devices = gpu_devices();
+    size_t free = 0;
+    size_t total = 0;
+    if (index >= 0 && (size_t)index < devices.size()) {
+        ggml_backend_dev_memory(devices[index], &free, &total);
+    }
+    return index >= 0 && (size_t)index < devices.size()
+               ? free
                : 0;
 }
 

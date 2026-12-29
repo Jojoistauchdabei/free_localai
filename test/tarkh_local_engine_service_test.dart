@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -32,6 +34,22 @@ void main() {
     expect(port, 8091);
     expect(service.running.value, isTrue);
     expect(service.port.value, 8091);
+  });
+
+  test('Android defaults to four shared-device workers', () async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'start');
+      expect((call.arguments as Map)['threads'], 4);
+      return {'port': 8091};
+    });
+    final service = TarkhLocalEngineService();
+    expect(await service.start(modelPath: '/models/test.tarkh'), 8091);
+  });
+
+  test('Linux defaults to physical-core workers, capped at twelve', () {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    final expected = (Platform.numberOfProcessors ~/ 2).clamp(1, 12);
+    expect(TarkhLocalEngineService.recommendedThreads, expected);
   });
 
   test('refresh reads the running state and engine output', () async {

@@ -90,6 +90,7 @@ class AppConstants {
   static const String keyClusterEnabled = 'cluster_enabled';
   static const String keyClusterWorkers = 'cluster_workers';
   static const String keyClusterGpuSelection = 'cluster_gpu_selection';
+  static const String keyClusterGpuNames = 'cluster_gpu_names';
   static const String keyClusterScheduleMode = 'cluster_schedule_mode';
   static const String keyClusterWorkerWeights = 'cluster_worker_weights';
   static const String keyClusterLocalWeight = 'cluster_local_weight';

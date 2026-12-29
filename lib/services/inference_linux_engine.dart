@@ -415,7 +415,10 @@ class LinuxLlamaEngine {
           PlmBridge.gpuIsIgpu(i) == 1,
       ];
 
-  static void setGpuSelection(List<int> indices) {
+  /// Limits inference to these GPUs. An empty list means CPU only, which the
+  /// bridge expects as a single -1 (a count of 0 would mean "all GPUs").
+  static void setGpuSelection(List<int> selected) {
+    final indices = selected.isEmpty ? const [-1] : selected;
     final ptr = ffi.calloc<Int32>(indices.length);
     try {
       for (var i = 0; i < indices.length; i++) {

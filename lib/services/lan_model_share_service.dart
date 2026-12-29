@@ -66,11 +66,10 @@ class LanModelShareService extends GetxService {
 
   bool get supported => !kIsWeb;
 
-  @override
-  void onInit() {
-    super.onInit();
-    if (supported) unawaited(start());
-  }
+  // Finding a peer must not publish the user's own models.
+  final sharing = false.obs;
+  final starting = false.obs;
+  int _revision = 0;
 
   Future<List<String>> _refreshLocalAddresses() async {
     try {
@@ -90,40 +89,58 @@ class LanModelShareService extends GetxService {
   bool _isSelf(String host) => _localAddresses.contains(host);
 
   Future<void> start() async {
-    if (_server != null || !supported) return;
+    if (starting.value || sharing.value || !supported) return;
+    starting.value = true;
+    final revision = ++_revision;
+    HttpServer? server;
+    RawDatagramSocket? discovery;
     try {
       await _refreshLocalAddresses();
-      _server = await HttpServer.bind(InternetAddress.anyIPv4, modelPort);
-      _server!.listen(_handleRequest, onError: (_) {});
-      _discovery =
-          await RawDatagramSocket.bind(InternetAddress.anyIPv4, discoveryPort,
-              reuseAddress: true,
-              // reusePort is missing on Windows and rejected on Android.
-              reusePort: PlatformCaps.supportsReusePort(PlatformCaps.current));
-      _discovery!.broadcastEnabled = true;
-      _discovery!.listen((event) {
+      if (revision != _revision) return;
+      server = await HttpServer.bind(InternetAddress.anyIPv4, modelPort);
+      discovery = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4, discoveryPort,
+        reuseAddress: true,
+        reusePort: PlatformCaps.supportsReusePort(PlatformCaps.current),
+      );
+      if (revision != _revision) return;
+      discovery.broadcastEnabled = true;
+      discovery.listen((event) {
         if (event != RawSocketEvent.read) return;
-        final socket = _discovery;
-        if (socket == null) return;
-        final datagram = socket.receive();
-        if (datagram == null) return;
-        _recordAnnouncement(datagram.data, datagram.address.address);
+        final datagram = _discovery?.receive();
+        if (datagram != null) {
+          _recordAnnouncement(datagram.data, datagram.address.address);
+        }
       });
+      server.listen(_handleRequest, onError: (_) {});
+      _server = server;
+      _discovery = discovery;
+      server = null;
+      discovery = null;
+      sharing.value = true;
       _announceTimer =
           Timer.periodic(const Duration(seconds: 15), (_) => announce());
       await announce();
     } catch (_) {
-      await stop();
+      if (revision == _revision && sharing.value) await stop();
+    } finally {
+      // Only handles that were never published still belong to start().
+      discovery?.close();
+      await server?.close(force: true);
+      starting.value = false;
     }
   }
 
   Future<void> stop() async {
+    _revision++;
     _announceTimer?.cancel();
     _announceTimer = null;
     _discovery?.close();
     _discovery = null;
-    await _server?.close(force: true);
+    final server = _server;
     _server = null;
+    sharing.value = false;
+    await server?.close(force: true);
   }
 
   Future<void> announce() async {
@@ -136,6 +153,7 @@ class LanModelShareService extends GetxService {
       targets.add(InternetAddress('${parts[0]}.${parts[1]}.${parts[2]}.255'));
     }
     final files = await _downloads.getDownloadedModels();
+    if (!identical(socket, _discovery)) return;
     final payload = utf8.encode(jsonEncode({
       'type': _announce,
       'port': modelPort,

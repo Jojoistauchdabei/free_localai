@@ -8,6 +8,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../core/constants.dart';
+import '../services/local_network_access.dart';
 import '../core/haptics.dart';
 import '../core/platform_caps.dart';
 import '../core/ui.dart';
@@ -76,9 +77,17 @@ class _ClusterViewState extends State<ClusterView> {
             AppSegmented<bool>(
               items: const [(false, 'Off'), (true, 'Connected')],
               selected: on,
-              onChanged: (value) => value
-                  ? mesh.enableCluster()
-                  : mesh.disableCluster(),
+              onChanged: (value) async {
+                if (!value) return mesh.disableCluster();
+                final allowed = await LocalNetworkAccess.ensure();
+                if (!context.mounted) return;
+                if (allowed) {
+                  await mesh.enableCluster();
+                } else {
+                  showToast('Mesh is off', LocalNetworkAccess.denied,
+                      tone: ToastTone.warning);
+                }
+              },
             ),
             const SizedBox(height: 12),
             AppGroup(dividerIndent: 56, children: [
@@ -969,6 +978,21 @@ class _ClusterViewState extends State<ClusterView> {
                 ? 'Find model files shared by another PrivateLM device on this Wi-Fi.'
                 : '${remoteModels.length} model(s) available nearby.',
             style: t.caption,
+          ),
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Share my models'),
+            subtitle: const Text('Anyone who can reach this device can download '
+                'model files without a password. Use only on a trusted network.'),
+            value: sharing.sharing.value,
+            onChanged: sharing.starting.value ? null : (enabled) async {
+              if (!enabled) return sharing.stop();
+              await sharing.start();
+              if (!sharing.sharing.value && context.mounted) {
+                showToast('Sharing unavailable', 'Check local network access and try again.',
+                    tone: ToastTone.error);
+              }
+            },
           ),
           if (remoteModels.isNotEmpty) ...[
             const SizedBox(height: 10),

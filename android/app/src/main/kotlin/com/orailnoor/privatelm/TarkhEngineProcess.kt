@@ -53,7 +53,10 @@ internal object TarkhEngineProcess {
         if (!plePath.isNullOrBlank() && File(plePath).isFile) {
             command += listOf("--ple-file", plePath)
         }
-        if (!draftPath.isNullOrBlank() && File(draftPath).isFile) {
+        if (model.name.startsWith("Qwen4", ignoreCase = true)) {
+            command += listOf("--no-spec", "--compute-mode", "cpu", "--ctx", "2048",
+                "--prefill-drop-cold", "--power-mode", "sweetspot")
+        } else if (!draftPath.isNullOrBlank() && File(draftPath).isFile) {
             val flag = if (File(draftPath).name.lowercase().contains("eagle3")) {
                 "--eagle3"
             } else {
@@ -65,6 +68,9 @@ internal object TarkhEngineProcess {
             .directory(context.filesDir)
             .redirectErrorStream(true)
         builder.environment()["LD_LIBRARY_PATH"] = libDir.absolutePath
+        if (model.name.startsWith("Qwen4", ignoreCase = true)) {
+            builder.environment()["TARKH_NO_VK"] = "1"
+        }
         val started = builder.start()
         process = started
         port = actualPort

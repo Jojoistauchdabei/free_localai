@@ -804,6 +804,7 @@ class ModelController extends GetxController {
           modelName: filename, taesdPath: taesdPath);
 
       final isError = !_localImage.isModelLoaded.value;
+      if (!isError) await _settings.setInferenceMode('local');
       showToast(
         isError ? 'Model Not Loaded' : 'Image Model',
         result,
@@ -1576,6 +1577,9 @@ class ModelController extends GetxController {
   Future<void> _stopTarkhEngine() async {
     TarkhEngine.shared.cancel();
     if (TarkhEngine.localServerUrl.value.isNotEmpty) {
+      if (_settings.inferenceMode.value == 'tarkh') {
+        await _settings.setInferenceMode('local');
+      }
       await _stopTarkhNativeServices();
     }
     TarkhEngine.localServerUrl.value = '';

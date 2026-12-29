@@ -198,3 +198,10 @@ if(GGML_VULKAN)
     LIBRARY DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+# Ship the engine alongside the executable, independent of the desktop PATH.
+find_program(TARKH_CORE NAMES quanta_core HINTS "$ENV{HOME}/.local/bin")
+if(TARKH_CORE)
+  install(PROGRAMS "${TARKH_CORE}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
+          RENAME quanta_core COMPONENT Runtime)
+endif()

@@ -25,6 +25,7 @@ class CrashReportingService extends GetxService {
   bool get isEnabled => _enabled;
 
   Future<CrashReportingService> init() async {
+    if (kReleaseMode && (Platform.isIOS || Platform.isAndroid)) return this;
     try {
       if (Firebase.apps.isEmpty) {
         await Firebase.initializeApp();

@@ -8,9 +8,15 @@ import 'package:syncfusion_flutter_pdf/pdf.dart';
 /// Extracts plain text from document files (PDF, DOCX) so they can be
 /// fed into local or cloud LLMs as context.
 class DocumentExtractorService {
+  /// Maximum input size accepted for document extraction (20 MiB).
+  static const int maxFileSizeBytes = 20 * 1024 * 1024;
+
   /// Extract text from a file based on its extension.
   static Future<String> extractText(String path, String extension) async {
-    final bytes = await File(path).readAsBytes();
+    final file = File(path);
+    final size = await file.length();
+    _checkSize(size);
+    final bytes = await file.readAsBytes();
     return extractTextFromBytes(bytes, extension);
   }
 
@@ -18,6 +24,7 @@ class DocumentExtractorService {
   /// picked files have no file-system path.
   static Future<String> extractTextFromBytes(
       List<int> bytes, String extension) async {
+    _checkSize(bytes.length);
     switch (extension.toLowerCase()) {
       case 'pdf':
         return _extractPdf(bytes);
@@ -42,6 +49,15 @@ class DocumentExtractorService {
         throw UnsupportedError(
           'Document extraction not supported for .$extension files',
         );
+    }
+  }
+
+  static void _checkSize(int size) {
+    if (size > maxFileSizeBytes) {
+      throw FormatException(
+        'Document exceeds the maximum supported size of '
+        '${maxFileSizeBytes ~/ (1024 * 1024)} MiB',
+      );
     }
   }
 

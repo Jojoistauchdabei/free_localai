@@ -67,7 +67,8 @@ import '../models/cluster_task.dart';
 import '../models/resource_lock.dart';
 import 'resources/lock_store.dart';
 import 'resources/metrics_collector.dart';
-import 'shared_storage_service.dart';
+import 'local_network_access.dart';
+import 'lan_model_share_service.dart';
 /// One logged network event between mesh devices.
 class MeshNetEvent {
   final int tsMs;
@@ -360,7 +361,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     // Autoconnect is the point of the mesh: on unless the user turned it off.
     autoconnect.value = _hive.getSetting<bool>('mesh_autoconnect') ?? true;
     if (wasEnabled) {
-      unawaited(enableCluster());
+      unawaited(_restoreCluster());
     } else {
       _rebuildNodes();
     }
@@ -415,6 +416,14 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   }
 
   // ── Enable / disable ───────────────────────────────────────────────────
+
+  Future<void> _restoreCluster() async {
+    if (await LocalNetworkAccess.ensure(prompt: false)) {
+      if (!isClosed) await enableCluster();
+    } else if (!isClosed) {
+      Get.find<ClusterService>().enabled.value = false;
+    }
+  }
 
   /// Turns the mesh on: starts this device's contribution (RPC worker), the
   /// control plane, and the heartbeat. Pairing data is never touched.
@@ -475,6 +484,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   Future<void> disableCluster() async {
     if (!clusterEnabled.value) return;
     clusterEnabled.value = false;
+    if (Get.isRegistered<LanModelShareService>()) {
+      await Get.find<LanModelShareService>().stop();
+    }
     await _hive.setSetting('mesh_cluster_enabled', false);
     await _hive.setSetting(AppConstants.keyClusterEnabled, false);
     final cluster = Get.find<ClusterService>();
@@ -3279,15 +3291,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
 
   Map<String, dynamic> _storageSummary() {
     final cluster = Get.find<ClusterService>();
-    final shares = Get.isRegistered<SharedStorageService>()
-        ? Get.find<SharedStorageService>().shares
-        : const <String, String>{};
-    return {
-      'freeStorageBytes': cluster.freeStorageBytes.value,
-      'shares': [
-        for (final e in shares.entries) {'name': e.key, 'path': e.value},
-      ],
-    };
+    return {'freeStorageBytes': cluster.freeStorageBytes.value};
   }
 
   Future<Map<String, dynamic>> _metricsJson() async {

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../controllers/cloud_model_controller.dart';
+import '../controllers/home_controller.dart';
 import '../controllers/model_controller.dart';
 import '../controllers/settings_controller.dart';
 import '../services/mesh_service.dart';
@@ -145,7 +146,7 @@ class ModelView extends GetView<ModelController> {
     showAppSheet<void>(
       context,
       title: 'Import model',
-      subtitle: 'Add .gguf, .litertlm or .safetensors files from your phone.',
+      subtitle: 'Add .gguf, .tarkh, .pack, .litertlm or .safetensors files from your phone.',
       builder: (ctx) => AppGroup(dividerIndent: 60, children: [
         AppRow(
           icon: Icons.insert_drive_file_outlined,
@@ -177,7 +178,7 @@ class ModelView extends GetView<ModelController> {
     if (files == null || !context.mounted) return;
     if (files.isEmpty) {
       showToast('No models found',
-          'That folder has no .gguf, .litertlm or .safetensors files.',
+          'That folder has no .gguf, .tarkh, .pack, .litertlm or .safetensors files.',
           tone: ToastTone.warning);
       return;
     }
@@ -254,6 +255,8 @@ class ModelView extends GetView<ModelController> {
           title: _prettyModel(name),
           meta: meta,
           dot: t.green,
+          chatMode: busy ? null : TarkhEngine.loadedModelName.value.isNotEmpty
+              ? 'tarkh' : 'local',
           action: PillButton(
             label: 'Unload',
             onPressed: busy ? null : () => controller.unloadModel(),
@@ -397,7 +400,10 @@ class ModelView extends GetView<ModelController> {
     return _ActiveCard(
       icon: Icons.cloud_outlined,
       title: hasSelectedModel ? model : 'No online model selected',
-      meta: 'Cloud · $providerName',
+      meta: cloudModels.isActiveProvider(providerId) && hasSelectedModel
+          ? 'Active · $providerName'
+          : 'Cloud · $providerName',
+      chatMode: hasSelectedModel ? 'cloud' : null,
       dot: hasSelectedModel ? t.accent : t.faint,
       action: PillButton(
         label: 'Change',
@@ -600,7 +606,7 @@ class ModelView extends GetView<ModelController> {
     final t = AppTokens.of(context);
     final settings = Get.find<SettingsController>();
     final isCustom = provider.id == 'custom';
-    final isActive = cloud.activeProvider == provider.id;
+    final isActive = cloud.isActiveProvider(provider.id);
     final canUse = cloud.canSelectModel(provider.id);
     final model = cloud.activeModelFor(provider.id);
     final hasSelectedModel = canUse && model.isNotEmpty;
@@ -1163,7 +1169,7 @@ class ModelView extends GetView<ModelController> {
             final error = cloud.errorByProvider[provider.id];
             final models = cloud.filteredModelsFor(provider.id);
             final activeModel = cloud.activeModelFor(provider.id);
-            final isActiveProvider = cloud.activeProvider == provider.id;
+            final isActiveProvider = cloud.isActiveProvider(provider.id);
             final canFetch = cloud.canFetchModels(provider.id);
             final freeFirst = cloud.freeFirstByProvider[provider.id] == true;
             final freeModelCount = cloud.freeModelCountFor(provider.id);
@@ -1269,8 +1275,12 @@ class ModelView extends GetView<ModelController> {
                 TonalButton.neutral(
                   ctx,
                   label: 'Use a custom model ID',
-                  onTap: () =>
-                      _showCustomModelIdDialog(context, cloud, provider),
+                  onTap: () async {
+                    final selected = await _showCustomModelIdDialog(context, cloud, provider);
+                    if (selected == true && ctx.mounted && ModalRoute.isCurrentOf(ctx) == true) {
+                      Navigator.pop(ctx);
+                    }
+                  },
                 ),
               ],
             );
@@ -1296,14 +1306,13 @@ class ModelView extends GetView<ModelController> {
     );
   }
 
-  void _showCustomModelIdDialog(
+  Future<bool?> _showCustomModelIdDialog(
     BuildContext context,
     CloudModelController cloud,
     CloudProviderInfo provider,
   ) {
-    final textController =
-        TextEditingController(text: cloud.activeModelFor(provider.id));
-    showAppSheet<void>(
+    var modelId = cloud.activeModelFor(provider.id);
+    return showAppSheet<bool>(
       context,
       title: 'Custom ${provider.name} model',
       subtitle: 'Enter the exact model ID the provider expects.',
@@ -1315,8 +1324,9 @@ class ModelView extends GetView<ModelController> {
           children: [
             AppField(
               label: 'Model ID',
-              child: TextField(
-                controller: textController,
+              child: TextFormField(
+                initialValue: modelId,
+                onChanged: (value) => modelId = value,
                 autofocus: true,
                 autocorrect: false,
                 style: t.mono.copyWith(fontSize: 14),
@@ -1335,8 +1345,12 @@ class ModelView extends GetView<ModelController> {
                   child: PrimaryButton(
                     label: 'Select',
                     onPressed: () async {
-                      final value = textController.text.trim();
-                      if (value.isEmpty) return;
+                      final value = modelId.trim();
+                      if (value.isEmpty) {
+                        showToast('Model ID required',
+                            'Enter a model ID to continue.');
+                        return;
+                      }
                       if (!cloud.canSelectModel(provider.id)) {
                         if (provider.id == 'custom') {
                           _showCustomProviderSheet(context, cloud);
@@ -1351,9 +1365,9 @@ class ModelView extends GetView<ModelController> {
                         value,
                         showSnackbar: false,
                       );
-                      // Close this sheet and the model list underneath it.
-                      nav.pop();
-                      nav.pop();
+                      if (ctx.mounted && ModalRoute.isCurrentOf(ctx) == true) {
+                        nav.pop(true);
+                      }
                     },
                   ),
                 ),
@@ -1393,7 +1407,9 @@ class ModelView extends GetView<ModelController> {
         id,
         showSnackbar: false,
       );
-      nav.pop();
+      if (sheetContext.mounted && ModalRoute.isCurrentOf(sheetContext) == true) {
+        nav.pop();
+      }
     }
 
     return InkWell(
@@ -1602,19 +1618,13 @@ class ModelView extends GetView<ModelController> {
                   fontFeatures: _tabular));
         } else if (isActive) {
           primaryAction = AppTag('Loaded', color: t.green);
-        } else if (library) {
+        } else {
           primaryAction = _SoftButton(
             label: 'Load',
             onPressed: disableActions
                 ? null
                 : () => controller.loadModel(actualFilename),
           );
-        } else {
-          primaryAction = Row(mainAxisSize: MainAxisSize.min, children: [
-            Icon(Icons.check_rounded, size: 15, color: t.muted),
-            const SizedBox(width: 4),
-            Text('On phone', style: t.small),
-          ]);
         }
       } else {
         primaryAction = _RoundIconButton(
@@ -2436,6 +2446,7 @@ class _ActiveCard extends StatelessWidget {
   final String meta;
   final Color dot;
   final Widget action;
+  final String? chatMode;
 
   const _ActiveCard({
     required this.icon,
@@ -2443,6 +2454,7 @@ class _ActiveCard extends StatelessWidget {
     required this.meta,
     required this.dot,
     required this.action,
+    required this.chatMode,
   });
 
   @override
@@ -2450,33 +2462,55 @@ class _ActiveCard extends StatelessWidget {
     final t = AppTokens.of(context);
     return AppCard(
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
-      child: Row(children: [
-        IconBadge(icon, size: 40),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: t.bodyStrong),
-                const SizedBox(height: 3),
-                Row(children: [
-                  StatusDot(dot),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(meta,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: t.caption.copyWith(fontFeatures: _tabular)),
-                  ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          IconBadge(icon, size: 40),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: t.bodyStrong),
+                  const SizedBox(height: 3),
+                  Row(children: [
+                    StatusDot(dot),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(meta,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: t.caption.copyWith(fontFeatures: _tabular)),
+                    ),
+                  ]),
                 ]),
-              ]),
+          ),
+        ]),
+        const SizedBox(height: 12),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 10,
+          runSpacing: 8,
+          children: [
+            action,
+            if (chatMode != null)
+              PillButton(
+                label: 'Use in chat',
+                primary: true,
+                icon: Icons.chat_bubble_outline_rounded,
+                onPressed: () async {
+                  final home = Get.find<HomeController>();
+                  await Get.find<SettingsController>()
+                      .setInferenceMode(chatMode!);
+                  if (context.mounted && home.currentTab.value == 1)
+                    home.changeTab(0);
+                },
+              ),
+          ],
         ),
-        const SizedBox(width: 10),
-        action,
       ]),
     );
   }

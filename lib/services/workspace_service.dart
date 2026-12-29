@@ -4,6 +4,7 @@ import '../models/workspace.dart';
 import 'app_log_service.dart';
 import 'document_extractor_service.dart';
 import 'hive_service.dart';
+import 'workspace_retrieval.dart';
 
 /// Owns the workspace library: shared instructions + files that any chat can
 /// carry along. Persisted in Hive; every change is written through.
@@ -33,8 +34,9 @@ class WorkspaceService extends GetxService {
     'py',
   ];
 
-  /// Per-file cap so one huge document can't swallow the whole context.
-  static const int maxFileChars = 20000;
+  /// Per-file storage cap. The prompt has its own budget: when the files don't
+  /// fit, [contextBlock] sends the passages that match the question.
+  static const int maxFileChars = 200000;
 
   /// Total cap for the workspace block injected into a prompt.
   static const int maxContextChars = 24000;
@@ -118,7 +120,7 @@ class WorkspaceService extends GetxService {
           );
           final content = text.length > maxFileChars
               ? '${text.substring(0, maxFileChars)}\n\n'
-                  '[File truncated to fit the workspace context]'
+                  '[File truncated: only the beginning was imported]'
               : text;
           files.removeWhere((f) => f.name == picked.name);
           files.add(WorkspaceFile.create(
@@ -152,7 +154,15 @@ class WorkspaceService extends GetxService {
   }
 
   /// Prompt block with the workspace instructions and file contents.
-  String contextBlock(Workspace workspace, {int maxChars = maxContextChars}) {
+  ///
+  /// Files that don't fit into [maxChars] are replaced by the passages that
+  /// match the first of [queries] with any hits. Without a hit the files are
+  /// sent in order until the budget is used up.
+  String contextBlock(
+    Workspace workspace, {
+    int maxChars = maxContextChars,
+    List<String> queries = const [],
+  }) {
     final buffer = StringBuffer();
     buffer.writeln('## Workspace: ${workspace.name}');
     final instructions = workspace.instructions.trim();
@@ -160,7 +170,12 @@ class WorkspaceService extends GetxService {
       buffer.writeln('Workspace instructions:');
       buffer.writeln(instructions);
     }
-    if (workspace.files.isNotEmpty) {
+    final passages = buffer.length + workspace.totalChars > maxChars
+        ? _matchingPassages(workspace, queries, maxChars - buffer.length)
+        : '';
+    if (passages.isNotEmpty) {
+      buffer.write(passages);
+    } else if (workspace.files.isNotEmpty) {
       buffer.writeln();
       buffer.writeln('Shared workspace files:');
       for (final file in workspace.files) {
@@ -184,5 +199,28 @@ class WorkspaceService extends GetxService {
       }
     }
     return buffer.toString().trim();
+  }
+
+  String _matchingPassages(
+      Workspace workspace, List<String> queries, int budget) {
+    for (final query in queries) {
+      final results = WorkspaceRetrieval.search(workspace, query, limit: 40);
+      if (results.isEmpty) continue;
+      final buffer = StringBuffer()
+        ..writeln()
+        ..writeln('Workspace files: '
+            '${workspace.files.map((f) => f.name).join(', ')}')
+        ..writeln('The files are too long to include in full. These passages '
+            'match the question best:');
+      var added = 0;
+      for (final result in results) {
+        final entry = '\n### ${result.source}\n```\n${result.text}\n```\n';
+        if (buffer.length + entry.length > budget) continue;
+        buffer.write(entry);
+        added++;
+      }
+      if (added > 0) return buffer.toString();
+    }
+    return '';
   }
 }

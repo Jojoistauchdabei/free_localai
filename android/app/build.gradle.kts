@@ -1,3 +1,4 @@
+import java.util.Base64
 import java.util.Properties
 import java.io.FileInputStream
 import com.android.build.api.dsl.ApplicationExtension
@@ -36,7 +37,18 @@ if (file("google-services.json").exists() && !isTestPackage) {
 
 extensions.configure<ApplicationExtension> {
     namespace = "com.orailnoor.privatelm"
-    compileSdk = 38
+    val appSdk = providers.gradleProperty("privatelmSdk").orNull?.toInt() ?: 37
+    // Match lib/core/distribution.dart using Flutter's base64 Dart defines.
+    val directApk = providers.gradleProperty("dart-defines").orNull
+        ?.split(",")?.any {
+            String(Base64.getDecoder().decode(it), Charsets.UTF_8) ==
+                "PRIVATELM_DIRECT_APK=true"
+        } == true
+    if (!directApk) {
+        sourceSets.getByName("release").manifest.srcFile("src/play/AndroidManifest.xml")
+    }
+    buildFeatures { buildConfig = true }
+    compileSdk = appSdk
     ndkVersion = flutter.ndkVersion
 
         packaging {
@@ -57,13 +69,20 @@ extensions.configure<ApplicationExtension> {
     }
 
     defaultConfig {
-        applicationId = if (isTestPackage) "com.orailnoor.freelocalai.beta" else "com.orailnoor.privatelm"
+        // Test prereleases install next to the stable app, so they need their own ID.
+        applicationId = if (isTestPackage) {
+            "com.orailnoor.freelocalai.beta"
+        } else {
+            "com.orailnoor.privatelm" +
+                (providers.gradleProperty("privatelmApplicationIdSuffix").orNull ?: "")
+        }
         manifestPlaceholders["appLabel"] = if (isTestPackage) "Free Local AI Beta" else "PrivateLM"
         minSdk = 28
-        targetSdk = 38
+        targetSdk = appSdk
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true
+        buildConfigField("boolean", "DIRECT_APK", "true")
     }
 
 
@@ -86,6 +105,7 @@ extensions.configure<ApplicationExtension> {
 
     buildTypes {
         release {
+            buildConfigField("boolean", "DIRECT_APK", directApk.toString())
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
 import '../core/constants.dart';
+import '../services/local_network_access.dart';
 import '../core/ui.dart';
 import '../services/app_log_service.dart';
 import '../services/hive_service.dart';
@@ -66,9 +67,16 @@ class ServerController extends GetxController {
         (service.availability.value?.available ?? false);
   }
 
-  String get modelName => inference.loadedModelName.value.isEmpty
-      ? 'No model loaded'
-      : inference.loadedModelName.value;
+  bool get canServe => hasLocalModel || hasSystemModel;
+
+  String get modelName {
+    if (hasLocalModel) return inference.loadedModelName.value;
+    if (hasSystemModel) return Get.find<SystemAiService>().platformEngineName;
+    return 'No model loaded';
+  }
+
+  String get apiModelId => hasLocalModel ? inference.loadedModelName.value
+      : hasSystemModel ? 'system-ai' : 'MODEL_ID';
 
   Future<void> toggleServer(bool enabled) async {
     if (enabled) {
@@ -81,8 +89,8 @@ class ServerController extends GetxController {
   Future<void> startServer() async {
     if (isRunning.value || isStarting.value) return;
     lastError.value = null;
-    if (!hasLocalModel && !hasSystemModel) {
-      lastError.value = 'Load a local GGUF or LiteRT-LM model first.';
+    if (!canServe) {
+      lastError.value = 'Load a local model or prepare System AI first.';
       showToast('Server not started', lastError.value!,
           tone: ToastTone.warning);
       return;
@@ -90,9 +98,13 @@ class ServerController extends GetxController {
 
     isStarting.value = true;
     serverStatus.value = 'Starting server...';
-    await saveSettings();
-
     try {
+      if (allowNetwork.value && !await LocalNetworkAccess.ensure()) {
+        lastError.value = LocalNetworkAccess.denied;
+        serverStatus.value = 'Server stopped';
+        return;
+      }
+      await saveSettings();
       await _server.start(
         port: port,
         apiKey: _effectiveApiKey,
@@ -147,13 +159,18 @@ class ServerController extends GetxController {
   }
 
   Future<void> setAllowNetwork(bool enabled) async {
+    if (enabled == allowNetwork.value || isStarting.value) return;
+    if (enabled && !await LocalNetworkAccess.ensure()) {
+      lastError.value = LocalNetworkAccess.denied;
+      return;
+    }
+    lastError.value = null;
+    // Stop the network listener before changing its authentication policy.
+    final restart = isRunning.value;
+    if (restart) await stopServer();
     allowNetwork.value = enabled;
     await saveSettings();
-    if (isRunning.value) {
-      // Switching between loopback and all interfaces needs a rebind.
-      await stopServer();
-      await startServer();
-    }
+    if (restart) await startServer();
   }
 
   void onApiKeyEdited(String value) {

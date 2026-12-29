@@ -79,6 +79,41 @@ void main() {
         onToken: tokens.add,
       );
 
+  test('declining cloud access makes no HTTP request', () async {
+    cloud = CloudService(confirmSharing: (_) async => false);
+    expect(await send([]), contains('not approved'));
+    expect(requestPath, isNull);
+  });
+
+  test('approval is bound to the endpoint and can be revoked', () async {
+    final destinations = <String>[];
+    cloud = CloudService(confirmSharing: (destination) async {
+      destinations.add(destination);
+      return true;
+    });
+    expect(await cloud.requestAccess(), isTrue);
+    expect(await cloud.requestAccess(), isTrue);
+    expect(destinations, ['http://127.0.0.1:${server.port}']);
+    await hive.setSetting(
+        AppConstants.keyCustomCloudBaseUrl, 'https://example.org/v1');
+    expect(cloud.requiresConsent, isTrue);
+    expect(await cloud.requestAccess(), isTrue);
+    expect(destinations.last, 'https://example.org/v1');
+    cloud.revokeAccess();
+    expect(cloud.requiresConsent, isTrue);
+  });
+
+  test('changing destination during consent cancels the send', () async {
+    cloud = CloudService(confirmSharing: (_) async {
+      await hive.setSetting(
+          AppConstants.keyCustomCloudBaseUrl, 'https://example.org');
+      return true;
+    });
+    expect(await send([]), contains('not approved'));
+    expect(cloud.allowedDestination.value, isNull);
+    expect(requestPath, isNull);
+  });
+
   test('a complete stream returns the text', () async {
     respond = (res) async {
       res.write(_chunk('Hello '));

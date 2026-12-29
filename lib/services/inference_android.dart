@@ -347,16 +347,27 @@ class InferenceEngine {
       return LoadResult(success: false, message: error);
     }
 
+    // The bridge offloads every layer to the selected GPUs.
+    var gpus = '';
+    try {
+      gpus = Get.find<ClusterService>()
+          .selectedLocalGpus
+          .map((d) => d.name)
+          .join(' + ');
+    } catch (_) {}
+    final accel = gpus.isEmpty ? 'CPU' : 'GPU $gpus';
     print(
-        '[Inference] âœ“ Model loaded: CPU ($threads threads, ubatch $nUbatch, '
+        '[Inference] âœ“ Model loaded: $accel ($threads threads, ubatch $nUbatch, '
         'flash_attn $flashAttn, kv $kvType), ctx=$contextSize');
     return LoadResult(
       success: true,
-      message: 'Model loaded (CPU, $threads threads).',
-      gpuName: '',
+      message: gpus.isEmpty
+          ? 'Model loaded (CPU, $threads threads).'
+          : 'Model loaded ($accel).',
+      gpuName: gpus,
       gpuLayers: 0,
       runtime: 'llama',
-      backend: 'cpu',
+      backend: gpus.isEmpty ? 'cpu' : 'gpu',
     );
   }
 

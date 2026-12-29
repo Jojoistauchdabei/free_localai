@@ -50,8 +50,8 @@ class MeshDiscovery {
     this.masterId,
   }) : groupId = key == null ? '' : MeshSecurity.groupId(key);
 
-  /// UDP port used for announcements. Distinct from the model-sharing and
-  /// storage discovery ports (50054 and 50056).
+  /// UDP port used for announcements. Distinct from the model-sharing
+  /// discovery port (50054).
   static const port = 50062;
   static const _type = 'privatelm-mesh-v2';
   static const _maxTsSkew = Duration(minutes: 2);

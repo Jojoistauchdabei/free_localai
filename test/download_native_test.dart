@@ -62,6 +62,23 @@ void main() {
 
   tearDown(() => dir.delete(recursive: true));
 
+  test('a rejected range retries only once without partial data', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final ranges = <String?>[];
+    server.listen((request) async {
+      ranges.add(request.headers.value(HttpHeaders.rangeHeader));
+      request.response.statusCode = 416;
+      await request.response.close();
+    });
+    await File('$savePath$partialDownloadSuffix').writeAsBytes([1, 2]);
+    await expectLater(
+      downloadModel(url: 'http://127.0.0.1:${server.port}', savePath: savePath),
+      throwsA(predicate((e) => e.toString().contains('server rejected'))),
+    );
+    expect(ranges, ['bytes=2-', null]);
+  });
+
   test('downloads a file from scratch', () async {
     final server = _FileServer(body);
     await server.start();

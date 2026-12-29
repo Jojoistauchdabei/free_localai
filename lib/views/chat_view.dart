@@ -25,6 +25,8 @@ import '../utils/thought_parser.dart';
 import '../widgets/attachment_preview.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_drawer.dart';
+import '../widgets/computer_button.dart';
+import '../widgets/noca_button.dart';
 import '../widgets/home_empty_state.dart';
 import 'workspace_view.dart';
 import '../core/ui.dart';
@@ -529,6 +531,10 @@ class ChatView extends GetView<ChatController> {
                         onTap: () {
                       Navigator.pop(ctx);
                       final mode = Get.find<SettingsController>().inferenceMode.value;
+                      if (mode == 'cloud' || mode == 'local') {
+                        Get.find<ModelController>().modelScope.value =
+                            mode == 'cloud' ? 'online' : 'local';
+                      }
                       Get.find<HomeController>().changeTab(
                         const {'t3code', 'tarkh', 'agentmesh'}.contains(mode) ? 3 : 1,
                       );
@@ -952,6 +958,10 @@ class ChatView extends GetView<ChatController> {
                 ),
                 child:
                     Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                  if (Platform.isLinux)
+                    ComputerButton(draft: controller.textController),
+                  if (Platform.isLinux || Platform.isMacOS)
+                    NocaButton(draft: controller.textController),
                   // Attach button (image + file) — shown for cloud & local vision
                   Obx(() {
                     final s = Get.find<SettingsController>();
@@ -1001,7 +1011,12 @@ class ChatView extends GetView<ChatController> {
                     return GestureDetector(
                         behavior: HitTestBehavior.opaque,
                         onTap: noModel && !loadingModel
-                            ? () => Get.find<HomeController>().changeTab(1)
+                            ? () {
+                                final models = Get.find<ModelController>();
+                                models.modelScope.value =
+                                    models.downloadedCount == 0 ? 'browse' : 'local';
+                                Get.find<HomeController>().changeTab(1);
+                              }
                             : null,
                         child: Container(
                           constraints: const BoxConstraints(minHeight: 40),
@@ -1160,30 +1175,52 @@ class ChatView extends GetView<ChatController> {
                       onTap = controller.toggleListening;
                     }
 
-                    return GestureDetector(
-                      onTap: onTap,
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 200),
-                        curve: Curves.easeInOut,
-                        margin: const EdgeInsets.symmetric(vertical: 3),
-                        width: 34,
-                        height: 34,
-                        decoration: BoxDecoration(
-                            color: bgColor, shape: BoxShape.circle),
-                        child: AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 180),
-                          transitionBuilder: (child, anim) =>
-                              ScaleTransition(scale: anim, child: child),
-                          child: Icon(iconData,
-                              key: ValueKey(iconData),
-                              color: loading
-                                  ? (isDark ? Colors.black : Colors.white)
-                                  : (listening || (hasContent && !noModel))
-                                      ? Colors.white
-                                      : Theme.of(context)
-                                          .hintColor
-                                          .withValues(alpha: noModel ? 0.4 : 1),
-                              size: 20),
+                    final label = loading
+                        ? 'Stop generating'
+                        : listening
+                            ? 'Stop dictation'
+                            : noModel
+                                ? 'Choose a model to start'
+                                : hasContent
+                                    ? 'Send message'
+                                    : 'Dictate message';
+                    return Semantics(
+                      container: true,
+                      button: true,
+                      enabled: onTap != null,
+                      label: label,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onTap,
+                        child: SizedBox.square(
+                          dimension: 48,
+                          child: Center(
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 200),
+                              curve: Curves.easeInOut,
+                              width: 34,
+                              height: 34,
+                              decoration: BoxDecoration(
+                                  color: bgColor, shape: BoxShape.circle),
+                              child: AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 180),
+                                transitionBuilder: (child, anim) =>
+                                    ScaleTransition(scale: anim, child: child),
+                                child: Icon(iconData,
+                                    key: ValueKey(iconData),
+                                    color: loading
+                                        ? (isDark ? Colors.black : Colors.white)
+                                        : (listening ||
+                                                (hasContent && !noModel))
+                                            ? Colors.white
+                                            : Theme.of(context)
+                                                .hintColor
+                                                .withValues(
+                                                    alpha: noModel ? 0.4 : 1),
+                                    size: 20),
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     );

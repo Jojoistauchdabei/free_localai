@@ -162,6 +162,9 @@ class CloudModelController extends GetxController {
 
   String get activeProvider => _settings.cloudProvider.value;
 
+  bool isActiveProvider(String provider) =>
+      _settings.inferenceMode.value == 'cloud' && activeProvider == provider;
+
   String activeModelFor(String provider) {
     switch (provider) {
       case 'openrouter':

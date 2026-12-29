@@ -11,6 +11,50 @@ import 'openai_compatible_endpoint.dart';
 
 /// Cloud API service supporting native and OpenAI-compatible providers.
 class CloudService extends GetxService {
+  CloudService({this.confirmSharing});
+
+  final Future<bool> Function(String destination)? confirmSharing;
+  final allowedDestination = RxnString();
+  bool _confirming = false;
+  int _revision = 0;
+
+  String get _destination => _provider == 'custom'
+      ? OpenAICompatibleEndpoint.parse(
+          _hive.getSetting<String>(AppConstants.keyCustomCloudBaseUrl) ?? '',
+        ).base.toString()
+      : _providerLabel;
+
+  bool get requiresConsent =>
+      confirmSharing != null &&
+      isConfigured &&
+      allowedDestination.value != _destination;
+
+  void revokeAccess() {
+    _revision++;
+    allowedDestination.value = null;
+    cancel();
+  }
+
+  Future<bool> requestAccess() async {
+    if (!isConfigured || _confirming) return false;
+    if (!requiresConsent) return true;
+    final destination = _destination;
+    final revision = _revision;
+    _confirming = true;
+    try {
+      if (!await confirmSharing!(destination) ||
+          revision != _revision ||
+          !isConfigured ||
+          destination != _destination) {
+        return false;
+      }
+      allowedDestination.value = destination;
+      return true;
+    } finally {
+      _confirming = false;
+    }
+  }
+
   final HiveService _hive = Get.find<HiveService>();
 
   String get _provider =>
@@ -126,6 +170,12 @@ class CloudService extends GetxService {
           ? 'ERROR: Configure a valid custom API base URL and model ID in Models.'
           : 'ERROR: No API key configured for $_provider. Go to Settings.';
     }
+
+    if (requiresConsent && !await requestAccess()) {
+      return 'ERROR: Cloud sharing was not approved.';
+    }
+    if (!isConfigured || requiresConsent)
+      return 'ERROR: Cloud settings changed.';
 
     try {
       if (onToken != null && _supportsStreaming) {

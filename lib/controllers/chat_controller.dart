@@ -37,6 +37,8 @@ import '../utils/thought_parser.dart';
 
 const int _visionImageMaxSide = 768;
 const int _visionImageJpegQuality = 72;
+const int _maxImageAttachmentBytes = 20 * 1024 * 1024;
+const int _maxAudioAttachmentBytes = 25 * 1024 * 1024;
 
 Uint8List? _resizeVisionImageBytes(Map<String, dynamic> args) {
   final bytes = args['bytes'] as Uint8List;
@@ -107,6 +109,8 @@ class ChatController extends GetxController {
   final isListening = false.obs;
   final sttAvailable = false.obs;
   final _speech = stt.SpeechToText();
+  bool _speechPending = false;
+  int _speechSession = 0;
 
   final textController = TextEditingController();
   final inputFocus = FocusNode();
@@ -127,7 +131,6 @@ class ChatController extends GetxController {
             defaultValue: false) ??
         false;
     loadSessions();
-    _initSpeech();
   }
 
   Future<void> _initSpeech() async {
@@ -135,7 +138,9 @@ class ChatController extends GetxController {
       sttAvailable.value = await _speech.initialize(
         onError: (_) => isListening.value = false,
         onStatus: (status) {
-          if (status == 'done' || status == 'notListening') {
+          if (status == 'listening') {
+            isListening.value = true;
+          } else if (status == 'done' || status == 'notListening') {
             isListening.value = false;
           }
         },
@@ -146,38 +151,61 @@ class ChatController extends GetxController {
   }
 
   Future<void> toggleListening() async {
+    if (_speechPending || isClosed) return;
+    _speechPending = true;
     try {
       if (isListening.value) {
         await _speech.stop();
         isListening.value = false;
         return;
       }
+      final session = ++_speechSession;
+      // Initializing the platform recognizer may prompt for microphone access.
+      if (!sttAvailable.value) await _initSpeech();
+      if (isClosed || session != _speechSession) return;
       if (!sttAvailable.value) {
-        try {
-          final ok = await _speech.initialize();
-          sttAvailable.value = ok;
-        } catch (_) {
-          sttAvailable.value = false;
-        }
-        if (!sttAvailable.value) return;
+        showToast('Dictation unavailable',
+            'Check microphone access and speech recognition in device settings.',
+            tone: ToastTone.warning);
+        return;
       }
       await _speech.listen(
         onResult: (result) {
-          textController.text = result.recognizedWords;
-          inputText.value = result.recognizedWords;
+          if (isClosed || session != _speechSession) return;
+          final words = result.recognizedWords;
+          textController.value = TextEditingValue(
+            text: words,
+            selection: TextSelection.collapsed(offset: words.length),
+          );
+          inputText.value = words;
         },
-        listenFor: const Duration(seconds: 60),
-        pauseFor: const Duration(seconds: 4),
-        localeId: 'en_US',
+        listenOptions: stt.SpeechListenOptions(
+          listenFor: const Duration(seconds: 60),
+          pauseFor: const Duration(seconds: 4),
+        ),
       );
-      isListening.value = true;
     } catch (_) {
       isListening.value = false;
+      if (!isClosed) {
+        showToast('Dictation unavailable', 'Try again or type your message.',
+            tone: ToastTone.warning);
+      }
+    } finally {
+      _speechPending = false;
+    }
+  }
+
+  void cancelDictation() {
+    _speechSession++;
+    if (isListening.value || _speechPending) {
+      isListening.value = false;
+      if (sttAvailable.value) unawaited(_speech.cancel());
     }
   }
 
   @override
   void onClose() {
+    cancelDictation();
     _scrollTimer?.cancel();
     if (_scrollListenerAttached) {
       scrollController.removeListener(_handleUserScroll);
@@ -236,6 +264,7 @@ class ChatController extends GetxController {
   }
 
   void openChat(String sessionId) {
+    cancelDictation();
     stopGenerating();
     currentSessionId.value = sessionId;
     final session = sessions.firstWhereOrNull((s) => s.id == sessionId);
@@ -258,6 +287,7 @@ class ChatController extends GetxController {
     _hive.deleteSession(sessionId);
     sessions.removeWhere((s) => s.id == sessionId);
     if (currentSessionId.value == sessionId) {
+      cancelDictation();
       currentSessionId.value = '';
       currentWorkspaceId.value = null;
       messages.clear();
@@ -275,12 +305,14 @@ class ChatController extends GetxController {
       imageQuality: _visionImageJpegQuality,
     );
     if (file != null) {
+      final fileSize = await file.length();
+      if (!_checkMediaSize('image', fileSize)) return;
       selectedImagePath.value = file.path;
       selectedImageBase64.value = null;
       selectedFileName.value = file.name;
       selectedFilePath.value = file.path;
       selectedFileType.value = 'image';
-      selectedFileSize.value = await file.length();
+      selectedFileSize.value = fileSize;
       selectedFileContent.value = null;
       _checkVisionSupport();
     }
@@ -426,6 +458,8 @@ class ChatController extends GetxController {
       }
 
       if (fileType == 'image') {
+        final size = await _attachmentSize(file.size, file.path, file.bytes);
+        if (!_checkMediaSize(fileType, size)) return;
         final bytes = file.bytes ??
             (file.path != null ? await File(file.path!).readAsBytes() : null);
         if (bytes == null) return;
@@ -446,10 +480,16 @@ class ChatController extends GetxController {
         return;
       }
 
+      if (fileType == 'audio') {
+        final size = await _attachmentSize(file.size, file.path, file.bytes);
+        if (!_checkMediaSize(fileType, size)) return;
+        selectedFileSize.value = size;
+      }
+
       selectedFileName.value = file.name;
       selectedFilePath.value = file.path;
       selectedFileType.value = fileType;
-      selectedFileSize.value = file.size;
+      if (fileType != 'audio') selectedFileSize.value = file.size;
       selectedFileContent.value = null;
 
       selectedImagePath.value = null;
@@ -487,10 +527,41 @@ class ChatController extends GetxController {
     }
   }
 
+  Future<int> _attachmentSize(
+      int reportedSize, String? path, Uint8List? bytes) async {
+    if (reportedSize > 0) return reportedSize;
+    if (bytes != null) return bytes.length;
+    if (path == null || path.isEmpty) return 0;
+    try {
+      return await File(path).length();
+    } on FileSystemException {
+      return 0;
+    }
+  }
+
+  bool _checkMediaSize(String type, int size) {
+    final limit =
+        type == 'image' ? _maxImageAttachmentBytes : _maxAudioAttachmentBytes;
+    if (size <= limit) return true;
+    final limitMb = limit ~/ (1024 * 1024);
+    showToast(
+      'Media file too large',
+      'Choose a ${type == 'image' ? 'image' : 'audio'} file up to $limitMb MB.',
+      tone: ToastTone.warning,
+    );
+    return false;
+  }
+
   /// Trims extracted document text so it fits the model's context window.
   /// Cloud models get up to 12k chars; local models get roughly half their
   /// context (~4 chars per token), leaving room for history and the reply.
   String _fitToContext(String content) {
+    final limit = _contextCharLimit;
+    if (content.length <= limit) return content;
+    return '${content.substring(0, limit)}\n\n[File truncated to fit the model\'s context window]';
+  }
+
+  int get _contextCharLimit {
     var limit = 12000;
     final s = Get.find<SettingsController>();
     if (s.inferenceMode.value == 'system') {
@@ -506,8 +577,7 @@ class ChatController extends GetxController {
       // quanta_core läuft standardmäßig mit 2048 Kontext.
       limit = 6000;
     }
-    if (content.length <= limit) return content;
-    return '${content.substring(0, limit)}\n\n[File truncated to fit the model\'s context window]';
+    return limit;
   }
 
   void clearFile() {
@@ -610,6 +680,20 @@ class ChatController extends GetxController {
     }
   }
 
+  Future<bool> _prepareCloudChat() async {
+    final cloud = Get.find<CloudService>();
+    if (!cloud.isConfigured) {
+      showToast('Cloud setup incomplete', 'Choose a provider and configure it in Models → Cloud.');
+      return false;
+    }
+    final session = currentSessionId.value;
+    final generation = _generationSerial;
+    return await cloud.requestAccess() &&
+        currentSessionId.value == session && generation == _generationSerial &&
+        Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
+        !isLoading.value && !isStreaming.value;
+  }
+
   Future<void> sendMessage() async {
     if (isLoading.value || isStreaming.value) return;
 
@@ -617,6 +701,8 @@ class ChatController extends GetxController {
     final hasAttachment =
         selectedImagePath.value != null || selectedFileName.value != null;
     if (text.isEmpty && !hasAttachment) return;
+    if (Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
+        !await _prepareCloudChat()) return;
     final fileName = selectedFileName.value;
     final fileContent = selectedFileContent.value;
     final filePath = selectedFilePath.value;
@@ -630,6 +716,7 @@ class ChatController extends GetxController {
         ? '$visibleText\n\nAttached file: $fileName\n```text\n$fileContent\n```'
         : visibleText;
 
+    cancelDictation();
     // Create a session if none selected
     if (currentSessionId.value.isEmpty) {
       createNewChat();
@@ -722,11 +809,7 @@ class ChatController extends GetxController {
         }
       }
 
-      final inferenceMode = _hive.getSetting(
-            AppConstants.keyInferenceMode,
-            defaultValue: 'local',
-          ) ??
-          'local';
+      final inferenceMode = Get.find<SettingsController>().inferenceMode.value;
 
       String rawResponse;
 
@@ -1069,6 +1152,14 @@ class ChatController extends GetxController {
     // Nothing to regenerate when no answer followed the last prompt.
     if (!messages.skip(lastUser + 1).any((m) => m.role == 'assistant')) return;
 
+    if (textController.text.isNotEmpty || selectedFileName.value != null ||
+        selectedImagePath.value != null || selectedImageBase64.value != null) {
+      showToast('Unsent draft', 'Send or clear your draft before regenerating.');
+      return;
+    }
+    if (Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
+        !await _prepareCloudChat()) return;
+
     final userMsg = messages[lastUser];
     // Remove the prompt and every reply after it; sendMessage() re-adds the
     // prompt, so the model sees exactly the same history as before.
@@ -1286,7 +1377,15 @@ class ChatController extends GetxController {
     final workspace = activeWorkspace;
     if (workspace != null && Get.isRegistered<WorkspaceService>()) {
       workspaceBlock = _fitToContext(
-        Get.find<WorkspaceService>().contextBlock(workspace),
+        Get.find<WorkspaceService>().contextBlock(
+          workspace,
+          maxChars: _contextCharLimit,
+          // The previous question helps with follow-ups like "tell me more".
+          queries: [
+            for (final m in messages.reversed.where((m) => m.role == 'user').take(2))
+              m.content.split('\n\nAttached file: ').first,
+          ],
+        ),
       );
     }
 

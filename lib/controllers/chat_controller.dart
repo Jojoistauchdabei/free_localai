@@ -491,6 +491,12 @@ class ChatController extends GetxController {
   /// Cloud models get up to 12k chars; local models get roughly half their
   /// context (~4 chars per token), leaving room for history and the reply.
   String _fitToContext(String content) {
+    final limit = _contextCharLimit;
+    if (content.length <= limit) return content;
+    return '${content.substring(0, limit)}\n\n[File truncated to fit the model\'s context window]';
+  }
+
+  int get _contextCharLimit {
     var limit = 12000;
     final s = Get.find<SettingsController>();
     if (s.inferenceMode.value == 'system') {
@@ -506,8 +512,7 @@ class ChatController extends GetxController {
       // quanta_core läuft standardmäßig mit 2048 Kontext.
       limit = 6000;
     }
-    if (content.length <= limit) return content;
-    return '${content.substring(0, limit)}\n\n[File truncated to fit the model\'s context window]';
+    return limit;
   }
 
   void clearFile() {
@@ -1286,7 +1291,15 @@ class ChatController extends GetxController {
     final workspace = activeWorkspace;
     if (workspace != null && Get.isRegistered<WorkspaceService>()) {
       workspaceBlock = _fitToContext(
-        Get.find<WorkspaceService>().contextBlock(workspace),
+        Get.find<WorkspaceService>().contextBlock(
+          workspace,
+          maxChars: _contextCharLimit,
+          // The previous question helps with follow-ups like "tell me more".
+          queries: [
+            for (final m in messages.reversed.where((m) => m.role == 'user').take(2))
+              m.content.split('\n\nAttached file: ').first,
+          ],
+        ),
       );
     }
 

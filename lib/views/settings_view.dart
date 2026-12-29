@@ -22,6 +22,7 @@ import '../services/shizuku_service.dart';
 import '../models/agent_mesh_host.dart';
 import '../services/t3_agent_service.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
+import '../widgets/hardware_selector.dart';
 import 'cluster_view.dart';
 import 'resources_view.dart';
 import 'log_view.dart';
@@ -153,6 +154,15 @@ class SettingsView extends GetView<SettingsController> {
                     : 'GPU',
                 builder: (ctx) => _buildImageGenerationGroup(ctx),
               ),
+              if (HardwareSelector.isSupported)
+                _navRow(
+                  context,
+                  icon: Icons.developer_board_rounded,
+                  title: 'Hardware',
+                  value: HardwareSelector.summary(),
+                  builder: (ctx) => const HardwareSelector(),
+                  reactive: false,
+                ),
               if (Get.isRegistered<ClusterService>())
                 AppRow(
                   icon: Icons.hub_outlined,

@@ -313,9 +313,9 @@ def finished(messages):
 
 
 def check_repeat(delta, calls):
-    """Small models can walk in circles. Commands may run twice."""
+    """Small models can walk in circles. Only commands may run twice."""
     news = [c for c in delta.get('tool_calls', []) if calls.get(key := same_call(c['function']), 0)
-            < (1 if key[0] in READ_ONLY else 2)]
+            < (2 if key[0] in COMMANDS else 1)]
     if 'tool_calls' in delta and not news:
         raise Repeated(delta['tool_calls'][0]['function'])
 
@@ -356,6 +356,31 @@ def ended(messages, text=''):
              f'Commands run in this turn: {len(commands)}' + (f', last: {commands[-1]}' if commands else '') + '.']
     said = [text.strip()] if text.strip() and (files or commands) else []
     return '\n\n'.join(said + ['\n'.join(facts)])
+
+
+# "I will write it now." as the last sentence of a reply that calls nothing.
+PROMISE = re.compile(r"\b(ich (werde|schreibe|erstelle|lege|rufe|führe|prüfe|korrigiere|lese|beginne|ändere)\b"
+                     r"|(jetzt|zuerst|nun|danach|anschließend|als nächstes) (werde|schreibe|erstelle|lege|rufe|führe|"
+                     r"prüfe|korrigiere|lese|beginne|ändere) ich\b|i'll\b|i will\b|let me\b|i am going to\b)", re.I)
+FILE_NAME = re.compile(r'[\w/-]+\.[A-Za-z]{1,5}\b')
+
+
+def promised(text):
+    last = re.split(r'(?<=[.!:])\s+', text.strip())[-1]
+    return '```' not in last and not last.endswith('?') and bool(PROMISE.search(last))
+
+
+def only_shown(messages, schemas, text):
+    """The asked-for file if the reply just shows its text and nothing was written."""
+    files, commands = record(messages)
+    if 'write' not in schemas or files or commands:
+        return None
+    shown = max(re.findall(r'```[^\n]*\n(.*?)(?:```|\Z)', text, re.S), key=len, default='')
+    asked = next((m['content'] for m in reversed(messages) if m['role'] == 'user'), '')
+    if isinstance(asked, list):
+        asked = ' '.join(part.get('text', '') for part in asked)
+    names = FILE_NAME.findall(asked)
+    return names[0] if names and len(shown) > 400 else None
 
 
 def way_out(messages, calls, fn, attempt):
@@ -470,7 +495,8 @@ async def complete(body, msgs, schemas, choice, limit):
         start = len(msgs)
         note_cache(msgs)
         calls = finished(body['messages'])
-        closing = False
+        closing = reminded = False
+        shown = None
         for attempt in range(ATTEMPTS + 1):
             text, failure = await ask(session, msgs, limit)
             if failure is not None:
@@ -478,6 +504,28 @@ async def complete(body, msgs, schemas, choice, limit):
             try:
                 delta = result(text, schemas, choice)
                 check_repeat(delta, calls)
+                if schemas and not closing and not reminded and 'tool_calls' not in delta and promised(text):
+                    reminded = True
+                    print('reply announced a step without a call', flush=True)
+                    shown = text
+                    msgs = msgs + [
+                        {'role': 'assistant', 'content': text},
+                        {'role': 'user', 'content': '[You announced a step but called no tool, so nothing happened. '
+                                                    'Call the tool for it now. If the task is already done, '
+                                                    'answer in one sentence.]'}]
+                    continue
+                if not closing and not reminded and 'tool_calls' not in delta and (
+                        name := only_shown(body['messages'], schemas, text)):
+                    # Asked once. If it was meant as an answer, it may stay one.
+                    reminded = True
+                    print('reply showed a file instead of writing it', flush=True)
+                    msgs = msgs + [
+                        {'role': 'assistant', 'content': text},
+                        {'role': 'user', 'content': f'[{name} was only shown in the chat, no file was written. If '
+                                                    'the task asks for the file, write it now with the write '
+                                                    'tool. If not, answer in one sentence.]'}]
+                    shown = text
+                    continue
             except ValueError as e:
                 why = f'repeated {e.args[0]["name"]} call' if isinstance(e, Repeated) else str(e)[:200]
                 print(f'invalid model output {attempt + 1}: {why}', flush=True)
@@ -498,13 +546,15 @@ async def complete(body, msgs, schemas, choice, limit):
                 continue
             if closing and 'tool_calls' not in delta:
                 return reply(body, {'content': ended(body['messages'], text)})
+            if shown and 'tool_calls' not in delta:
+                delta = {'content': shown}  # It was meant as an answer after all.
             said = msgs[start:] + [{'role': 'assistant', 'content': text}]
             if 'tool_calls' in delta:
                 calls = [(c['function']['name'], json.loads(c['function']['arguments']))
                          for c in delta['tool_calls']]
                 remember(delta['tool_calls'][0]['id'], said + [{'content': '', 'calls': calls}])
             elif len(said) > 1:
-                remember(digest(msgs[:start], text), said)
+                remember(digest(msgs[:start], delta['content']), said)
             return reply(body, delta)
     return invalid_output()
 

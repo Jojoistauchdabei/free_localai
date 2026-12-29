@@ -198,6 +198,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.body['messages'].append(dict(role='user', content='read it again'))
         self.assertIn('tool_calls', await self.send())
 
+    async def test_announced_step_is_done(self):
+        turn = self.answer['choices'][0]['message']
+        turn['content'] = ['Zuerst schreibe ich die Datei.', self.call]
+        self.assertIn('tool_calls', await self.send())
+        self.assertIn('announced', self.requests[1]['messages'][-1]['content'])
+        for text, want in (("I'll read the file now.", True), ('Ich werde jetzt den Test ausführen:', True),
+                           ('Ich habe die Datei geschrieben.', False), ('Der Test ist grün.', False),
+                           ('Ich werde sie nur ändern, wenn du willst. Soll ich?', False)):
+            self.assertEqual(adapter.promised(text), want, text)
+
     def test_closing_words_name_what_really_happened(self):
         calls = [dict(function=dict(name=n, arguments=json.dumps(a))) for n, a in (
             ('write', {'filePath': '/a.py'}), ('shell', {'command': 'python3 a.py'}), ('read', {'filePath': '/b'}))]
@@ -317,6 +327,28 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.answer = 'card'
             with patch.object(adapter, 'CARD_PATIENCE', .05):
                 self.assertIn('0.2 of 8.0 GB', await self.send(503))
+
+    async def test_file_shown_in_chat_is_written(self):
+        self.body['tools'].append(dict(type='function', function=dict(name='write', parameters={
+            'type': 'object', 'required': ['filePath', 'content'], 'properties': {
+                'filePath': {'type': 'string'}, 'content': {'type': 'string'}}})))
+        page = 'Here:\n```html\n' + '<p>x</p>\n' * 60 + '```'
+        write = '[[lmx:call]]' + json.dumps({'text': '', 'calls': [
+            {'name': 'write', 'args': {'path': '/a.html', 'content': '<p>'}}]})
+        turn = self.answer['choices'][0]['message']
+        self.body['messages'] = [dict(role='user', content='Create a.html')]
+        turn['content'] = [page, write]
+        self.assertIn('tool_calls', await self.send())
+        self.assertIn('a.html was only shown', self.requests[1]['messages'][-1]['content'])
+        # The model says it was meant as an answer: the client gets that answer.
+        turn['content'] = [page, 'It is only an example.']
+        self.assertEqual(json.loads(await self.send())['choices'][0]['message']['content'], page)
+        # No file asked for: nothing to remind of.
+        self.body['messages'] = [dict(role='user', content='Show me a paragraph')]
+        self.requests.clear()
+        turn['content'] = page
+        await self.send()
+        self.assertEqual(len(self.requests), 1)
 
     async def test_waits_for_a_busy_model(self):
         ok, self.answer = self.answer, 429

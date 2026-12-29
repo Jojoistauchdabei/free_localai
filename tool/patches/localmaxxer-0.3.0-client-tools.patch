@@ -1,3 +1,43 @@
+--- a/src/deepseek/grammar.rs
++++ b/src/deepseek/grammar.rs
+@@ -126,6 +126,11 @@
+     }
+ 
+     pub fn bars(&self, b: u8) -> bool {
++        // A quote left open in a selector would hide its brace, and every
++        // semicolon of the rule would then be barred as part of the selector.
++        if self.quote != 0 && !self.note && !self.value && !self.inside() && !self.at_rule {
++            return matches!(b, b']' | b'{' | b'}' | b'\n');
++        }
+         if self.note || self.quote != 0 || self.link {
+             return false;
+         }
+@@ -610,3 +615,25 @@
+         self.sign = b;
+     }
+ }
++
++#[cfg(test)]
++mod quote_tests {
++    use super::Sheet;
++
++    fn after(text: &str) -> Sheet {
++        let mut s = Sheet::default();
++        text.bytes().for_each(|b| s.byte(b));
++        s
++    }
++
++    #[test]
++    fn a_selector_closes_its_quote_before_its_brace() {
++        // What went wrong: with the brace hidden, the semicolon was barred.
++        assert!(after("input[type=\"checkbox] {\n  width: 1rem").bars(b';'));
++        let open = after("input[type=\"checkbox");
++        assert!(open.bars(b']') && open.bars(b'{') && !open.bars(b'"'));
++        assert!(!after("input[type=\"checkbox\"").bars(b']'));
++        assert!(!after("input[type=\"checkbox\"] {\n  width: 1rem").bars(b';'));
++        assert!(!after("a::after {\n  content: \"").bars(b']'));
++    }
++}
 --- a/src/deepseek/mod.rs
 +++ b/src/deepseek/mod.rs
 @@ -259,7 +259,7 @@
@@ -53,7 +93,7 @@
                      leads.extend(out.lead());
                      out = fresh();
                      redo(id);
-@@ -2255,6 +2258,103 @@
+@@ -2255,6 +2258,152 @@
      ipc::log("info", format!("moved {total} experts to match earlier answers in {:.1}s", t0.elapsed().as_secs_f64()));
  }
  
@@ -135,6 +175,54 @@
 +    })
 +}
 +
++/// The text an edit means, if only line breaks or spaces before them differ
++/// from the one place in the file. Indentation has to match.
++fn true_old(args: &[(String, String)]) -> Option<String> {
++    let arg = |k: &str| args.iter().find(|a| a.0 == k).map(|a| a.1.as_str());
++    let (path, old) = (std::path::Path::new(arg("path")?.trim()), arg("old")?);
++    if !path.is_absolute() || old.trim().len() < 20 || std::fs::metadata(path).ok()?.len() > 1 << 20 {
++        return None;
++    }
++    let file = std::fs::read_to_string(path).ok()?;
++    if file.contains(old) {
++        return None;
++    }
++    meant(&file, old)
++}
++
++fn meant(file: &str, old: &str) -> Option<String> {
++    // The text without line breaks, and where each kept byte came from.
++    let flat = |s: &str| {
++        let (mut text, mut at) = (Vec::new(), Vec::new());
++        let mut from = 0;
++        for line in s.split_inclusive('\n') {
++            let kept = line.trim_end();
++            text.extend_from_slice(kept.as_bytes());
++            at.extend(from..from + kept.len());
++            from += line.len();
++        }
++        (text, at)
++    };
++    let ((text, at), (want, _)) = (flat(file), flat(old));
++    let mut found = text.windows(want.len()).enumerate().filter(|w| w.1 == want).map(|w| w.0);
++    let (first, None) = (found.next()?, found.next()) else { return None };
++    file.get(at[first]..at[first + want.len() - 1] + 1).map(str::to_string)
++}
++
++#[cfg(test)]
++mod client_tests {
++    use super::meant;
++
++    #[test]
++    fn an_edit_may_miss_line_breaks_but_not_indentation() {
++        let file = "def a():\n    x = 1  \n    return x\n\ndef b():\n    return 2\n";
++        assert_eq!(meant(file, "x = 1    return x").as_deref(), Some("x = 1  \n    return x"));
++        assert_eq!(meant(file, "x = 1\n\n    return x\n").as_deref(), Some("x = 1  \n    return x"));
++        assert_eq!(meant(file, "x = 1\nreturn x"), None);
++        assert_eq!(meant(file, "    return"), None);
++    }
++}
++
 +/// The reply as the client gets it, or None if plain text already says it all.
 +fn client_reply(t: &Turn, most: usize) -> Option<String> {
 +    if t.cancelled {
@@ -148,7 +236,8 @@
 +    }
 +    let calls = t.calls.iter().map(|c| {
 +        let mut args = Json::obj();
-+        c.args.iter().for_each(|(k, v)| args.push(k, v.as_str()));
++        let old = if c.name == "edit" { true_old(&c.args) } else { None };
++        c.args.iter().for_each(|(k, v)| args.push(k, old.as_deref().filter(|_| k == "old").unwrap_or(v)));
 +        Json::obj().set("name", c.name.as_str()).set("args", args)
 +    });
 +    Some(format!("{CLIENT_CALL}{}", Json::obj().set("text", t.text.as_str()).set("calls", Json::Arr(calls.collect())).to_string()))
@@ -157,7 +246,7 @@
  pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
      let _perf = crate::os::perf_hold();
      let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
-@@ -2264,7 +2364,20 @@
+@@ -2264,7 +2413,20 @@
      if engine.deep.is_none() {
          messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
      }
@@ -179,7 +268,7 @@
          Ok(ids) => ids,
          Err(e) => {
              ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
-@@ -2286,6 +2399,9 @@
+@@ -2286,6 +2448,9 @@
      }
      match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
          Ok(t) => {

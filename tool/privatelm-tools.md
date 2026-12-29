@@ -36,6 +36,11 @@ with the words of an earlier step, the usual start of such a circle.
 A file that was just written whole has to be edited before the model may
 write it whole again.
 
+If a reply only announces a step, or shows the asked-for file in the chat
+instead of writing it, the model is reminded once. An edit whose old text
+misses only line breaks of the one matching place in the file is completed by
+the engine. Indentation has to match, so nothing is guessed.
+
 ## Sharing the graphics card
 
 If another program fills the graphics memory, the driver may reset the card

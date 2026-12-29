@@ -41,8 +41,11 @@ compile_slice() {
   ar rcs "$work/$sub/libquanta_core.a" "$work/$sub/quanta_c_api.o"
 }
 
-compile_slice iphoneos "-miphoneos-version-min=16.0" iphoneos
-compile_slice iphonesimulator "-mios-simulator-version-min=16.0" iphonesimulator
+# Each slice is one single-threaded compile, so run them side by side.
+compile_slice iphoneos "-miphoneos-version-min=16.0" iphoneos & device_pid=$!
+compile_slice iphonesimulator "-mios-simulator-version-min=16.0" iphonesimulator & sim_pid=$!
+wait "$device_pid"
+wait "$sim_pid"
 
 echo "[tarkh/apple] Packaging QuantaCore.xcframework…"
 mkdir -p "$out"

@@ -135,6 +135,8 @@ jobs:
 
   ios:
     name: iOS (unsigned IPA)
+    env:
+      TARKH_COMMIT: da22d06d52ca565d2516dbdec007c58e049e956a   # match release.yml
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -148,16 +150,37 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      # Both engines are prebuilt from pinned sources, so an exact match on source,
+      # build script and Xcode version gives the same library. No restore-keys:
+      # a near match must never be shipped.
+      - name: Resolve toolchain and engine versions
+        id: engines
+        run: |
+          echo "xcode=$(xcodebuild -version | tr -s ' \n' '-')" >> "$GITHUB_OUTPUT"
+      - name: Cache Tarkh engine
+        id: tarkh
+        uses: actions/cache@v5
+        with:
+          path: local_plugins/tarkh_flutter_apple/ios/Frameworks
+          key: tarkh-ios-${{ env.TARKH_COMMIT }}-${{ steps.engines.outputs.xcode }}-${{ hashFiles('tool/build_tarkh_apple.sh') }}
+      - name: Cache iOS llama.cpp
+        id: llama
+        uses: actions/cache@v5
+        with:
+          path: local_plugins/llama_flutter_android/ios/llama_ios
+          key: llama-ios-${{ steps.engines.outputs.xcode }}-${{ hashFiles('local_plugins/llama_flutter_android/scripts/build_llama_ios.sh', 'local_plugins/llama_flutter_android/android/src/main/cpp/llama.cpp/**') }}
       - name: Build Tarkh engine for iOS
+        if: steps.tarkh.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/tarkh" && cd "$RUNNER_TEMP/tarkh"
           git init -q
           git remote add origin https://github.com/RubenTorney/tarkh
-          git fetch -q --depth 1 origin da22d06d52ca565d2516dbdec007c58e049e956a
+          git fetch -q --depth 1 origin "$TARKH_COMMIT"
           git checkout -q FETCH_HEAD
           TARKH_REPO="$RUNNER_TEMP/tarkh" bash "$GITHUB_WORKSPACE/tool/build_tarkh_apple.sh"
       - name: Build vendored llama.cpp for iOS
+        if: steps.llama.outputs.cache-hit != 'true'
         run: |
           command -v cmake >/dev/null || brew install cmake
           command -v ninja >/dev/null || brew install ninja

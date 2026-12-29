@@ -367,7 +367,8 @@ async def chat(req):
                 'Local request deadline exceeded (queue, prefill and generation). '
                 'Reduce prompt or output size.'}}, status=504)
         except ClientError:
-            return web.json_response({'error': {'message': 'Local API unavailable'}}, status=502)
+            return web.json_response({'error': {'message':
+                'PrivateLM does not answer. Check that it runs and DeepSeek is loaded.'}}, status=502)
 
     if not body.get('stream'):
         return await bounded()

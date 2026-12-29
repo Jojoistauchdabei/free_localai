@@ -146,11 +146,14 @@ Future<String> downloadModel({
     );
 
     if (response.statusCode == 416) {
+      if (existing == 0) {
+        throw Exception("The server rejected the model download. Check the URL.");
+      }
       // Our partial file doesn't match the remote one (it changed, or we
       // already have every byte). Start over rather than guess.
       await partial.delete();
       _cancelTokens.remove(filename);
-      return downloadModel(
+      return await downloadModel(
         url: url,
         savePath: savePath,
         authToken: authToken,

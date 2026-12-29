@@ -1,3 +1,27 @@
+--- a/src/deepseek/mod.rs
++++ b/src/deepseek/mod.rs
+@@ -259,7 +259,7 @@
+             } else {
+                 left.min(NG)
+             };
+-            if want && !marked && left <= tail + 2 * NG && at > MARK_AFTER {
++            if want && !marked && left <= tail + 2 * NG && (at > MARK_AFTER || self.unmarked() >= WORTH) {
+                 marked = true;
+                 self.mark(false)?;
+             }
+@@ -329,6 +329,12 @@
+         Ok(())
+     }
+ 
++    /// How much would have to be read again to come back to this place.
++    fn unmarked(&self) -> usize {
++        let v = &self.live;
++        v.pos - self.marks.iter().map(|m| &m.snap.toks).filter(|t| v.toks.starts_with(t)).map(|t| t.len()).max().unwrap_or(0).min(v.pos)
++    }
++
+     pub fn mark(&mut self, base: bool) -> Result<(), String> {
+         self.put(base, base)
+     }
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
 @@ -716,14 +716,16 @@
@@ -29,7 +53,7 @@
                      leads.extend(out.lead());
                      out = fresh();
                      redo(id);
-@@ -2255,6 +2258,68 @@
+@@ -2255,6 +2258,84 @@
      ipc::log("info", format!("moved {total} experts to match earlier answers in {:.1}s", t0.elapsed().as_secs_f64()));
  }
  
@@ -67,6 +91,22 @@
 +    Some(tools)
 +}
 +
++/// Files that were last changed by writing them whole. The next change should
++/// be an edit. After one, even a failed one, writing them again is fine.
++fn just_written(messages: &[ChatMessage]) -> Vec<std::path::PathBuf> {
++    let mut made: Vec<std::path::PathBuf> = Vec::new();
++    for c in messages.iter().flat_map(|m| &m.tool_calls) {
++        let Some(p) = c.args.iter().find(|a| a.0 == "path").map(|a| std::path::PathBuf::from(a.1.trim())) else { continue };
++        if matches!(c.name.as_str(), "write" | "edit") {
++            made.retain(|m| *m != p);
++        }
++        if c.name == "write" {
++            made.push(p);
++        }
++    }
++    made
++}
++
 +/// Whether a reply starts word for word like an earlier one.
 +fn parrots(text: &str, told: &[String]) -> bool {
 +    let text = text.trim();
@@ -98,7 +138,7 @@
  pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
      let _perf = crate::os::perf_hold();
      let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
-@@ -2264,7 +2329,15 @@
+@@ -2264,7 +2345,16 @@
      if engine.deep.is_none() {
          messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
      }
@@ -110,12 +150,13 @@
 +        params.form = Some(Arc::new(crate::form::Form::new(t)));
 +        // Absolute paths only: lets the engine compare an edit with the file.
 +        params.place = Some(std::path::PathBuf::from("/"));
++        params.made = Some(just_written(&messages));
 +    }
 +    let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, client.as_deref()) {
          Ok(ids) => ids,
          Err(e) => {
              ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
-@@ -2286,6 +2359,9 @@
+@@ -2286,6 +2376,9 @@
      }
      match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
          Ok(t) => {

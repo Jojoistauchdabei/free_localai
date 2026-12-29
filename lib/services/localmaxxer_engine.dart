@@ -114,6 +114,10 @@ class LocalMaxxerEngine {
     return best;
   }
 
+  /// Loading reports no progress and takes minutes when other programs keep
+  /// the drive busy (164 s measured, 26 s when idle).
+  static const loadLimit = Duration(minutes: 10);
+
   static Future<LocalMaxxerEngine?> open(
       String path, String? shard, int context) async {
     final root = Platform.environment['PLM_LMX_ROOT'];
@@ -163,9 +167,10 @@ class LocalMaxxerEngine {
     try {
       await engine
           ._request('load', {}, null)
-          .timeout(const Duration(minutes: 3));
+          .timeout(loadLimit);
       return engine;
     } catch (e) {
+      print('[LocalMaxxer] load failed: $e');
       await engine.close();
       if (deep && e is StateError && isVramRefusal(e.message)) {
         throw Exception(vramMessage(await readVram()));

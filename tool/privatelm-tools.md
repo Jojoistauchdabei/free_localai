@@ -31,6 +31,8 @@ changed, or runs a command a third time with the same result) is reminded
 of the task. If that does not help, it is asked to sum up what is done and
 what is missing, and the turn ends. The engine also refuses to open a reply
 with the words of an earlier step, the usual start of such a circle.
+A file that was just written whole has to be edited before the model may
+write it whole again.
 
 ## Agent setup
 

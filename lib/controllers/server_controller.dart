@@ -81,11 +81,25 @@ class ServerController extends GetxController {
   String get apiModelId => hasLocalModel ? inference.loadedModelName.value
       : hasSystemModel ? 'system-ai' : 'MODEL_ID';
 
-  Future<void> toggleServer(bool enabled) async {
-    if (enabled) {
-      await startServer();
-    } else {
+  bool _confirmingStop = false;
+
+  /// Stopping cuts off every open request. While requests are running,
+  /// [confirmStop] is asked first with their number.
+  Future<void> toggleServer(
+    bool enabled, {
+    Future<bool> Function(int activeRequests)? confirmStop,
+  }) async {
+    if (enabled) return startServer();
+    if (_confirmingStop) return;
+    _confirmingStop = true;
+    try {
+      final active = _server.activeRequests;
+      if (active > 0 && confirmStop != null && !await confirmStop(active)) {
+        return;
+      }
       await stopServer();
+    } finally {
+      _confirmingStop = false;
     }
   }
 

@@ -237,7 +237,9 @@ class SettingsView extends GetView<SettingsController> {
       icon: icon,
       title: title,
       trailing: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 140),
+        // On narrow screens the title needs the room more than the value.
+        constraints: BoxConstraints(
+            maxWidth: MediaQuery.sizeOf(context).width < 360 ? 96 : 140),
         child: Text(value,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -712,12 +714,14 @@ class SettingsView extends GetView<SettingsController> {
       Widget kv(String k, String v, {Color? color}) => Padding(
             padding: const EdgeInsets.symmetric(vertical: 5),
             child: Row(children: [
-              Text(k, style: t.caption.copyWith(fontSize: 14)),
+              Expanded(
+                  flex: 3,
+                  child: Text(k, style: t.caption.copyWith(fontSize: 14))),
               const SizedBox(width: 12),
               Expanded(
+                flex: 2,
                 child: Text(v,
                     textAlign: TextAlign.right,
-                    overflow: TextOverflow.ellipsis,
                     style: t.body.copyWith(
                         fontSize: 14,
                         color: color ?? t.text,

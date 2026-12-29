@@ -120,7 +120,7 @@ class _ClusterViewState extends State<ClusterView> {
             // mesh being on or off.
             if (cluster.localGpuDevices.isNotEmpty ||
                 cluster.localCpuDevice.value != null) ...[
-              SectionHeader('Dieser PC · Geräte (eigene Worker)'),
+              const SectionHeader('This PC · devices (separate workers)'),
               _thisPcDevicesCard(context),
               const SizedBox(height: 16),
             ],
@@ -737,21 +737,20 @@ class _ClusterViewState extends State<ClusterView> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            'Jedes Gerät zählt als eigener Worker: dedizierte GPU, zweite '
-            'GPU, integrierte Grafik und CPU werden getrennt geführt. '
-            'Aktiviere mehrere Geräte, um ein Modell auf alle zu verteilen.',
+            'Each device counts as its own worker: dedicated GPU, second GPU, '
+            'integrated graphics and CPU are listed separately. Turn on '
+            'several devices to spread a model across all of them.',
             style: t.caption,
           ),
           const SizedBox(height: 8),
-          Row(children: [
+          Wrap(spacing: 8, runSpacing: 8, children: [
             PillButton(
-              label: 'Nur schnellste',
+              label: 'Fastest only',
               icon: Icons.speed_rounded,
               onPressed: cluster.autoSelectLocalGpus,
             ),
-            const SizedBox(width: 8),
             PillButton(
-              label: 'Alle',
+              label: 'All',
               icon: Icons.select_all_rounded,
               onPressed: cluster.selectAllLocalGpus,
             ),
@@ -767,19 +766,19 @@ class _ClusterViewState extends State<ClusterView> {
                   ? Icons.developer_board_rounded
                   : Icons.videogame_asset_rounded),
               title: Text(gpu.isIntegrated
-                  ? '${gpu.name} · integrierte Grafik'
+                  ? '${gpu.name} · integrated graphics'
                   : gpu.name),
               subtitle: Text(
                 [
                   '${_gb(gpu.freeMemoryBytes / (1024 * 1024))} frei von '
                   '${_gb(gpu.totalMemoryBytes / (1024 * 1024))}'
-                  ' · ${gpu.totalMemoryBytes > 0 ? ((1 - gpu.freeMemoryBytes / gpu.totalMemoryBytes) * 100).round() : 0}% belegt',
+                  ' · ${gpu.totalMemoryBytes > 0 ? ((1 - gpu.freeMemoryBytes / gpu.totalMemoryBytes) * 100).round() : 0}% used',
                   if (gpu.memorySpeedGbps > 0)
                     '${gpu.memorySpeedGbps.toStringAsFixed(1)} GB/s',
                   if (gpu.memoryCheckSpeedGbps > 0)
                     'Check ${gpu.memoryCheckSpeedGbps.toStringAsFixed(1)} GB/s',
-                  if (gpu.memoryError) 'Speicherfehler',
-                  if (gpu.isIntegrated) 'nutzt System-RAM',
+                  if (gpu.memoryError) 'memory error',
+                  if (gpu.isIntegrated) 'uses system RAM',
                 ].join(' · '),
               ),
             ),
@@ -791,16 +790,16 @@ class _ClusterViewState extends State<ClusterView> {
               title: Text('CPU · ${cluster.localCpuDevice.value!.name}'),
               subtitle: Text(
                 [
-                  'System-RAM gesamt: '
+                  'Total system RAM: '
                       '${_gb(cluster.localCpuDevice.value!.totalMemoryBytes / (1024 * 1024))}',
                   if (cluster.localCpuDevice.value!.integratedGpuMemoryBytes >
                       0)
-                    'davon integrierte Grafik: '
-                        '${_gb(cluster.localCpuDevice.value!.integratedGpuMemoryBytes / (1024 * 1024))} (abgezogen)',
-                  '${_gb(cluster.localCpuDevice.value!.usableMemoryBytes / (1024 * 1024))} für die CPU frei'
+                    'integrated graphics: '
+                        '${_gb(cluster.localCpuDevice.value!.integratedGpuMemoryBytes / (1024 * 1024))} (deducted)',
+                  '${_gb(cluster.localCpuDevice.value!.usableMemoryBytes / (1024 * 1024))} free for the CPU'
                       ' · '
-                      '${cluster.localCpuDevice.value!.effectiveCores} von '
-                      '${cluster.localCpuDevice.value!.logicalCores} Kernen'
+                      '${cluster.localCpuDevice.value!.effectiveCores} of '
+                      '${cluster.localCpuDevice.value!.logicalCores} cores'
                       ' · '
                       '${cluster.localCpuDevice.value!.computeTops.toStringAsFixed(3)} TOPS',
                 ].join('\n'),
@@ -810,7 +809,7 @@ class _ClusterViewState extends State<ClusterView> {
               SizedBox(
                 width: 110,
                 child: Text(
-                  'CPU-Kerne: '
+                  'CPU cores: '
                       '${cluster.localCpuDevice.value!.effectiveCores} / '
                       '${cluster.localCpuDevice.value!.logicalCores}',
                   style: t.caption,
@@ -827,7 +826,7 @@ class _ClusterViewState extends State<ClusterView> {
                       ? cluster.localCpuDevice.value!.logicalCores - 1
                       : null,
                   label:
-                      '${cluster.localCpuDevice.value!.effectiveCores} Kerne',
+                      '${cluster.localCpuDevice.value!.effectiveCores} cores',
                   onChanged: (value) =>
                       cluster.setCpuThreads(value.round(), manual: true),
                 ),

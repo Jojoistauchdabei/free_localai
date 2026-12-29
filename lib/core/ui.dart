@@ -636,12 +636,16 @@ class AppSegmented<T> extends StatelessWidget {
                     onChanged(items[i].$1);
                   },
                   child: Center(
-                    child: Text(items[i].$2,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(items[i].$2,
+                        maxLines: 1,
                         style: GoogleFonts.inter(
                             fontSize: 14,
                             fontWeight:
                                 i == index ? FontWeight.w600 : FontWeight.w500,
                             color: i == index ? t.text : t.muted)),
+                    ),
                   ),
                 ),
               ),

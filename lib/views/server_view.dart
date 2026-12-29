@@ -251,7 +251,18 @@ class _StatusHero extends StatelessWidget {
             child: TonalButton.destructive(context, label: 'Stop server',
                 onTap: () {
               Haptics.mediumImpact();
-              controller.toggleServer(false);
+              controller.toggleServer(false,
+                  confirmStop: (active) async =>
+                      context.mounted &&
+                      await confirmSheet(
+                        context,
+                        title: 'Requests are still running',
+                        message: 'Stopping the server cuts off $active running '
+                            'request${active == 1 ? '' : 's'}. '
+                            'Cancel to let them finish.',
+                        confirmLabel: 'Stop anyway',
+                        destructive: true,
+                      ));
             }),
           )
         else if (!controller.canServe && !isStarting)

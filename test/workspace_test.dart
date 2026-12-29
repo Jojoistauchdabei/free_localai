@@ -121,5 +121,38 @@ void main() {
       expect(block.length, lessThan(1400));
       expect(block, contains('[Workspace context truncated]'));
     });
+
+    test('sends matching passages when the files exceed the budget', () async {
+      Get.put(await HiveService().init());
+      final service = Get.put(WorkspaceService());
+      final filler = List.generate(200, (i) => 'Filler paragraph $i.').join('\n\n');
+      final ws = Workspace(id: 'w', name: 'Big', files: [
+        WorkspaceFile.create(
+            name: 'filler.txt', extension: 'txt', size: 1, content: filler),
+        WorkspaceFile.create(
+            name: 'manual.txt',
+            extension: 'txt',
+            size: 1,
+            content: '$filler\n\nThe warranty lasts two years.'),
+      ]);
+
+      final block = service.contextBlock(ws,
+          maxChars: 1000, queries: ['How long is the warranty?']);
+      expect(block, contains('The warranty lasts two years.'));
+      expect(block, contains('### manual.txt ('));
+      expect(block.length, lessThanOrEqualTo(1000));
+
+      // A follow-up without a match falls back to the previous question.
+      expect(
+          service.contextBlock(ws,
+              maxChars: 1000, queries: ['xyzzy', 'warranty']),
+          contains('The warranty lasts two years.'));
+      // Without any match the files are sent from the start.
+      expect(service.contextBlock(ws, maxChars: 1000, queries: ['xyzzy']),
+          contains('[Workspace context truncated]'));
+      // Files that fit are sent in full.
+      expect(service.contextBlock(ws, maxChars: 100000, queries: ['warranty']),
+          contains('Filler paragraph 199.'));
+    });
   });
 }

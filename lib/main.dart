@@ -20,6 +20,7 @@ import 'core/routes.dart';
 import 'services/hive_service.dart';
 import 'services/inference_service.dart';
 import 'services/cluster_service.dart';
+import 'services/comfy/comfy_studio_service.dart';
 import 'services/mesh_service.dart';
 import 'services/agent_mesh_service.dart';
 import 'services/cloud_service.dart';
@@ -182,6 +183,9 @@ void main() {
     if (!kIsWeb && Platform.isLinux) {
       AppLifecycleListener(onExitRequested: () async {
         await tarkh.stop();
+        if (Get.isRegistered<ComfyStudioService>()) {
+          await Get.find<ComfyStudioService>().stop();
+        }
         return ui.AppExitResponse.exit;
       });
     }

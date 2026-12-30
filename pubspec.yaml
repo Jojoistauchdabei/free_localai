@@ -97,3 +97,4 @@ flutter:
     - assets/webgpu_engine.html
     - assets/web_client.html
     - assets/icons/
+    - assets/comfy/

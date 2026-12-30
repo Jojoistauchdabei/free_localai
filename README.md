@@ -20,6 +20,7 @@ _Generated on pixel 6 with 20 step_
 - **Multimodal Chat** — Send text and images in conversations. Vision support works with both local models (Qwen2-VL) and cloud providers.
 - **Workspaces** — Bundle files (PDF, DOCX, text, code) and standing instructions once, then share them across every chat assigned to the workspace. Workspace context is fitted to the model's context window automatically.
 - **Interactive artifacts** — The agent can answer with a self-contained HTML/JS block that runs client-side right inside the chat: charts, diagrams, animations or small interactive widgets. Executed in a sandboxed iframe/WebView (web, Android, iOS, macOS, Windows); Linux opens the preview in the browser.
+- **Studio (Linux x64)** — Pictures and 3D objects from a prompt or photo. The app installs and runs its own ComfyUI, picks the PyTorch build for the graphics card, and can open the full ComfyUI interface. See [docs/STUDIO.md](docs/STUDIO.md).
 - **Persistent Sessions** — All chats and settings are stored locally via Hive. Nothing leaves your device unless you explicitly choose cloud mode.
 - **Background Services** — Firebase Cloud Messaging integration for push updates and background task handling.
 - **Smart Auto-Configuration** — On first launch, the app detects your device's RAM and recommends optimal context size and token limits automatically.

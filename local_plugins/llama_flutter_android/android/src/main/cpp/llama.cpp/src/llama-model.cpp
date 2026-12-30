@@ -2009,7 +2009,28 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // Reading every expert up front evicts the first ones before inference
+    // starts when the main shard alone exceeds physical memory.
+    bool prefetch = true;
+    if (arch == LLM_ARCH_DEEPSEEK41 && ml.use_mmap && !use_mlock && !ml.files.empty()) {
+        if (auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+            size_t available = 0, total = 0;
+            ggml_backend_dev_memory(cpu, &available, &total);
+            if (total && ml.files.front()->size() > total) {
+                LLAMA_LOG_INFO("%s: DeepSeek main shard exceeds RAM, paging weights on demand\n", __func__);
+                prefetch = false;
+            }
+        }
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (arch == LLM_ARCH_DEEPSEEK41 && ml.use_mmap && !use_mlock) {
+        // For a main shard larger than RAM, request only the routed experts.
+        // Set PLM_PREFETCH_EXPERTS=0 to disable or 1 to force on smaller shards.
+        const char * setting = getenv("PLM_PREFETCH_EXPERTS");
+        ml.prefetch_experts = setting ? strcmp(setting, "1") == 0 : !prefetch;
+    }
+#endif
+    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers

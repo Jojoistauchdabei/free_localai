@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/runtimes/engines/tarkh_engine.dart';
 
 void main() {
@@ -201,6 +202,59 @@ void main() {
     await completion.timeout(const Duration(seconds: 2));
     expect((await engine.getTraffic()).activeConnections, 0);
     expect(await engine.getCrashedHosts(), isEmpty);
+  });
+
+  test('chats overlap, wait for a busy server and stop one by one', () async {
+    var answering = 0;
+    var rejected = 0;
+    final release = Completer<void>();
+    final single = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => single.close(force: true));
+    single.listen((request) async {
+      final body = await utf8.decoder.bind(request).join();
+      final response = request.response;
+      if (body.contains('drei')) {
+        // Third chat: the server only takes two at a time.
+        if (answering > 0 && rejected++ == 0) {
+          response.statusCode = HttpStatus.tooManyRequests;
+          return response.close();
+        }
+      }
+      answering++;
+      response.bufferOutput = false;
+      response.headers.contentType = ContentType('text', 'event-stream');
+      void send(String text) => response.write('data: ${jsonEncode({
+                'choices': [
+                  {'delta': {'content': text}}
+                ]
+              })}\n\n');
+      send('Hallo');
+      if (!body.contains('drei')) await release.future;
+      send('!');
+      response.write('data: [DONE]\n\n');
+      await response.close();
+    });
+    final engine = TarkhEngine(baseUrl: 'http://127.0.0.1:${single.port}');
+    final first = <String>[], second = <String>[];
+    final stop = GenerationHandle();
+    final a = engine.chat(
+        prompt: 'eins', modelId: 'm', onToken: first.add, handle: stop);
+    final stopped = expectLater(a, throwsA(anything));
+    final b = engine.chat(prompt: 'zwei', modelId: 'm', onToken: second.add);
+    for (var i = 0; i < 100 && (first.isEmpty || second.isEmpty); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect([first, second], [
+      ['Hallo'],
+      ['Hallo'],
+    ]);
+    expect(await engine.chat(prompt: 'drei', modelId: 'm'), 'Hallo!');
+    expect(rejected, greaterThan(0));
+
+    stop.cancel();
+    await stopped;
+    release.complete();
+    expect(await b, 'Hallo!');
   });
 
   test(

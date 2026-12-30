@@ -19,8 +19,10 @@ import '../models/chat_message.dart';
 import '../models/chat_session.dart';
 import '../models/workspace.dart';
 import '../ffi/sd_ffi_bindings.dart';
+import '../services/generation_handle.dart';
 import '../services/hive_service.dart';
 import '../services/inference_service.dart';
+import '../services/mesh/chat_sync.dart';
 import '../services/mesh_service.dart';
 import '../services/cloud_service.dart';
 import '../services/agent_mesh_service.dart';
@@ -37,6 +39,8 @@ import '../utils/thought_parser.dart';
 
 const int _visionImageMaxSide = 768;
 const int _visionImageJpegQuality = 72;
+const int _maxImageAttachmentBytes = 20 * 1024 * 1024;
+const int _maxAudioAttachmentBytes = 25 * 1024 * 1024;
 
 Uint8List? _resizeVisionImageBytes(Map<String, dynamic> args) {
   final bytes = args['bytes'] as Uint8List;
@@ -60,6 +64,31 @@ Uint8List? _resizeVisionImageBytes(Map<String, dynamic> args) {
   );
 }
 
+/// One answer being generated. Every chat can have its own at the same time.
+class _ChatRun {
+  _ChatRun(this.sessionId);
+
+  final String sessionId;
+  final handle = GenerationHandle();
+  final text = StringBuffer();
+  bool streaming = false;
+  bool waiting = false;
+  String? attachmentType;
+
+  // Notifications this answer owns and has to clear when it is stopped.
+  bool imageNotification = false;
+  bool systemNotification = false;
+
+  int imageStep = 0;
+  int imageTotal = 0;
+  int imageEtaSecs = 0;
+  DateTime? imageStart;
+  bool imageDecoding = false;
+
+  double? get tokensPerSecond =>
+      handle.tokensPerSecond > 0 ? handle.tokensPerSecond : null;
+}
+
 class ChatController extends GetxController {
   final HiveService _hive = Get.find<HiveService>();
   final _uuid = const Uuid();
@@ -75,6 +104,19 @@ class ChatController extends GetxController {
     if (!Get.isRegistered<WorkspaceService>()) return null;
     return Get.find<WorkspaceService>().byId(currentWorkspaceId.value);
   }
+
+  // Answers in progress, by chat. The observables below always mirror the
+  // open chat; the others keep generating in the background.
+  final _runs = <String, _ChatRun>{};
+
+  /// Chats that are generating right now (shown in the chat list).
+  final generatingSessions = <String>{}.obs;
+
+  // These backends keep one shared conversation or render job, so chats take
+  // turns there instead of mixing their answers.
+  final _imageGate = GenerationGate();
+  final _t3Gate = GenerationGate();
+  final _agentMeshGate = GenerationGate();
 
   final isLoading = false.obs;
   final inputText = ''.obs;
@@ -94,6 +136,10 @@ class ChatController extends GetxController {
   // Real-time streaming state — the AI response as it's being generated
   final streamingResponse = ''.obs;
   final isStreaming = false.obs;
+  final streamingTokensPerSecond = 0.0.obs;
+
+  /// The open chat's answer waits until the model is free.
+  final isWaitingForModel = false.obs;
   final streamingAttachmentType = Rxn<String>();
 
   // Image generation progress (lightweight, replaces text-heavy updates)
@@ -116,8 +162,8 @@ class ChatController extends GetxController {
   Timer? _scrollTimer;
   bool _followStreaming = true;
   bool _scrollListenerAttached = false;
-  int _generationSerial = 0;
   bool _batchCancelled = false;
+  String? _batchSessionId;
 
   @override
   void onInit() {
@@ -129,6 +175,34 @@ class ChatController extends GetxController {
             defaultValue: false) ??
         false;
     loadSessions();
+    if (Get.isRegistered<MeshClusterService>()) {
+      Get.find<MeshClusterService>().onChatsSynced = _onChatsSynced;
+    }
+  }
+
+  /// Shows chats that arrived from (or were deleted on) another device.
+  void _onChatsSynced(ChatSyncResult result) {
+    for (final id in result.deleted) {
+      final run = _runs[id];
+      if (run != null) _stopRun(run, keepPartial: false);
+    }
+    loadSessions();
+    final open = currentSessionId.value;
+    if (result.deleted.contains(open)) {
+      currentSessionId.value = '';
+      currentWorkspaceId.value = null;
+      messages.clear();
+      _syncOpenRun();
+    } else if (result.changed.contains(open)) {
+      _loadMessages(open);
+      _scrollToBottom();
+    }
+  }
+
+  void _loadMessages(String sessionId) {
+    final raw = _hive.getMessagesForChat(sessionId);
+    messages.value = raw.map((m) => ChatMessage.fromMap(m)).toList()
+      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
   }
 
   Future<void> _initSpeech() async {
@@ -254,34 +328,77 @@ class ChatController extends GetxController {
     _hive.saveSession(updated.id, updated.toMap());
   }
 
-  void _resetInferenceContext() {
-    final inference = Get.find<InferenceService>();
-    if (inference.isModelLoaded.value) {
-      unawaited(inference.resetConversation());
-    }
+  /// Shows the open chat's answer in progress, or none.
+  void _syncOpenRun() {
+    final run = _runs[currentSessionId.value];
+    isLoading.value = run != null;
+    isStreaming.value = run?.streaming ?? false;
+    isWaitingForModel.value = run?.waiting ?? false;
+    streamingAttachmentType.value = run?.attachmentType;
+    streamingResponse.value = run?.text.toString() ?? '';
+    streamingTokensPerSecond.value = run?.tokensPerSecond ?? 0;
+    imageGenStep.value = run?.imageStep ?? 0;
+    imageGenTotal.value = run?.imageTotal ?? 0;
+    imageGenEstimatedSecs.value = run?.imageEtaSecs ?? 0;
+    imageGenStartTime.value = run?.imageStart;
+    imageGenDecoding.value = run?.imageDecoding ?? false;
   }
 
+  bool _isOpen(_ChatRun run) => currentSessionId.value == run.sessionId;
+
+  _ChatRun _startRun(String sessionId) {
+    final run = _ChatRun(sessionId);
+    run.handle.onWaiting = (waiting) {
+      run.waiting = waiting;
+      if (_isOpen(run)) _syncOpenRun();
+    };
+    _runs[sessionId] = run;
+    generatingSessions.add(sessionId);
+    _syncOpenRun();
+    return run;
+  }
+
+  void _endRun(_ChatRun run) {
+    if (!identical(_runs[run.sessionId], run)) return;
+    _runs.remove(run.sessionId);
+    generatingSessions.remove(run.sessionId);
+    if (_isOpen(run)) _syncOpenRun();
+  }
+
+  /// Runs [body] when [gate] is free. Stopping the answer frees the gate even
+  /// if the backend can't be interrupted. Null when it was stopped.
+  Future<T?> _exclusive<T>(
+      GenerationGate gate, _ChatRun run, Future<T> Function() body) {
+    return gate.run<T?>(run.handle, () {
+      final stopped = Completer<T?>();
+      final unregister = run.handle.onCancel(() => stopped.complete(null));
+      return Future.any<T?>([body(), stopped.future]).whenComplete(unregister);
+    });
+  }
+
+  /// Opens a chat. Answers in other chats keep generating.
   void openChat(String sessionId) {
     cancelDictation();
-    stopGenerating();
+    if (_batchSessionId != null && _batchSessionId != sessionId) {
+      _batchCancelled = true; // a batch types into the open chat
+    }
     currentSessionId.value = sessionId;
     final session = sessions.firstWhereOrNull((s) => s.id == sessionId);
     currentWorkspaceId.value = session?.workspaceId;
-    final raw = _hive.getMessagesForChat(sessionId);
-    messages.value = raw.map((m) => ChatMessage.fromMap(m)).toList()
-      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    _loadMessages(sessionId);
     final inference = Get.find<InferenceService>();
     if (inference.isModelLoaded.value) {
       inference.refreshContextInfo();
     }
-    _resetInferenceContext();
+    _followStreaming = true;
+    _syncOpenRun();
     _scrollToBottom(force: true);
   }
 
   void deleteChat(String sessionId) {
-    if (currentSessionId.value == sessionId && isLoading.value) {
-      stopGenerating();
-    }
+    final run = _runs[sessionId];
+    if (run != null) _stopRun(run, keepPartial: false);
+    if (_batchSessionId == sessionId) _batchCancelled = true;
     _hive.deleteSession(sessionId);
     sessions.removeWhere((s) => s.id == sessionId);
     if (currentSessionId.value == sessionId) {
@@ -289,6 +406,7 @@ class ChatController extends GetxController {
       currentSessionId.value = '';
       currentWorkspaceId.value = null;
       messages.clear();
+      _syncOpenRun();
     }
   }
 
@@ -303,12 +421,14 @@ class ChatController extends GetxController {
       imageQuality: _visionImageJpegQuality,
     );
     if (file != null) {
+      final fileSize = await file.length();
+      if (!_checkMediaSize('image', fileSize)) return;
       selectedImagePath.value = file.path;
       selectedImageBase64.value = null;
       selectedFileName.value = file.name;
       selectedFilePath.value = file.path;
       selectedFileType.value = 'image';
-      selectedFileSize.value = await file.length();
+      selectedFileSize.value = fileSize;
       selectedFileContent.value = null;
       _checkVisionSupport();
     }
@@ -454,6 +574,8 @@ class ChatController extends GetxController {
       }
 
       if (fileType == 'image') {
+        final size = await _attachmentSize(file.size, file.path, file.bytes);
+        if (!_checkMediaSize(fileType, size)) return;
         final bytes = file.bytes ??
             (file.path != null ? await File(file.path!).readAsBytes() : null);
         if (bytes == null) return;
@@ -474,10 +596,16 @@ class ChatController extends GetxController {
         return;
       }
 
+      if (fileType == 'audio') {
+        final size = await _attachmentSize(file.size, file.path, file.bytes);
+        if (!_checkMediaSize(fileType, size)) return;
+        selectedFileSize.value = size;
+      }
+
       selectedFileName.value = file.name;
       selectedFilePath.value = file.path;
       selectedFileType.value = fileType;
-      selectedFileSize.value = file.size;
+      if (fileType != 'audio') selectedFileSize.value = file.size;
       selectedFileContent.value = null;
 
       selectedImagePath.value = null;
@@ -513,6 +641,31 @@ class ChatController extends GetxController {
       Get.find<AppLogService>().warning('File attachment failed', details: e);
       showToast('File not attached', '$e', tone: ToastTone.error);
     }
+  }
+
+  Future<int> _attachmentSize(
+      int reportedSize, String? path, Uint8List? bytes) async {
+    if (reportedSize > 0) return reportedSize;
+    if (bytes != null) return bytes.length;
+    if (path == null || path.isEmpty) return 0;
+    try {
+      return await File(path).length();
+    } on FileSystemException {
+      return 0;
+    }
+  }
+
+  bool _checkMediaSize(String type, int size) {
+    final limit =
+        type == 'image' ? _maxImageAttachmentBytes : _maxAudioAttachmentBytes;
+    if (size <= limit) return true;
+    final limitMb = limit ~/ (1024 * 1024);
+    showToast(
+      'Media file too large',
+      'Choose a ${type == 'image' ? 'image' : 'audio'} file up to $limitMb MB.',
+      tone: ToastTone.warning,
+    );
+    return false;
   }
 
   /// Trims extracted document text so it fits the model's context window.
@@ -593,6 +746,8 @@ class ChatController extends GetxController {
 
     final generatedImagesBase64 = <String>[];
     _batchCancelled = false;
+    if (currentSessionId.value.isEmpty) createNewChat();
+    _batchSessionId = currentSessionId.value;
 
     for (final prompt in promptsToRun) {
       if (_batchCancelled) break;
@@ -613,6 +768,7 @@ class ChatController extends GetxController {
       await Future.delayed(const Duration(milliseconds: 1000));
     }
 
+    _batchSessionId = null;
     if (generatedImagesBase64.isNotEmpty) {
       lastBatchImagesBase64.value = generatedImagesBase64;
     }
@@ -643,6 +799,19 @@ class ChatController extends GetxController {
     }
   }
 
+  Future<bool> _prepareCloudChat() async {
+    final cloud = Get.find<CloudService>();
+    if (!cloud.isConfigured) {
+      showToast('Cloud setup incomplete', 'Choose a provider and configure it in Models → Cloud.');
+      return false;
+    }
+    final session = currentSessionId.value;
+    return await cloud.requestAccess() &&
+        currentSessionId.value == session &&
+        Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
+        !isLoading.value && !isStreaming.value;
+  }
+
   Future<void> sendMessage() async {
     if (isLoading.value || isStreaming.value) return;
 
@@ -650,6 +819,8 @@ class ChatController extends GetxController {
     final hasAttachment =
         selectedImagePath.value != null || selectedFileName.value != null;
     if (text.isEmpty && !hasAttachment) return;
+    if (Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
+        !await _prepareCloudChat()) return;
     final fileName = selectedFileName.value;
     final fileContent = selectedFileContent.value;
     final filePath = selectedFilePath.value;
@@ -671,10 +842,8 @@ class ChatController extends GetxController {
 
     // Mark busy before the first await (reading an attached image), so a
     // double tap can't pass the guard above twice and send duplicates.
-    // Done after createNewChat(), which stops any in-flight generation.
-    isLoading.value = true;
-    final generationId = ++_generationSerial;
     final sessionId = currentSessionId.value;
+    final run = _startRun(sessionId);
 
     // Encode image to base64 if it's not already pre-encoded, so the message
     // saved in history contains the image bytes and is 100% stable.
@@ -685,8 +854,9 @@ class ChatController extends GetxController {
       } catch (_) {}
     }
 
-    if (generationId != _generationSerial ||
-        currentSessionId.value != sessionId) {
+    // Another chat was opened meanwhile: the draft stays in the composer.
+    if (run.handle.isCancelled || !_isOpen(run)) {
+      _endRun(run);
       return;
     }
 
@@ -730,11 +900,11 @@ class ChatController extends GetxController {
     }
 
     // Start generating
-    isLoading.value = true;
-    isStreaming.value = true;
-    streamingAttachmentType.value =
-        (imagePath != null || fileType == 'audio') ? fileType : null;
-    streamingResponse.value = '';
+    run
+      ..streaming = true
+      ..attachmentType =
+          (imagePath != null || fileType == 'audio') ? fileType : null;
+    _syncOpenRun();
     _followStreaming = true;
     _scrollToBottom(force: true);
 
@@ -743,7 +913,7 @@ class ChatController extends GetxController {
       int? thoughtDurationSeconds;
 
       void trackThoughtTiming() {
-        final parts = splitThoughtTags(streamingResponse.value);
+        final parts = splitThoughtTags(run.text.toString());
         if (parts.hasThought && parts.isThinking && thoughtStartedAt == null) {
           thoughtStartedAt = DateTime.now();
         }
@@ -756,11 +926,18 @@ class ChatController extends GetxController {
         }
       }
 
-      final inferenceMode = _hive.getSetting(
-            AppConstants.keyInferenceMode,
-            defaultValue: 'local',
-          ) ??
-          'local';
+      // Tokens of a background chat are kept until it is opened again.
+      void onToken(String token) {
+        if (run.handle.isCancelled) return;
+        run.text.write(token);
+        trackThoughtTiming();
+        if (!_isOpen(run)) return;
+        streamingResponse.value = run.text.toString();
+        streamingTokensPerSecond.value = run.tokensPerSecond ?? 0;
+        _scrollToBottom();
+      }
+
+      final inferenceMode = Get.find<SettingsController>().inferenceMode.value;
 
       String rawResponse;
 
@@ -799,7 +976,7 @@ class ChatController extends GetxController {
                   .toUpperCase();
           print('[ChatController] Starting image generation for: $text');
           rawResponse = await _runImageGeneration(
-            generationId: generationId,
+            run: run,
             modelName: localImage.loadedModelName.value,
             backendLabel: backendLabel,
             steps: steps,
@@ -812,6 +989,7 @@ class ChatController extends GetxController {
             },
             generate: (onProgress) =>
                 localImage.generateImage(prompt: text, onProgress: onProgress),
+            cancel: localImage.cancelGeneration,
           );
         } else {
           final inference = Get.find<InferenceService>();
@@ -827,39 +1005,56 @@ class ChatController extends GetxController {
               imagePath == null &&
               fileType != 'audio' &&
               mesh.chatTargetEndpoint != null) {
+            // No model here: the mesh picks the least busy host.
             rawResponse = await mesh.generateRemote(
               prompt: effectiveText,
               systemPrompt: _effectiveSystemPrompt,
               conversationHistory: history,
               maxTokens: Get.find<SettingsController>().maxTokens.value,
-              onToken: (token) {
-                // Ignore tokens from a generation the user already stopped.
-                if (generationId != _generationSerial) return;
-                streamingResponse.value += token;
-                trackThoughtTiming();
-                _scrollToBottom();
-              },
+              onToken: onToken,
+              handle: run.handle,
             );
           } else {
             // LiteRT models can consume image/audio attachments. GGUF currently
             // returns a clear unsupported message from the inference layer.
 
-            rawResponse = await inference.generate(
+            // Another device with the same model may be free sooner. If it
+            // drops out before answering, this one takes over.
+            final textOnly = imagePath == null && fileType != 'audio';
+            final host = textOnly
+                ? mesh?.betterHostFor(inference.loadedModelName.value)
+                : null;
+            String? remote;
+            if (host != null) {
+              try {
+                remote = await mesh!.generateRemoteTo(
+                  nodeId: host,
+                  systemMode: false,
+                  modelName: inference.loadedModelName.value,
+                  prompt: effectiveText,
+                  systemPrompt: _effectiveSystemPrompt,
+                  conversationHistory: history,
+                  maxTokens: Get.find<SettingsController>().maxTokens.value,
+                  onToken: onToken,
+                  handle: run.handle,
+                );
+              } catch (_) {
+                if (run.handle.isCancelled || run.text.isNotEmpty) rethrow;
+              }
+            }
+
+            rawResponse = remote ?? await inference.generate(
               prompt: effectiveText,
               systemPrompt: _effectiveSystemPrompt,
               conversationHistory: history,
               source: 'chat',
+              conversationId: sessionId,
+              handle: run.handle,
               imagePath: imagePath,
               audioPath: fileType == 'audio' ? filePath : null,
               stopSequences:
                   Get.find<SettingsController>().stopSequences.toList(),
-              onToken: (token) {
-                // Ignore tokens from a generation the user already stopped.
-                if (generationId != _generationSerial) return;
-                streamingResponse.value += token;
-                trackThoughtTiming();
-                _scrollToBottom();
-              },
+              onToken: onToken,
             );
           }
         }
@@ -878,12 +1073,8 @@ class ChatController extends GetxController {
           history: history.take(history.length - 1).toList(),
           maxTokens: Get.find<SettingsController>().maxTokens.value,
           temperature: Get.find<SettingsController>().temperature.value,
-          onToken: (token) {
-            if (generationId != _generationSerial) return;
-            streamingResponse.value += token;
-            trackThoughtTiming();
-            _scrollToBottom();
-          },
+          onToken: onToken,
+          handle: run.handle,
         );
       } else if (inferenceMode == 'mesh') {
         // The user picked a model hosted by another mesh device.
@@ -898,7 +1089,7 @@ class ChatController extends GetxController {
           // there and stream progress back, then show it like a local one.
           print('[ChatController] Starting mesh image generation for: $text');
           rawResponse = await _runImageGeneration(
-            generationId: generationId,
+            run: run,
             modelName: settings.meshModelName.value,
             backendLabel: 'Mesh',
             // The host decides steps/size; 0 keeps the meter indeterminate
@@ -912,6 +1103,18 @@ class ChatController extends GetxController {
               onProgress: onProgress,
             ),
           );
+        } else if (!settings.meshModelIsSystem.value &&
+            mesh.shouldAnswerLocally(settings.meshModelName.value)) {
+          // Same model on this device, and the other hosts are busier.
+          rawResponse = await Get.find<InferenceService>().generate(
+            prompt: effectiveText,
+            systemPrompt: _effectiveSystemPrompt,
+            conversationHistory: history,
+            conversationId: sessionId,
+            stopSequences: settings.stopSequences.toList(),
+            onToken: onToken,
+            handle: run.handle,
+          );
         } else {
           rawResponse = await mesh.generateRemoteTo(
             nodeId: settings.meshModelNodeId.value,
@@ -921,40 +1124,42 @@ class ChatController extends GetxController {
             systemPrompt: _effectiveSystemPrompt,
             conversationHistory: history,
             maxTokens: settings.maxTokens.value,
-            onToken: (token) {
-              if (generationId != _generationSerial) return;
-              streamingResponse.value += token;
-              trackThoughtTiming();
-              _scrollToBottom();
-            },
+            onToken: onToken,
+            handle: run.handle,
           );
         }
       } else if (inferenceMode == 'system') {
         final systemAi = Get.find<SystemAiService>();
         final systemAiNotifications = Get.find<SystemAiNotificationService>();
-        final generatedAt = DateTime.now();
-        systemAiNotifications.start(engineName: systemAi.platformEngineName);
+        var generatedAt = DateTime.now();
+        final showWaiting = run.handle.onWaiting;
+        run.handle.onWaiting = (waiting) {
+          showWaiting?.call(waiting);
+          if (waiting) return;
+          generatedAt = DateTime.now();
+          run.systemNotification = true;
+          systemAiNotifications.start(engineName: systemAi.platformEngineName);
+        };
         rawResponse = await systemAi.generate(
           prompt: effectiveText,
           systemPrompt: _effectiveSystemPrompt,
           conversationHistory: history.take(history.length - 1).toList(),
           maxTokens: Get.find<SettingsController>().maxTokens.value,
           temperature: Get.find<SettingsController>().temperature.value,
+          handle: run.handle,
           onToken: (token) {
-            if (generationId != _generationSerial) return;
+            if (run.handle.isCancelled) return;
             // Keep the live notification in sync with the streamed answer.
             final elapsedSeconds =
                 DateTime.now().difference(generatedAt).inSeconds;
             systemAiNotifications.update(
               body:
-                  'Generating… ${(streamingResponse.value.length / 4).round()} tokens · ${elapsedSeconds}s',
+                  'Generating… ${(run.text.length / 4).round()} tokens · ${elapsedSeconds}s',
             );
-            streamingResponse.value += token;
-            trackThoughtTiming();
-            _scrollToBottom();
+            onToken(token);
           },
         );
-        if (generationId == _generationSerial) {
+        if (!run.handle.isCancelled) {
           if (rawResponse.startsWith('ERROR:')) {
             systemAiNotifications.failed(reason: rawResponse);
           } else if (rawResponse.trim().isNotEmpty) {
@@ -963,15 +1168,12 @@ class ChatController extends GetxController {
         }
       } else if (inferenceMode == 't3code') {
         final t3 = Get.find<T3AgentService>();
-        rawResponse = await t3.sendMessage(
-          text: effectiveText,
-          onToken: (token) {
-            if (generationId != _generationSerial) return;
-            streamingResponse.value += token;
-            trackThoughtTiming();
-            _scrollToBottom();
-          },
-        );
+        rawResponse = await _exclusive(
+              _t3Gate,
+              run,
+              () => t3.sendMessage(text: effectiveText, onToken: onToken),
+            ) ??
+            '';
       } else if (inferenceMode == 'agentmesh') {
         final mesh = Get.find<AgentMeshService>();
         var agentName = mesh.activeAgentName.value ?? '';
@@ -987,8 +1189,11 @@ class ChatController extends GetxController {
               : agents.first.id;
           await mesh.setActiveAgent(agentName);
         }
-        await mesh.send(agentName, effectiveText);
-        rawResponse = await mesh.capture(agentName);
+        rawResponse = await _exclusive(_agentMeshGate, run, () async {
+              await mesh.send(agentName, effectiveText);
+              return mesh.capture(agentName);
+            }) ??
+            '';
       } else {
         final cloud = Get.find<CloudService>();
         final apiMessages = [
@@ -1000,12 +1205,8 @@ class ChatController extends GetxController {
           imageBase64: imgBase64, // already encoded before clearImage()
           temperature: Get.find<SettingsController>().temperature.value,
           maxTokens: Get.find<SettingsController>().maxTokens.value,
-          onToken: (token) {
-            if (generationId != _generationSerial) return;
-            streamingResponse.value += token;
-            trackThoughtTiming();
-            _scrollToBottom();
-          },
+          onToken: onToken,
+          handle: run.handle,
         );
       }
 
@@ -1014,20 +1215,7 @@ class ChatController extends GetxController {
             DateTime.now().difference(thoughtStartedAt!).inSeconds;
       }
 
-      if (generationId != _generationSerial) return;
-
-      // Stop streaming UI
-      final tps = inferenceMode == 'local'
-          ? Get.find<InferenceService>().tokensPerSecond.value
-          : inferenceMode == 'tarkh'
-              ? TarkhEngine.lastTokensPerSecond.value
-              : null;
-      isStreaming.value = false;
-      streamingAttachmentType.value = null;
-      streamingResponse.value = '';
-      imageGenStep.value = 0;
-      imageGenTotal.value = 0;
-      imageGenDecoding.value = false;
+      if (run.handle.isCancelled) return;
 
       String? outImageBase64;
       if (rawResponse.startsWith('[IMAGE_BASE64]')) {
@@ -1035,63 +1223,29 @@ class ChatController extends GetxController {
         rawResponse = 'Here is your generated image:';
       }
 
-      // Calculate total generation time for image gen
-      final genDurationMs = imageGenStartTime.value != null
-          ? DateTime.now().difference(imageGenStartTime.value!).inMilliseconds
-          : null;
-
       // Display response directly (no command processing)
-      final aiMsg = ChatMessage(
-        id: _uuid.v4(),
-        chatId: currentSessionId.value,
-        role: 'assistant',
+      _endRun(run);
+      _saveAssistantMessage(
+        sessionId: sessionId,
         content: rawResponse,
         imageBase64: outImageBase64,
-        tokensPerSec: tps,
+        tokensPerSec: run.tokensPerSecond,
         thoughtDurationSeconds: thoughtDurationSeconds,
-        imageGenDurationMs: genDurationMs,
+        // Total generation time for image gen
+        imageGenDurationMs: run.imageStart == null
+            ? null
+            : DateTime.now().difference(run.imageStart!).inMilliseconds,
       );
-      messages.add(aiMsg);
-      _hive.saveMessage(aiMsg.id, aiMsg.toMap());
-      imageGenStartTime.value = null;
-
-      // Update session
-      final session = sessions.firstWhereOrNull(
-        (s) => s.id == currentSessionId.value,
-      );
-      if (session != null) {
-        final updated = session.copyWith(lastMessage: aiMsg.content);
-        _hive.saveSession(updated.id, updated.toMap());
-        final idx = sessions.indexWhere((s) => s.id == updated.id);
-        if (idx >= 0) sessions[idx] = updated;
-      }
     } catch (e) {
-      if (generationId != _generationSerial) return;
-      isStreaming.value = false;
-      streamingAttachmentType.value = null;
-      streamingResponse.value = '';
-      imageGenStep.value = 0;
-      imageGenTotal.value = 0;
-      imageGenDecoding.value = false;
-      if (imageGenStartTime.value != null) {
+      if (run.handle.isCancelled) return;
+      _endRun(run);
+      if (run.imageNotification) {
         await Get.find<ImageGenerationNotificationService>().failed();
       }
-      imageGenStartTime.value = null;
       Get.find<AppLogService>().error('Chat response failed', details: e);
-      final errorMsg = ChatMessage(
-        id: _uuid.v4(),
-        chatId: currentSessionId.value,
-        role: 'assistant',
-        content: '❌ Error: $e',
-      );
-      messages.add(errorMsg);
-      _hive.saveMessage(errorMsg.id, errorMsg.toMap());
+      _saveAssistantMessage(sessionId: sessionId, content: '❌ Error: $e');
     }
-
-    if (generationId == _generationSerial) {
-      isLoading.value = false;
-      _scrollToBottom();
-    }
+    if (_isOpen(run)) _scrollToBottom();
   }
 
   /// Drops the last answer (and any error turns after the last prompt) and
@@ -1108,6 +1262,8 @@ class ChatController extends GetxController {
       showToast('Unsent draft', 'Send or clear your draft before regenerating.');
       return;
     }
+    if (Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
+        !await _prepareCloudChat()) return;
 
     final userMsg = messages[lastUser];
     // Remove the prompt and every reply after it; sendMessage() re-adds the
@@ -1132,136 +1288,164 @@ class ChatController extends GetxController {
   /// Runs one image generation (local or on a mesh device) with the shared
   /// progress meter and system notification. Returns the assistant response:
   /// `[IMAGE_BASE64]…` on success, a readable failure text otherwise.
+  ///
+  /// Images render one at a time; further chats wait in line.
   Future<String> _runImageGeneration({
-    required int generationId,
+    required _ChatRun run,
     required String modelName,
     required String backendLabel,
     required int steps,
     required String sizeLabel,
     required Future<Uint8List?> Function(void Function(int, int)) generate,
+    void Function()? cancel,
     String Function()? failureText,
   }) async {
+    final response = await _exclusive(_imageGate, run, () async {
+      final unregister =
+          cancel == null ? null : run.handle.onCancel(cancel);
+      try {
+        return await _renderImage(
+          run: run,
+          modelName: modelName,
+          backendLabel: backendLabel,
+          steps: steps,
+          sizeLabel: sizeLabel,
+          generate: generate,
+          failureText: failureText,
+        );
+      } finally {
+        unregister?.call();
+      }
+    });
+    return response ?? '';
+  }
+
+  Future<String> _renderImage({
+    required _ChatRun run,
+    required String modelName,
+    required String backendLabel,
+    required int steps,
+    required String sizeLabel,
+    required Future<Uint8List?> Function(void Function(int, int)) generate,
+    required String Function()? failureText,
+  }) async {
     final imageNotifications = Get.find<ImageGenerationNotificationService>();
-    imageGenStep.value = 0;
-    imageGenTotal.value = steps;
-    imageGenEstimatedSecs.value = 0;
-    imageGenStartTime.value = DateTime.now();
-    imageGenDecoding.value = false;
+    final startedAt = DateTime.now();
+    void sync() {
+      if (_isOpen(run)) _syncOpenRun();
+    }
+
+    run
+      ..imageNotification = true
+      ..imageTotal = steps
+      ..imageStart = startedAt;
+    sync();
     await imageNotifications.start(
       modelName: modelName,
       backend: backendLabel,
       steps: steps,
       sizeLabel: sizeLabel,
     );
+    if (run.handle.isCancelled) return '';
     Uint8List? pngBytes;
     try {
       pngBytes = await generate((step, total) {
-        if (generationId != _generationSerial) return;
+        if (run.handle.isCancelled) return;
         print('[ChatController] Progress callback: step=$step, total=$total');
-        imageGenStep.value = step;
-        imageGenTotal.value = total;
+        run
+          ..imageStep = step
+          ..imageTotal = total;
         if (step >= total && total > 0) {
-          imageGenDecoding.value = true;
+          run.imageDecoding = true;
           print('[ChatController] Sampling complete, VAE decode in progress');
           imageNotifications.decoding();
         }
+        final elapsed = DateTime.now().difference(startedAt);
         if (step > 0 && total > 0 && step < total) {
-          final start = imageGenStartTime.value;
-          if (start != null) {
-            final elapsed = DateTime.now().difference(start).inMilliseconds;
-            final avgMsPerStep = elapsed / step;
-            final remainingSteps = total - step;
-            imageGenEstimatedSecs.value =
-                (avgMsPerStep * remainingSteps / 1000).ceil();
-          }
+          run.imageEtaSecs =
+              (elapsed.inMilliseconds / step * (total - step) / 1000).ceil();
         }
+        sync();
         imageNotifications.update(
           step: step,
           total: total,
-          etaSeconds: imageGenEstimatedSecs.value,
-          elapsedSeconds: imageGenStartTime.value == null
-              ? 0
-              : DateTime.now().difference(imageGenStartTime.value!).inSeconds,
+          etaSeconds: run.imageEtaSecs,
+          elapsedSeconds: elapsed.inSeconds,
         );
-        _scrollToBottom();
+        if (_isOpen(run)) _scrollToBottom();
       });
     } catch (e) {
-      if (generationId == _generationSerial) await imageNotifications.failed();
+      // A stopped job must not post a failed notification.
+      if (run.handle.isCancelled) return '';
       rethrow;
     }
-    // Calculate total generation time
-    final genDurationMs = imageGenStartTime.value != null
-        ? DateTime.now().difference(imageGenStartTime.value!).inMilliseconds
-        : null;
+    final genDurationMs = DateTime.now().difference(startedAt).inMilliseconds;
     print(
         '[ChatController] image generation returned, bytes=${pngBytes?.length}, duration=${genDurationMs}ms');
 
-    // A stopped job must not post a completed/failed notification.
-    if (generationId != _generationSerial) return '';
+    if (run.handle.isCancelled) return '';
     if (pngBytes != null) {
-      await imageNotifications.complete(durationMs: genDurationMs ?? 0);
+      await imageNotifications.complete(durationMs: genDurationMs);
       return '[IMAGE_BASE64]${base64Encode(pngBytes)}';
     }
     await imageNotifications.failed();
     return failureText?.call() ?? '❌ Image generation failed.';
   }
 
+  /// Stops the answer in the open chat. Other chats keep generating.
   void stopGenerating() {
-    if (!isLoading.value && !isStreaming.value) return;
-    final partialResponse = streamingResponse.value.trim();
-    if (partialResponse.isNotEmpty) {
-      final tps = Get.find<InferenceService>().tokensPerSecond.value;
-      _saveAssistantMessage(
-        content: partialResponse,
-        tokensPerSec: tps > 0 ? tps : null,
-      );
-    }
-    _generationSerial++;
-    isLoading.value = false;
-    isStreaming.value = false;
-    streamingAttachmentType.value = null;
-    streamingResponse.value = '';
-    Get.find<ImageGenerationNotificationService>().cancel();
-    imageGenStep.value = 0;
-    imageGenTotal.value = 0;
-    imageGenEstimatedSecs.value = 0;
-    imageGenStartTime.value = null;
-    imageGenDecoding.value = false;
+    final run = _runs[currentSessionId.value];
+    if (run == null) return;
     _batchCancelled = true;
-    unawaited(Get.find<InferenceService>().stopGeneration());
-    Get.find<LocalImageService>().cancelGeneration();
-    Get.find<CloudService>().cancel();
-    TarkhEngine.shared.cancel();
-    unawaited(Get.find<SystemAiService>().cancel());
-    unawaited(Get.find<SystemAiNotificationService>().cancel());
+    _stopRun(run);
   }
 
+  void _stopRun(_ChatRun run, {bool keepPartial = true}) {
+    final partialResponse = run.text.toString().trim();
+    _endRun(run);
+    if (keepPartial && partialResponse.isNotEmpty) {
+      _saveAssistantMessage(
+        sessionId: run.sessionId,
+        content: partialResponse,
+        tokensPerSec: run.tokensPerSecond,
+      );
+    }
+    run.handle.cancel();
+    if (run.imageNotification) {
+      Get.find<ImageGenerationNotificationService>().cancel();
+    }
+    if (run.systemNotification) {
+      unawaited(Get.find<SystemAiNotificationService>().cancel());
+    }
+  }
+
+  /// Adds an answer to its own chat, which may not be the open one.
   void _saveAssistantMessage({
+    required String sessionId,
     required String content,
     String? imageBase64,
     double? tokensPerSec,
     int? thoughtDurationSeconds,
+    int? imageGenDurationMs,
   }) {
+    final idx = sessions.indexWhere((s) => s.id == sessionId);
+    if (idx < 0) return; // chat was deleted meanwhile
     final aiMsg = ChatMessage(
       id: _uuid.v4(),
-      chatId: currentSessionId.value,
+      chatId: sessionId,
       role: 'assistant',
       content: content,
       imageBase64: imageBase64,
       tokensPerSec: tokensPerSec,
       thoughtDurationSeconds: thoughtDurationSeconds,
+      imageGenDurationMs: imageGenDurationMs,
     );
-    messages.add(aiMsg);
+    if (currentSessionId.value == sessionId) messages.add(aiMsg);
     _hive.saveMessage(aiMsg.id, aiMsg.toMap());
 
-    final session =
-        sessions.firstWhereOrNull((s) => s.id == currentSessionId.value);
-    if (session != null) {
-      final updated = session.copyWith(lastMessage: aiMsg.content);
-      _hive.saveSession(updated.id, updated.toMap());
-      final idx = sessions.indexWhere((s) => s.id == updated.id);
-      if (idx >= 0) sessions[idx] = updated;
-    }
+    final updated = sessions[idx].copyWith(lastMessage: aiMsg.content);
+    _hive.saveSession(updated.id, updated.toMap());
+    sessions[idx] = updated;
   }
 
   void _handleUserScroll() {

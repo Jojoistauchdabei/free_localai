@@ -7,6 +7,7 @@ import 'package:hive/hive.dart';
 import 'package:privatelm/core/constants.dart';
 import 'package:privatelm/services/app_log_service.dart';
 import 'package:privatelm/services/cloud_service.dart';
+import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/hive_service.dart';
 
 String _chunk(String token, {String? finish}) => 'data: ${jsonEncode({
@@ -78,6 +79,41 @@ void main() {
         ],
         onToken: tokens.add,
       );
+
+  test('declining cloud access makes no HTTP request', () async {
+    cloud = CloudService(confirmSharing: (_) async => false);
+    expect(await send([]), contains('not approved'));
+    expect(requestPath, isNull);
+  });
+
+  test('approval is bound to the endpoint and can be revoked', () async {
+    final destinations = <String>[];
+    cloud = CloudService(confirmSharing: (destination) async {
+      destinations.add(destination);
+      return true;
+    });
+    expect(await cloud.requestAccess(), isTrue);
+    expect(await cloud.requestAccess(), isTrue);
+    expect(destinations, ['http://127.0.0.1:${server.port}']);
+    await hive.setSetting(
+        AppConstants.keyCustomCloudBaseUrl, 'https://example.org/v1');
+    expect(cloud.requiresConsent, isTrue);
+    expect(await cloud.requestAccess(), isTrue);
+    expect(destinations.last, 'https://example.org/v1');
+    cloud.revokeAccess();
+    expect(cloud.requiresConsent, isTrue);
+  });
+
+  test('changing destination during consent cancels the send', () async {
+    cloud = CloudService(confirmSharing: (_) async {
+      await hive.setSetting(
+          AppConstants.keyCustomCloudBaseUrl, 'https://example.org');
+      return true;
+    });
+    expect(await send([]), contains('not approved'));
+    expect(cloud.allowedDestination.value, isNull);
+    expect(requestPath, isNull);
+  });
 
   test('a complete stream returns the text', () async {
     respond = (res) async {
@@ -203,5 +239,31 @@ void main() {
       await pending.timeout(const Duration(seconds: 2)),
       startsWith('ERROR:'),
     );
+  });
+
+  test('stopping one chat leaves a parallel one running', () async {
+    respond = (res) async {
+      res.write(_chunk('Start'));
+      await res.flush();
+      await Future.delayed(const Duration(milliseconds: 600));
+      res.write(_chunk(' Ende'));
+      res.write('data: [DONE]\n\n');
+      await res.close();
+    };
+    Future<String> chat([GenerationHandle? handle]) => cloud.sendMessage(
+          messages: [
+            {'role': 'user', 'content': 'Hi'}
+          ],
+          onToken: (_) {},
+          handle: handle,
+        );
+    final handle = GenerationHandle();
+    final stopped = chat(handle);
+    final kept = chat();
+    await Future.delayed(const Duration(milliseconds: 250));
+    handle.cancel();
+    expect(await stopped.timeout(const Duration(milliseconds: 300)),
+        startsWith('ERROR:'));
+    expect(await kept, 'Start Ende');
   });
 }

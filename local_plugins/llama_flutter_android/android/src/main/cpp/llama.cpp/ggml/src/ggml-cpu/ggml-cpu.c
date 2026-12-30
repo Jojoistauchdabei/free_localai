@@ -15,6 +15,10 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -3107,6 +3111,38 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+// Gate, up and down projections share the same router output. Issue hints for
+// their mapped weights together while the selected expert IDs are live.
+static void ggml_prefetch_expert_group(const struct ggml_cgraph * graph, int index,
+                                       const struct ggml_compute_params * params) {
+    const struct ggml_tensor * ids = graph->nodes[index]->src[2];
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || ids->ne[1] != 1) {
+        return;
+    }
+    int job = params->ith;
+    for (int i = index; i < graph->n_nodes && i - index < 16; ++i) {
+        const struct ggml_tensor * op = graph->nodes[i];
+        if (op->op != GGML_OP_MUL_MAT_ID || op->src[2] != ids ||
+            !(op->src[0]->flags & GGML_TENSOR_FLAG_PREFETCH_EXPERTS)) {
+            continue;
+        }
+        const struct ggml_tensor * w = op->src[0];
+        for (; job < ids->ne[0]; job += params->nth) {
+            const int32_t expert = *(const int32_t *) ((const char *) ids->data + job*ids->nb[0]);
+            if (expert < 0 || expert >= w->ne[2]) {
+                continue;
+            }
+            const uintptr_t start = (uintptr_t) w->data + expert*w->nb[2];
+            const size_t offset = start % (size_t) page;
+            (void) madvise((void *) (start - offset), offset + w->nb[2], MADV_WILLNEED);
+        }
+        job -= ids->ne[0];
+    }
+}
+#endif
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3135,6 +3171,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__)
+    const struct ggml_tensor * prefetched_ids = NULL;
+    int prefetch_end = 0;
+#endif
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3146,6 +3186,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (node->op == GGML_OP_MUL_MAT_ID &&
+            (node->src[0]->flags & GGML_TENSOR_FLAG_PREFETCH_EXPERTS) &&
+            (node_n >= prefetch_end || node->src[2] != prefetched_ids)) {
+            ggml_prefetch_expert_group(cgraph, node_n, &params);
+            prefetched_ids = node->src[2];
+            prefetch_end = node_n + 16;
+        }
+#endif
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute

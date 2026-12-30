@@ -194,6 +194,9 @@
     color: var(--muted);
   }
   .notice.red { border-color: color-mix(in srgb, var(--red) 45%, transparent); color: var(--red); }
+  #recovery { max-height: 28vh; overflow: auto; overflow-wrap: anywhere; }
+  #recovery button { margin-top: 6px; }
+  #previous { white-space: pre-wrap; }
 
   footer {
     flex: none;
@@ -245,7 +248,7 @@
     <button class="mode" id="mode-webgpu" title="Chat with a small model running in this browser (WebGPU)">WebGPU</button>
   </div>
   <div class="spacer"></div>
-  <button class="iconbtn" id="gear" title="Settings">⚙</button>
+  <button class="iconbtn" id="gear" title="Settings" aria-label="Settings">⚙</button>
 </header>
 
 <div id="statusbar">
@@ -272,9 +275,15 @@
 <main id="chat"></main>
 
 <footer>
+  <div id="recovery" class="notice" hidden>
+    <div id="problem" role="status"></div>
+    <div id="previous"></div>
+    <button id="retry" class="mode active">Retry</button>
+    <button id="cancel" class="mode">Cancel</button>
+  </div>
   <div class="composer">
-    <textarea id="input" rows="1" placeholder="Message…"></textarea>
-    <button id="send" title="Send">↑</button>
+    <textarea id="input" rows="1" placeholder="Message…" aria-label="Message"></textarea>
+    <button id="send" title="Send" aria-label="Send">↑</button>
   </div>
 </footer>
 
@@ -286,6 +295,11 @@ const els = {
   chat: document.getElementById('chat'),
   input: document.getElementById('input'),
   send: document.getElementById('send'),
+  recovery: document.getElementById('recovery'),
+  problem: document.getElementById('problem'),
+  previous: document.getElementById('previous'),
+  retry: document.getElementById('retry'),
+  cancel: document.getElementById('cancel'),
   key: document.getElementById('key'),
   model: document.getElementById('model'),
   settings: document.getElementById('settings'),
@@ -323,7 +337,9 @@ function authHeaders() {
   return key ? { 'Authorization': 'Bearer ' + key } : {};
 }
 
+let statusVersion = 0;
 function setStatus(dotClass, html) {
+  statusVersion++;
   els.dot.className = 'dot' + (dotClass ? ' ' + dotClass : '');
   els.status.innerHTML = html;
 }
@@ -395,22 +411,26 @@ function renderHistory() {
 
 // ── Master mode ──────────────────────────────────────────────────────────
 async function refreshMasterStatus() {
-  if (mode !== 'master') return;
+  if (mode !== 'master' || busy) return;
+  // A slow readiness probe must not overwrite a newer probe, send or failure.
+  const version = ++statusVersion;
   try {
     const res = await fetch('/v1/models', { headers: authHeaders() });
+    if (version !== statusVersion) return;
     if (res.status === 401) {
       setStatus('orange', 'API key required — open the gear and enter it.');
       return;
     }
     const data = await res.json();
-    const ids = (data.data || []).map(m => m.id);
+    if (version !== statusVersion) return;
+    const ids = (data.data || []).filter(m => m.type !== 'image_generation').map(m => m.id);
     if (ids.length) {
       setStatus('green', `Master ready · <b>${escapeHtml(ids[0])}</b> · this server computes, your browser chats`);
     } else {
       setStatus('orange', 'No model loaded on the server yet. Load a GGUF or LiteRT model in PrivateLM.');
     }
   } catch (e) {
-    setStatus('red', 'Server unreachable: ' + escapeHtml(String(e.message || e)));
+    if (version === statusVersion) setStatus('red', 'Server unreachable: ' + escapeHtml(String(e.message || e)));
   }
 }
 
@@ -418,27 +438,55 @@ function escapeHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+class MasterFailure extends Error {
+  constructor(title, detail, busy = false) {
+    super(detail);
+    this.title = title;
+    this.busy = busy;
+  }
+}
+
+function unavailable() {
+  return new MasterFailure('Local model unreachable', 'Check that PrivateLM is running and a model is loaded, then retry.');
+}
+
+// Not crypto.randomUUID: it is missing on plain http:// LAN addresses.
+function attemptId() {
+  return [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
 async function streamMaster(onToken) {
   aborter = new AbortController();
   const res = await fetch('/v1/chat/completions', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    // Browsers may repeat a POST on their own when the connection dies early.
+    // The server runs each attempt id once, so only a manual retry asks again.
+    headers: { 'Content-Type': 'application/json', 'X-PrivateLM-Attempt': attemptId(), ...authHeaders() },
     body: JSON.stringify({ stream: true, messages: renderHistory() }),
     signal: aborter.signal,
-  });
+  }).catch(() => { throw unavailable(); });
   if (!res.ok) {
-    let message = 'HTTP ' + res.status;
-    try { message = (await res.json()).error || message; } catch {}
-    if (res.status === 401) message = 'API key required or wrong — open the gear. (' + message + ')';
-    if (res.status === 429) message = 'The model is busy. Try again in a moment.';
-    throw new Error(message);
+    if (res.status === 429) {
+      throw new MasterFailure('Server busy', 'Wait for the current response to finish, then retry.', true);
+    }
+    let message = '';
+    try {
+      const { error } = await res.json();
+      message = String(error?.message || error || '');
+    } catch {}
+    if (res.status === 409 || res.status === 503 || (res.status === 400 && message.startsWith('No local model loaded.'))) {
+      throw unavailable();
+    }
+    if (res.status === 401) message = 'API key required or wrong — open the gear.';
+    throw new MasterFailure('Request failed (HTTP ' + res.status + ')', message);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+    const { done, value } = await reader.read().catch(() => { throw unavailable(); });
+    // The local server always sends [DONE] on success, even for an empty answer.
+    if (done) throw unavailable();
     buffer += decoder.decode(value, { stream: true });
     let idx;
     while ((idx = buffer.indexOf('\n\n')) >= 0) {
@@ -566,16 +614,59 @@ function onToken(token, bubble, state) {
   els.chat.scrollTop = els.chat.scrollHeight;
 }
 
-async function send() {
-  const text = els.input.value.trim();
-  if (!text || busy) return;
-  els.input.value = '';
+// What the recovery box offers. An interrupted answer stays in the chat and can
+// be asked again; drafts that no longer fit the input wait here, oldest first.
+let problem = null;
+let interrupted = false;
+let unsent = [];
+
+function showRecovery() {
+  els.recovery.hidden = mode !== 'master' || busy || !(problem || interrupted || unsent.length);
+  if (els.recovery.hidden) return;
+  const waiting = unsent.length > 1 ? unsent.length + ' unsent messages.' : unsent.length ? 'Unsent message.' : '';
+  els.problem.textContent = [
+    problem?.title && problem.title + '.', problem?.message,
+    interrupted && 'The partial answer is kept; Retry replaces it.', waiting,
+  ].filter(Boolean).join(' ');
+  els.previous.textContent = interrupted ? '' : unsent[0] || '';
+  els.retry.textContent = interrupted ? 'Retry answer' : unsent.length ? 'Retry previous message' : 'Retry';
+  els.cancel.textContent = !interrupted && unsent.length ? 'Discard message' : 'Cancel';
+  els.recovery.classList.toggle('red', !!problem && !problem.busy);
+}
+
+els.retry.onclick = () => {
+  if (els.recovery.hidden || busy || mode !== 'master') return;
+  if (interrupted) return send({ again: true });
+  return send(unsent.length ? { draft: unsent.shift() } : {});
+};
+els.cancel.onclick = () => {
+  // Dismiss what is shown; other waiting drafts stay.
+  if (interrupted) interrupted = false; else unsent.shift();
+  problem = null;
+  showRecovery();
+  refreshMasterStatus();
+  els.input.focus();
+};
+
+async function send({ draft, again = false } = {}) {
+  if (busy) return;
+  const fromInput = draft === undefined && !again;
+  // Ask an interrupted question again without its old turn as context.
+  const replaced = again ? history.slice(-2) : [];
+  if (again) draft = replaced[0].content;
+  if (fromInput) draft = els.input.value;
+  const text = draft.trim();
+  if (!text) return;
+  if (again) { history = history.slice(0, -2); redraw(); }
+  if (fromInput) els.input.value = '';
   autosize();
   busy = true;
-  els.send.disabled = true;
+  if (mode === 'master') { problem = null; interrupted = false; }
+  showRecovery();
+  els.send.disabled = mode !== 'master';
   els.send.textContent = '■';
   els.send.classList.add('stop');
-  els.send.title = 'Stop';
+  els.send.title = els.send.ariaLabel = 'Stop';
 
   history.push({ role: 'user', content: text });
   addMessage('user', text);
@@ -583,23 +674,41 @@ async function send() {
   const state = { text: '' };
   let failure = null;
 
-  const finish = () => {
+  // Nothing the user wrote or already read may disappear here.
+  const finishMaster = () => {
+    const answer = state.text.trim();
+    const stopped = !failure && aborter?.signal.aborted;
+    const incomplete = failure || stopped;
+    if (incomplete && again && answer.length <= replaced[1].content.length) {
+      // The new attempt got no further: put the earlier partial answer back.
+      history.splice(-1, 1, ...replaced);
+      interrupted = true;
+      redraw();
+    } else if (incomplete && !answer) {
+      // Roll back the empty turn. It must not be sent again as context.
+      history.pop();
+      redraw();
+      if (els.input.value.trim()) fromInput ? unsent.push(draft) : unsent.unshift(draft);
+      else { els.input.value = draft; autosize(); }
+    } else {
+      history.push({ role: 'assistant', content: answer || '…' });
+      saveHistory();
+      interrupted = !!failure;
+      bubble.innerHTML = renderMarkdown(answer || '…');
+    }
+    if (failure) {
+      problem = { title: failure.title || 'Request failed', message: failure.message, busy: failure.busy };
+      setStatus(problem.busy ? 'orange' : 'red', escapeHtml(problem.title));
+    }
+  };
+
+  const finishWebGpu = () => {
     history.push({ role: 'assistant', content: state.text.trim() || (failure ? '' : '…') });
     saveHistory();
-    busy = false;
-    aborter = null; stopper = null;
-    els.send.disabled = false;
-    els.send.textContent = '↑';
-    els.send.classList.remove('stop');
-    els.send.title = 'Send';
+    bubble.innerHTML = renderMarkdown(state.text.trim() || (failure ? '' : '…'));
     if (failure) {
-      bubble.innerHTML = renderMarkdown(state.text);
-      addNotice(failure, true);
-      if (mode === 'master') refreshMasterStatus();
-      else setStatus('red', 'Generation failed: ' + escapeHtml(failure));
-    } else {
-      bubble.innerHTML = renderMarkdown(state.text.trim() || '…');
-      if (mode === 'master') refreshMasterStatus();
+      addNotice(failure.message, true);
+      setStatus('red', 'Generation failed: ' + escapeHtml(failure.message));
     }
   };
 
@@ -611,18 +720,26 @@ async function send() {
       await runWebGpu(token => onToken(token, bubble, state));
     }
   } catch (e) {
-    if (e.name === 'AbortError') {
-      if (!state.text) state.text = '⏹ stopped';
+    if (aborter?.signal.aborted || e.name === 'AbortError') {
+      if (!state.text && mode !== 'master') state.text = '⏹ stopped';
     } else {
-      failure = String(e.message || e);
+      failure = e instanceof Error ? e : new Error(String(e));
       console.error('generation failed:', e);
     }
   }
-  finish();
+  if (mode === 'master') finishMaster(); else finishWebGpu();
+  busy = false;
+  aborter = null; stopper = null;
+  els.send.disabled = false;
+  els.send.textContent = '↑';
+  els.send.classList.remove('stop');
+  els.send.title = els.send.ariaLabel = 'Send';
+  showRecovery();
+  if (mode === 'master' && !failure) refreshMasterStatus();
 }
 
 els.send.onclick = () => {
-  if (!busy) { send(); return; }
+  if (!busy) return send();
   // Stop: abort the master request (the server notices the hangup and stops
   // the model) or interrupt the WebGPU stream.
   if (aborter) aborter.abort();
@@ -646,12 +763,14 @@ function setMode(next) {
   if (next === mode) return;
   if (busy) return; // finish the current answer first
   mode = next;
+  problem = null; interrupted = false;
   store.set('mode', mode);
   document.getElementById('mode-master').classList.toggle('active', mode === 'master');
   document.getElementById('mode-webgpu').classList.toggle('active', mode === 'webgpu');
   els.webgpuSettings.style.display = mode === 'webgpu' ? '' : 'none';
   history = store.get('hist.' + mode, []);
   redraw();
+  showRecovery(); // drafts still waiting for the master
   if (mode === 'master') refreshMasterStatus();
   else {
     const name = els.model.value.split('/').pop();

@@ -11,6 +11,8 @@ import '../controllers/model_controller.dart';
 import '../core/ui.dart';
 import '../core/haptics.dart';
 import '../widgets/server_monitor_panel.dart';
+import '../services/engine_turn_status.dart';
+import '../widgets/engine_turn_panel.dart';
 
 class ServerView extends GetView<ServerController> {
   const ServerView({super.key});
@@ -47,6 +49,7 @@ class ServerView extends GetView<ServerController> {
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
           children: [
             _StatusHero(controller: controller),
+            EngineTurnPanel(status: EngineTurnStatus.current),
 
             if (error != null) ...[
               const SizedBox(height: 12),
@@ -64,6 +67,7 @@ class ServerView extends GetView<ServerController> {
                 subtitle: controller.hasLocalModel
                     ? 'Loaded on this device'
                     : controller.hasSystemModel ? 'System AI on this device'
+                    : controller.hasImageModel ? 'Local image generation'
                     : 'Choose a local model or prepare System AI',
                 trailing: controller.canServe
                     ? AppTag('Ready', color: t.green)
@@ -148,7 +152,7 @@ class ServerView extends GetView<ServerController> {
                     url: controller.localUrl.value == null
                         ? null
                         : controller.openAiBaseUrl),
-                _UrlRow(
+                if (controller.canChat) _UrlRow(
                     label: 'Web chat client (open in a browser)',
                     url: controller.localUrl.value),
               ]),
@@ -162,27 +166,39 @@ class ServerView extends GetView<ServerController> {
                 lang: 'curl',
                 code: 'curl ${controller.baseUrl}/v1/models${_authHeader()}',
               ),
-              const SizedBox(height: 12),
-              _CodeBlock(
-                title: 'Chat completion',
-                lang: 'curl',
-                code:
-                    'curl ${controller.baseUrl}/v1/chat/completions \\\n  -H "Content-Type: application/json"${_authHeader()} \\\n  -d \'{"model":"${controller.apiModelId}","messages":[{"role":"user","content":"Hello"}]}\'',
-              ),
-              const SizedBox(height: 12),
-              _CodeBlock(
-                title: 'OpenAI SDK',
-                lang: 'python',
-                code:
-                    'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${controller.baseUrl}/v1",\n    api_key="${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}"\n)\n\nresponse = client.chat.completions.create(\n    model="${controller.apiModelId}",\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(response.choices[0].message.content)',
-              ),
-              const SizedBox(height: 12),
-              _CodeBlock(
-                title: 'PrivateLM Dart SDK (sdk/privatelm_sdk)',
-                lang: 'dart',
-                code:
-                    'import \'package:privatelm_sdk/privatelm_sdk.dart\';\n\nfinal client = PrivateLmClient(\n  config: PrivateLmConfig(\n    baseUrl: "${controller.baseUrl}",\n    apiKey: "${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}",\n  ),\n);\n\nawait for (final text in client.chatTextStream([\n  ChatMessage.user("Hello"),\n])) {\n  stdout.write(text);\n}',
-              ),
+              if (controller.hasImageModel) ...[
+                const SizedBox(height: 12),
+                _CodeBlock(
+                  title: 'Generate an image',
+                  lang: 'curl',
+                  code: 'curl ${controller.baseUrl}/v1/images/generations '
+                      '-H "Content-Type: application/json"${_authHeader()} '
+                      '-d \'{"prompt":"A lake at sunrise"}\'',
+                ),
+              ],
+              if (controller.canChat) ...[
+                const SizedBox(height: 12),
+                _CodeBlock(
+                  title: 'Chat completion',
+                  lang: 'curl',
+                  code:
+                      'curl ${controller.baseUrl}/v1/chat/completions \\\n  -H "Content-Type: application/json"${_authHeader()} \\\n  -d \'{"model":"${controller.apiModelId}","messages":[{"role":"user","content":"Hello"}]}\'',
+                ),
+                const SizedBox(height: 12),
+                _CodeBlock(
+                  title: 'OpenAI SDK',
+                  lang: 'python',
+                  code:
+                      'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${controller.baseUrl}/v1",\n    api_key="${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}"\n)\n\nresponse = client.chat.completions.create(\n    model="${controller.apiModelId}",\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(response.choices[0].message.content)',
+                ),
+                const SizedBox(height: 12),
+                _CodeBlock(
+                  title: 'PrivateLM Dart SDK (sdk/privatelm_sdk)',
+                  lang: 'dart',
+                  code:
+                      'import \'package:privatelm_sdk/privatelm_sdk.dart\';\n\nfinal client = PrivateLmClient(\n  config: PrivateLmConfig(\n    baseUrl: "${controller.baseUrl}",\n    apiKey: "${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}",\n  ),\n);\n\nawait for (final text in client.chatTextStream([\n  ChatMessage.user("Hello"),\n])) {\n  stdout.write(text);\n}',
+                ),
+              ],
             ],
           ],
         );

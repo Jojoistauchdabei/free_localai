@@ -19,6 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  PRIVACY_URL: ${{ vars.PRIVACY_URL }}
+  REPORT_URL: ${{ vars.REPORT_URL }}
   FLUTTER_VERSION: '3.47.9'   # match release.yml
 
 permissions:
@@ -41,6 +43,8 @@ jobs:
       - run: flutter pub get
       - run: flutter analyze --no-fatal-warnings --no-fatal-infos lib test
       - run: flutter test
+      - name: Web chat client tests
+        run: node --test test/web_client_recovery.test.mjs
 
   android:
     # The debug APK and release AAB share no compiled output, so each gets a runner.
@@ -92,18 +96,10 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
-      - name: Install Android SDK platform 38
+      - name: Install Android SDK platform 37
         run: |
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-38.0-beta1" "build-tools;36.0.0"
-          # AGP resolves compileSdk 38 to the Android 18 platform package
-          # (version 38.0). The beta ships under the id "platforms;android-38.0-beta1",
-          # so relocate it to the expected folder and fix the package metadata.
-          if [ -d "$ANDROID_HOME/platforms/android-38.0-beta1" ]; then
-            mv "$ANDROID_HOME/platforms/android-38.0-beta1" "$ANDROID_HOME/platforms/android-38.0"
-            sed -i 's#platforms;android-38.0-beta1#platforms;android-38.0#' "$ANDROID_HOME/platforms/android-38.0/package.xml"
-            printf '%s\n' 'Pkg.Desc=Android SDK Platform 38.0' 'Pkg.UserSrc=false' 'Platform.Version=38.0' 'Platform.CodeName=' 'Pkg.Revision=1' 'AndroidVersion.ApiLevel=38' 'AndroidVersion.CodeName=' 'AndroidVersion.ExtensionLevel=25' 'AndroidVersion.IsBaseSdk=true' 'AndroidVersion.PreviewSdkInt=0' 'AndroidVersion.BetaVersion=0' 'Layoutlib.Api=15' 'Layoutlib.Revision=1' 'Platform.MinToolsRev=22' > "$ANDROID_HOME/platforms/android-38.0/source.properties"
-          fi
+          sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -123,7 +119,7 @@ jobs:
       # Let compilation/signing failures fail CI rather than hiding them.
       - name: Build test AAB (debug key)
         if: matrix.variant == 'aab'
-        run: flutter build appbundle --release
+        run: flutter build appbundle --release --dart-define="PRIVACY_URL=$PRIVACY_URL" --dart-define="REPORT_URL=$REPORT_URL"
         env:
           PRIVATELM_ALLOW_DEBUG_RELEASE_SIGNING: 'true'
       # The AAB above keeps every feature. This merges the opt-in store manifest
@@ -164,6 +160,8 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      - name: Prepare opaque iOS app icons
+        run: xcrun swift tool/prepare_ios_icons.swift
       # Both engines are prebuilt from pinned sources, so an exact match on source,
       # build script and Xcode version gives the same library. No restore-keys:
       # a near match must never be shipped.
@@ -199,7 +197,7 @@ jobs:
           command -v cmake >/dev/null || brew install cmake
           command -v ninja >/dev/null || brew install ninja
           bash local_plugins/llama_flutter_android/scripts/build_llama_ios.sh
-      - run: flutter build ios --release --no-codesign
+      - run: flutter build ios --release --no-codesign --dart-define="PRIVACY_URL=$PRIVACY_URL" --dart-define="REPORT_URL=$REPORT_URL"
       - name: package unsigned IPA
         run: |
           set -e; APP=build/ios/iphoneos/Runner.app; test -d "$APP"
@@ -288,10 +286,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      # Stable Diffusion's native submodule is only built on Android and iOS.
       - uses: actions/checkout@v4
         with:
-          submodules: false
+          submodules: recursive
           persist-credentials: false
       - name: Install GTK/Ninja and Vulkan toolchain
         run: |
@@ -332,7 +329,7 @@ jobs:
         run: ccache --show-stats
       - name: tar bundle
         run: |
-          test -x build/linux/x64/release/bundle/privatelm
+          bash tool/package_linux_engines.sh
           mkdir -p build/out
           tar -C build/linux/x64/release/bundle -czf build/out/linux-app.tar.gz .
       - uses: actions/upload-artifact@v4

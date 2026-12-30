@@ -1045,3 +1045,24 @@ void showToast(
                 fontSize: 13, height: 1.35, color: const Color(0xFFC7C7CC))),
   );
 }
+
+/// A tap target without its own look that the keyboard can reach, too: Tab
+/// focuses it, Enter or Space activates it. Disabled without [onTap].
+class PlainTap extends StatelessWidget {
+  final VoidCallback? onTap;
+  final Widget child;
+  const PlainTap({super.key, required this.onTap, required this.child});
+
+  @override
+  Widget build(BuildContext context) => Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          splashColor: Colors.transparent,
+          highlightColor: Colors.transparent,
+          hoverColor: Colors.transparent,
+          child: child,
+        ),
+      );
+}

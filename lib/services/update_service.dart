@@ -3,7 +3,8 @@ import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show kIsWeb, debugPrint;
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show kIsWeb, debugPrint, compute;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -28,6 +29,21 @@ class AppRelease {
   final String? apkName;
   final String? apkUrl;
   final int apkSize;
+  final String? apkSha256;
+
+  /// Keep multi-hundred-MB APK hashing off the UI isolate and stream from disk.
+  Future<bool> matches(File file) async {
+    if (apkSha256 == null ||
+        apkSize <= 0 ||
+        !await file.exists() ||
+        await file.length() != apkSize) {
+      return false;
+    }
+    return await compute(_fileDigest, file.path) == apkSha256;
+  }
+
+  static Future<String> _fileDigest(String path) async =>
+      (await sha256.bind(File(path).openRead()).single).toString();
 
   const AppRelease({
     required this.version,
@@ -38,10 +54,11 @@ class AppRelease {
     this.apkName,
     this.apkUrl,
     this.apkSize = 0,
+    this.apkSha256,
   });
 }
 
-enum UpdateState { idle, checking, downloading, installing, error }
+enum UpdateState { idle, checking, downloading, verifying, installing, error }
 
 /// Checks GitHub Releases for a newer APK, downloads it and hands it to the
 /// Android package installer. Android only.
@@ -63,7 +80,8 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
   final lastCheck = Rxn<DateTime>();
 
   int? _downloadId;
-  String? _pendingInstallPath;
+  String? _activeFilename;
+  AppRelease? _pendingInstall;
   bool _sheetOpen = false;
 
   static const bool isTestPackage = bool.fromEnvironment('PRIVATELM_TEST_PACKAGE');
@@ -100,8 +118,14 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
     unawaited(_cleanupOldApks());
     if (!autoCheck.value) return;
     await Future.delayed(const Duration(seconds: 5));
-    // Check quietly on every launch so Settings shows the right state, but
-    // pop the sheet up at most once a day.
+    if (!autoCheck.value || isClosed) return;
+    final age = DateTime.now().difference(lastCheck.value ?? DateTime(1970));
+    if (!age.isNegative &&
+        age < _promptInterval &&
+        _hive.getSetting<String>(AppConstants.keyLastCheckedVersion) ==
+            currentVersion.value) {
+      return;
+    }
     final release = await checkForUpdate();
     if (release == null) return;
     final skipped =
@@ -129,8 +153,10 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
   /// Fetches the latest release. Returns it when it is newer than the
   /// installed version. A manual check reports the result with a toast.
   Future<AppRelease?> checkForUpdate({bool manual = false}) async {
-    if (!isSupported || state.value == UpdateState.checking) return null;
-    if (state.value == UpdateState.downloading) return availableUpdate.value;
+    if (!isSupported ||
+        (state.value != UpdateState.idle && state.value != UpdateState.error)) {
+      return null;
+    }
     state.value = UpdateState.checking;
     try {
       if (currentVersion.value.isEmpty) {
@@ -144,14 +170,22 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
       if (res.statusCode != 200) {
         throw HttpException('GitHub returned ${res.statusCode}');
       }
-      final release =
-          _parseRelease(jsonDecode(res.body) as Map<String, dynamic>);
+      final release = parseRelease(
+          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>,
+          _abiTag());
+      final newer = compareVersions(release.version, currentVersion.value) > 0;
+      if (newer && release.apkUrl == null) {
+        throw const FormatException('No verified APK available');
+      }
       final now = DateTime.now();
       lastCheck.value = now;
       await _hive.setSetting(
           AppConstants.keyLastUpdateCheck, now.millisecondsSinceEpoch);
 
-      final newer = compareVersions(release.version, currentVersion.value) > 0;
+      await _hive.setSetting(AppConstants.keyLastCheckedVersion,
+          newer ? '' : currentVersion.value);
+      _pendingInstall = null;
+      needsInstallPermission.value = false;
       availableUpdate.value = newer ? release : null;
       state.value = UpdateState.idle;
       if (manual && !newer) {
@@ -162,32 +196,65 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
       return availableUpdate.value;
     } catch (e) {
       debugPrint('Update check failed: $e');
-      state.value = UpdateState.idle;
+      lastError.value = e is FormatException
+          ? 'No compatible update with a valid checksum was published.'
+          : 'Check your connection and try again.';
+      state.value = UpdateState.error;
       if (manual) {
-        showToast('Couldn\'t check for updates',
-            'Check your connection and try again.',
+        showToast('Couldn\'t check for updates', lastError.value,
             tone: ToastTone.error);
       }
       return null;
     }
   }
 
-  AppRelease _parseRelease(Map<String, dynamic> json) {
-    final tag = (json['tag_name'] as String? ?? '').trim();
-    final assets = (json['assets'] as List? ?? [])
-        .cast<Map<String, dynamic>>()
-        .where((a) => (a['name'] as String? ?? '').endsWith('.apk'))
-        .toList();
-    Map<String, dynamic>? pick(String abi) =>
-        assets.firstWhereOrNull((a) => (a['name'] as String).contains(abi));
-    final asset = pick(_abiTag()) ?? pick('universal');
+  static AppRelease parseRelease(Map<String, dynamic> json, String abi) {
+    final tag = json['tag_name'] as String? ?? '';
+    final validTag = RegExp(
+      r'^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
+      r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$',
+    );
+    if (!validTag.hasMatch(tag) ||
+        tag.length > 128 ||
+        json['draft'] != false ||
+        json['prerelease'] != false) {
+      throw const FormatException('Expected a stable published release');
+    }
+    final assets = (json['assets'] as List).cast<Map<String, dynamic>>();
+    const releases = 'https://github.com/${AppConstants.githubRepo}/releases';
+    Map<String, dynamic>? asset;
+    String? digest;
+    for (final name in {
+      'app-$abi-release.apk',
+      'app-universal-release.apk',
+      'app-release.apk'
+    }) {
+      final match = assets.firstWhereOrNull((a) => a['name'] == name);
+      if (match == null) continue;
+      final size = match['size'];
+      final url = match['browser_download_url'];
+      final hash = match['digest'];
+      if (match['state'] != 'uploaded' ||
+          size is! int ||
+          size <= 0 ||
+          hash is! String ||
+          !RegExp(r'^sha256:[0-9a-f]{64}$').hasMatch(hash) ||
+          (url != '$releases/download/$tag/$name' &&
+              url != '$releases/download/${Uri.encodeComponent(tag)}/$name')) {
+        continue;
+      }
+      asset = match;
+      digest = hash.substring(7);
+      break;
+    }
     return AppRelease(
       version: _normalize(tag),
       name: (json['name'] as String?)?.trim().isNotEmpty == true
           ? json['name'] as String
           : 'PrivateLM $tag',
       notes: json['body'] as String? ?? '',
-      pageUrl: json['html_url'] as String? ?? '',
+      pageUrl: '$releases/tag/$tag',
+      apkSha256: digest,
       publishedAt: DateTime.tryParse(json['published_at'] as String? ?? ''),
       apkName: asset?['name'] as String?,
       apkUrl: asset?['browser_download_url'] as String?,
@@ -235,102 +302,161 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
 
   Future<void> downloadAndInstall() async {
     final release = availableUpdate.value;
-    if (release?.apkUrl == null || release?.apkName == null) return;
-    if (state.value == UpdateState.downloading) return;
-
-    // Already downloaded earlier (e.g. the user backed out of the installer).
-    final existing = await _apkFile(release!.apkName!, release.version);
-    if (existing != null &&
-        await existing.exists() &&
-        (release.apkSize == 0 || await existing.length() == release.apkSize)) {
-      await _install(existing.path);
+    if (!isSupported ||
+        release == null ||
+        release.apkUrl == null ||
+        release.apkName == null ||
+        release.apkSha256 == null ||
+        (state.value != UpdateState.idle && state.value != UpdateState.error)) {
       return;
     }
-
     lastError.value = '';
+    _pendingInstall = null;
     needsInstallPermission.value = false;
     progress.value = 0;
     downloadedBytes.value = 0;
     totalBytes.value = release.apkSize;
-    state.value = UpdateState.downloading;
+    state.value = UpdateState.verifying;
+    String? attempt;
     try {
+      final cached = await _apkFile(release.apkName!, release.version);
+      if (cached == null) return _fail('Update folder unavailable.');
+      if (await cached.exists()) {
+        if (await release.matches(cached)) {
+          await _install(cached, release);
+          return;
+        }
+        await cached.delete();
+      }
+      // Per-attempt names prevent late callbacks from affecting a retry.
+      final filename = _fileName(
+          '${DateTime.now().microsecondsSinceEpoch}-${release.apkName}',
+          release.version);
+      attempt = filename;
+      _activeFilename = filename;
+      state.value = UpdateState.downloading;
       final id = await _channel.invokeMethod<num>('downloadUpdate', {
         'url': release.apkUrl,
-        'filename': _fileName(release.apkName!, release.version),
+        'filename': filename,
       });
-      _downloadId = id?.toInt();
+      if (id == null) throw StateError('Missing download id');
+      if (_activeFilename != filename) {
+        await _removeDownload(id.toInt());
+        return;
+      }
+      _downloadId = id.toInt();
     } catch (e) {
-      _fail('Couldn\'t start the download.');
+      if (attempt != _activeFilename) return;
+      _activeFilename = null;
+      _fail("Couldn't start the download.");
     }
   }
 
+  Future<void> _removeDownload(int id) async {
+    try {
+      await _channel.invokeMethod('cancelUpdateDownload', {'downloadId': id});
+    } catch (_) {}
+  }
+
   Future<void> cancelDownload() async {
+    if (state.value != UpdateState.downloading) return;
     final id = _downloadId;
     _downloadId = null;
+    _activeFilename = null;
     state.value = UpdateState.idle;
-    if (id != null) {
-      try {
-        await _channel.invokeMethod('cancelUpdateDownload', {'downloadId': id});
-      } catch (_) {}
-    }
+    if (id != null) await _removeDownload(id);
   }
 
   /// Progress events for "update:<filename>", routed from DownloadService.
   void onNativeProgress(
       String filename, int downloaded, int total, String status) {
+    if (state.value != UpdateState.downloading || filename != _activeFilename) {
+      return;
+    }
     if (status == 'Downloading update...') {
-      if (state.value != UpdateState.downloading) return;
       downloadedBytes.value = downloaded;
-      if (total > 0) {
-        totalBytes.value = total;
-        progress.value = downloaded / total;
-      }
-    } else if (status == 'Update downloaded') {
-      _downloadId = null;
+      progress.value = (downloaded / totalBytes.value).clamp(0.0, 1.0);
+      return;
+    }
+    _downloadId = null;
+    _activeFilename = null;
+    if (status == 'Update downloaded') {
       progress.value = 1;
-      unawaited(_installDownloaded(filename));
-    } else if (status.startsWith('Update failed')) {
-      _downloadId = null;
-      _fail('The download failed. Try again.');
+      state.value = UpdateState.verifying;
+      unawaited(_verifyDownloaded(filename, availableUpdate.value!));
     } else if (status == 'Update cancelled') {
-      _downloadId = null;
-      if (state.value == UpdateState.downloading) {
-        state.value = UpdateState.idle;
-      }
+      state.value = UpdateState.idle;
+    } else {
+      _fail('The download failed. Try again.');
     }
   }
 
-  Future<void> _installDownloaded(String filename) async {
-    final dir = await _updatesDir();
-    if (dir == null) return _fail('Update folder unavailable.');
-    await _install('${dir.path}/$filename');
+  Future<void> _verifyDownloaded(String filename, AppRelease release) async {
+    try {
+      final cached = await _apkFile(release.apkName!, release.version);
+      if (cached == null) return _fail('Update folder unavailable.');
+      final file = File('${cached.parent.path}/$filename');
+      if (!await release.matches(file)) {
+        if (await file.exists()) await file.delete();
+        return _fail('Update integrity check failed. Download again.');
+      }
+      await file.rename(cached.path);
+      await _install(cached, release);
+    } catch (_) {
+      _fail('Could not verify the downloaded update.');
+    }
   }
 
-  Future<void> _install(String path) async {
+  Future<void> _install(File file, AppRelease release,
+      {bool retry = false}) async {
     state.value = UpdateState.installing;
     try {
-      final result =
-          await _channel.invokeMethod<String>('installApk', {'path': path});
+      final result = await _channel.invokeMethod<String>('installApk', {
+        'path': file.path,
+        'requestPermission': !retry,
+        'version': release.version
+      });
       if (result == 'needs_permission') {
-        _pendingInstallPath = path;
+        if (retry) {
+          needsInstallPermission.value = false;
+          return _fail(
+              'Installation permission denied. Tap Download & install to retry.');
+        }
+        _pendingInstall = release;
         needsInstallPermission.value = true;
-      } else {
-        _pendingInstallPath = null;
+      } else if (result == 'started') {
         needsInstallPermission.value = false;
+      } else {
+        return _fail('Android rejected this update.');
       }
       state.value = UpdateState.idle;
     } catch (e) {
-      _fail('Couldn\'t open the installer.');
+      _fail("Couldn't open the installer.");
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Back from the "Install unknown apps" screen: try again.
-    if (state == AppLifecycleState.resumed && _pendingInstallPath != null) {
-      final path = _pendingInstallPath!;
-      _pendingInstallPath = null;
-      unawaited(_install(path));
+    final release = _pendingInstall;
+    if (state == AppLifecycleState.resumed &&
+        release != null &&
+        this.state.value == UpdateState.idle) {
+      _pendingInstall = null;
+      needsInstallPermission.value = false;
+      this.state.value = UpdateState.verifying;
+      unawaited(_resumeInstall(release));
+    }
+  }
+
+  Future<void> _resumeInstall(AppRelease release) async {
+    try {
+      final file = await _apkFile(release.apkName!, release.version);
+      if (file == null || !await release.matches(file)) {
+        return _fail('Update integrity check failed. Download again.');
+      }
+      await _install(file, release, retry: true);
+    } catch (_) {
+      _fail('Could not verify the downloaded update.');
     }
   }
 
@@ -366,7 +492,10 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
         if (f is! File) continue;
         final m =
             RegExp(r'PrivateLM-([\d.]+)-').firstMatch(f.uri.pathSegments.last);
+        final stale = (await f.lastModified())
+            .isBefore(DateTime.now().subtract(const Duration(days: 7)));
         if (m == null ||
+            stale ||
             compareVersions(m.group(1)!, currentVersion.value) <= 0) {
           await f.delete();
         }

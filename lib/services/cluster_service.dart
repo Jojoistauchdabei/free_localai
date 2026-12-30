@@ -67,6 +67,9 @@ class LocalGpuDevice {
   /// RAM, shown and planned separately from the CPU's share.
   final bool isIntegrated;
 
+  /// PCI address such as "0000:03:00.0", empty when unknown.
+  final String pciId;
+
   const LocalGpuDevice({
     required this.index,
     required this.name,
@@ -77,6 +80,7 @@ class LocalGpuDevice {
     this.memoryCheckSpeedGbps = 0,
     this.memoryError = false,
     this.isIntegrated = false,
+    this.pciId = '',
   });
 
   LocalGpuDevice copyWith({bool? selected}) => LocalGpuDevice(
@@ -89,7 +93,35 @@ class LocalGpuDevice {
         memoryCheckSpeedGbps: memoryCheckSpeedGbps,
         memoryError: memoryError,
         isIntegrated: isIntegrated,
+        pciId: pciId,
       );
+}
+
+/// Which of the GPUs [names] a saved selection means now. Vulkan can number
+/// the cards differently after a driver or hardware change, so the saved
+/// indices are matched by card name; otherwise a card the user keeps for
+/// themselves could silently be used. Null [savedIndices]: never chosen, all.
+Set<int> resolveGpuSelection(
+  List<String> names,
+  List<int>? savedIndices,
+  List<String>? savedNames,
+) {
+  final all = {for (var i = 0; i < names.length; i++) i};
+  if (savedIndices == null) return all;
+  final saved = savedIndices.toSet();
+  if (savedNames == null || savedNames.isEmpty) return saved.intersection(all);
+  final result = <int>{};
+  final unused = {...all};
+  for (var i = 0; i < savedNames.length; i++) {
+    // Identical cards are matched in order, so deselected ones claim theirs.
+    final match = unused.contains(i) && names[i] == savedNames[i]
+        ? i
+        : unused.toList().firstWhereOrNull((n) => names[n] == savedNames[i]);
+    if (match == null) continue;
+    unused.remove(match);
+    if (saved.contains(i)) result.add(match);
+  }
+  return result;
 }
 
 class LocalCpuDevice {
@@ -230,6 +262,27 @@ class ClusterService extends GetxService {
   final split = <ClusterShare>[].obs;
   final localGpuDevices = <LocalGpuDevice>[].obs;
   final localCpuDevice = Rxn<LocalCpuDevice>();
+
+  /// GPUs the current model was loaded with. Changing the selection only
+  /// affects the next load, so the UI offers a reload when they differ.
+  final loadedGpuIndices = <int>[].obs;
+
+  List<LocalGpuDevice> get selectedLocalGpus =>
+      localGpuDevices.where((d) => d.selected).toList();
+
+  bool get gpuSelectionChangedSinceLoad {
+    final now = {for (final d in selectedLocalGpus) d.index};
+    return now.length != loadedGpuIndices.length ||
+        !now.containsAll(loadedGpuIndices);
+  }
+
+  /// Hands the saved GPU selection to the native engine. Until this ran the
+  /// engine would use every GPU, so it must precede any load or worker start.
+  Future<void> ensureGpuSelection() async {
+    if (isDesktopBridge && localGpuDevices.isEmpty) {
+      await refreshLocalGpuDevices(benchmark: false);
+    }
+  }
   final freeStorageBytes = RxnInt();
 
   /// How many CPU cores this device's inference may use (0: all).
@@ -356,6 +409,28 @@ class ClusterService extends GetxService {
   Future<void> refreshLocalGpuDevices({bool benchmark = true}) async {
     if (!isDesktopBridge || !LinuxLlamaEngine.bridgeAvailable) return;
     final names = LinuxLlamaEngine.gpuNames;
+    final restored = resolveGpuSelection(
+      names,
+      _hive
+          .getSetting<List>(AppConstants.keyClusterGpuSelection)
+          ?.whereType<num>()
+          .map((i) => i.toInt())
+          .toList(),
+      _hive
+          .getSetting<List>(AppConstants.keyClusterGpuNames)
+          ?.whereType<String>()
+          .toList(),
+    );
+    bool isSelected(int i) =>
+        localGpuDevices.firstWhereOrNull((d) => d.index == i)?.selected ??
+        restored.contains(i);
+    // Before the benchmark: it skips GPUs that are not selected.
+    if (names.isNotEmpty) {
+      LinuxLlamaEngine.setGpuSelection([
+        for (var i = 0; i < names.length; i++)
+          if (isSelected(i)) i
+      ]);
+    }
     final speeds =
         benchmark ? LinuxLlamaEngine.gpuMemorySpeeds : <double>[];
     final checkSpeeds =
@@ -363,13 +438,8 @@ class ClusterService extends GetxService {
     final errored =
         benchmark ? LinuxLlamaEngine.gpuMemoryErrors : <bool>[];
     final integrated = LinuxLlamaEngine.gpuIntegrated;
-    final savedSelection =
-        _hive.getSetting<List>(AppConstants.keyClusterGpuSelection);
-    final selectedIndices =
-        savedSelection?.whereType<num>().map((i) => i.toInt()).toSet();
     final devices = <LocalGpuDevice>[];
     for (var i = 0; i < names.length; i++) {
-      final old = localGpuDevices.firstWhereOrNull((d) => d.index == i);
       devices.add(LocalGpuDevice(
         index: i,
         name: names[i],
@@ -378,16 +448,15 @@ class ClusterService extends GetxService {
         memorySpeedGbps: speeds.length > i ? speeds[i] : 0,
         memoryCheckSpeedGbps: checkSpeeds.length > i ? checkSpeeds[i] : 0,
         memoryError: errored.isNotEmpty && errored[i],
-        selected: old?.selected ??
-            (selectedIndices == null || selectedIndices.contains(i)),
+        selected: isSelected(i),
         isIntegrated: i < integrated.length && integrated[i],
+        pciId: LinuxLlamaEngine.gpuPciId(i),
       ));
     }
 
     localGpuDevices.assignAll(devices);
-    LinuxLlamaEngine.setGpuSelection(
-        devices.where((d) => d.selected).map((d) => d.index).toList());
-    await _saveGpuSelection();
+    // No GPU found (e.g. driver missing): keep the saved choice for later.
+    if (devices.isNotEmpty) await _saveGpuSelection();
   }
 
   void refreshLocalCpuDevice() {
@@ -506,13 +575,15 @@ class ClusterService extends GetxService {
     unawaited(_saveGpuSelection());
   }
 
-  Future<void> _saveGpuSelection() {
+  Future<void> _saveGpuSelection() async {
     final selection =
         localGpuDevices.where((d) => d.selected).map((d) => d.index).toList();
     // -1 marks an explicit "no GPU" selection (CPU-only worker) so it is
     // distinguishable from "never selected" (all GPUs) in the native bridge.
     if (selection.isEmpty) selection.add(-1);
-    return _hive.setSetting(AppConstants.keyClusterGpuSelection, selection);
+    final names = [for (final d in localGpuDevices) d.name];
+    await _hive.setSetting(AppConstants.keyClusterGpuSelection, selection);
+    await _hive.setSetting(AppConstants.keyClusterGpuNames, names);
   }
 
   @override
@@ -612,14 +683,15 @@ class ClusterService extends GetxService {
           50052;
       _workerRequested.value = true;
       worker.value = const ClusterWorkerStatus(state: 'starting');
+      await ensureGpuSelection();
       // Serve the RPC worker with the configured CPU core count too.
       await LinuxLlamaEngine.startWorker(
           port: port,
           threads: cpuThreads.value > 0 ? cpuThreads.value : null);
       await Future.delayed(const Duration(milliseconds: 300));
-      if (LinuxLlamaEngine.gpuNames.isNotEmpty) {
+      if (selectedLocalGpus.isNotEmpty) {
         deviceName =
-            '${Platform.isWindows ? 'Windows' : 'Linux'} desktop · ${LinuxLlamaEngine.gpuNames.join(' + ')}';
+            '${Platform.isWindows ? 'Windows' : 'Linux'} desktop · ${selectedLocalGpus.map((d) => d.name).join(' + ')}';
       }
       worker.value = ClusterWorkerStatus(
         state: LinuxLlamaEngine.workerRunning ? 'running' : 'error',
@@ -636,8 +708,14 @@ class ClusterService extends GetxService {
       // Unrestricted battery keeps Android (Samsung especially) from moving
       // the worker to slow cores once it gets busy.
       final status = await LlamaCluster.workerStatus();
-      if (!status.batteryUnrestricted)
+      // Asked once: the worker starts with every app launch, and a "no" is
+      // an answer. It can still be changed in the Android settings.
+      const asked = 'cluster_battery_prompted';
+      if (!status.batteryUnrestricted &&
+          _hive.getSetting<bool>(asked) != true) {
+        await _hive.setSetting(asked, true);
         await LlamaCluster.requestBatteryUnrestricted();
+      }
     }
     _workerRequested.value = true;
     worker.value = const ClusterWorkerStatus(state: 'starting');
@@ -998,6 +1076,9 @@ class ClusterService extends GetxService {
   Future<int> applyForNextLoad(String modelPath, {String? modelName}) async {
     split.clear();
     if (!isSupported) return 0;
+    await ensureGpuSelection();
+    loadedGpuIndices
+        .assignAll([for (final d in selectedLocalGpus) d.index]);
     if (!canBeMaster) {
       // iPad/iPhone can lend compute as a worker but cannot host a split:
       // never hand the native engine a worker list it answers with IOS_MASTER.
@@ -1279,7 +1360,6 @@ class ClusterService extends GetxService {
     final context = Get.context;
     // No UI context (headless/automation): share with the workers.
     if (context == null) return true;
-    if (context == null) return false;
     final share = await showAppSheet<bool>(
       context,
       title: 'This model fits on this phone',

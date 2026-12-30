@@ -44,7 +44,7 @@ You don't need the Flutter app on the NAS.
 - **Read-only** storage; path-sandboxed to share roots (`..` cannot escape).
 - **No authentication yet** — bind to a trusted LAN / Tailscale. (See the
   restructure plan; add token/mTLS before exposing beyond a trusted network.)
-- Content key is **SHA-256**, matching the Dart `SharedStorageService`.
+- Content key is **SHA-256**.
 - **Multi-source parallel download** currently lives in the Dart layer
   (`MultiSourceDownloader`); this server provides Range + manifest so any
   client can drive it. A native Rust scheduler is the next step.

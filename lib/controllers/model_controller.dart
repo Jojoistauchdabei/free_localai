@@ -16,11 +16,14 @@ import '../core/constants.dart';
 import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import '../services/cluster_service.dart';
+import '../services/localmaxxer_engine.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
 import '../services/tarkh_apple_engine_service.dart';
 import '../services/tarkh_local_engine_service.dart';
 import '../services/tarkh_model_files.dart';
 import 'settings_controller.dart';
+
+enum TarkhLoadPhase { preparing, waiting, cancelling, activating }
 
 enum _ModelLoadAction { cancel, unloadAndContinue, continueLoad }
 
@@ -54,7 +57,27 @@ class ModelController extends GetxController {
   /// list but tell us whether a vision model can read images yet.
   final visionFiles = <String>{}.obs;
   final isImporting = false.obs;
-  final isLoadingTarkh = false.obs;
+  final tarkhLoadPhase = Rxn<TarkhLoadPhase>();
+  bool get isLoadingTarkh => tarkhLoadPhase.value != null;
+  bool _loadInProgress = false;
+  late Completer<void> _cancelLoad;
+
+  void cancelTarkhLoad() {
+    final phase = tarkhLoadPhase.value;
+    if (phase != TarkhLoadPhase.preparing && phase != TarkhLoadPhase.waiting) {
+      return;
+    }
+    tarkhLoadPhase.value = TarkhLoadPhase.cancelling;
+    _cancelLoad.complete();
+  }
+
+  // Read-only probes can finish in the background. Always await a native
+  // start, so a late port can be stopped before allowing another load.
+  Future<T?> _untilCancelled<T>(Future<T> request) => Future.any<T?>([
+        request,
+        _cancelLoad.future.then<T?>((_) => null),
+      ]);
+
   int _tarkhActivationSerial = 0;
   final loadingTarkhModelName = ''.obs;
   final customModels = <AiModel>[].obs;
@@ -317,11 +340,14 @@ class ModelController extends GetxController {
 
   bool _isAuxiliaryImageFile(String filename) {
     final lower = filename.toLowerCase();
+    // The DeepSeek V4.1 Engram tensor is a GGUF sidecar loaded together with
+    // the primary model, never a standalone chat model.
+    if (lower == 'engram-deepseek-v4.1-flash-1214-iq4_nl.gguf') return true;
     // GGUF vision projectors ride along with their model; never list or
     // load them as models of their own.
     if (lower.endsWith('.gguf') && lower.contains('mmproj')) return true;
     // Tarkh companion files (PLE table, drafters) ride along with their model.
-    if (lower.endsWith('.tarkh') && lower.contains('ple')) return true;
+    if (TarkhModelFiles.isPleTable(filename)) return true;
     if (lower.endsWith('.pack') || lower.endsWith('.bin')) return true;
     return lower == 'taesd.safetensors' ||
         lower.startsWith('taesd-') ||
@@ -484,6 +510,9 @@ class ModelController extends GetxController {
       model.filename,
       if (model.hasVisionProjector && isVisionFileReady(model))
         model.mmprojFilename,
+      if (model.extraShardFilename.isNotEmpty &&
+          await _download.isModelDownloaded(model.extraShardFilename))
+        model.extraShardFilename,
     ];
     final saved = <String>[];
     for (final name in files) {
@@ -505,7 +534,7 @@ class ModelController extends GetxController {
         'Saved to Downloads',
         saved.length == 1
             ? '${saved.first} is in your Downloads folder.'
-            : '${saved.length} files (model + vision file) are in your Downloads folder.',
+            : '${saved.length} files (model and companion) are in your Downloads folder.',
         tone: ToastTone.success,
       );
     }
@@ -650,7 +679,9 @@ class ModelController extends GetxController {
   }
 
   Future<void> loadModel(String filename) async {
-    if (_inference.isLoadingModel.value || isLoadingTarkh.value) {
+    if (_loadInProgress ||
+        _inference.isLoadingModel.value ||
+        _localImage.isLoadingModel.value) {
       showToast(
         'Model Loading',
         'Another model is already loading.',
@@ -658,6 +689,15 @@ class ModelController extends GetxController {
       );
       return;
     }
+    _loadInProgress = true;
+    try {
+      await _loadModel(filename);
+    } finally {
+      _loadInProgress = false;
+    }
+  }
+
+  Future<void> _loadModel(String filename) async {
     final path = await _download.modelPath(filename);
     final model = availableModels.firstWhereOrNull(
       (m) => m.filename == filename,
@@ -670,24 +710,57 @@ class ModelController extends GetxController {
       );
       return;
     }
-    final engineChoice = await _chooseEngineFor(filename, path);
+    final imageModel = isImageModel(model ??
+        AiModel(
+          name: filename,
+          filename: filename,
+          url: '',
+          size: '',
+          description: '',
+          template: '',
+        ));
+    if (imageModel && !LocalImageService.canHostImage) {
+      showToast(
+        'Image runtime unavailable',
+        'Install sd-cli next to the app or set PRIVATELM_SD_CLI to its absolute path.',
+        tone: ToastTone.warning,
+      );
+      return;
+    }
+    String? extraShardPath;
+    if (model != null && model.extraShardFilename.isNotEmpty) {
+      if (!await _download.isModelDownloaded(model.extraShardFilename)) {
+        showToast(
+          'Required model file missing',
+          'Import ${model.extraShardFilename} into the model folder, then load DeepSeek again.',
+          tone: ToastTone.error,
+          duration: const Duration(seconds: 7),
+        );
+        return;
+      }
+      extraShardPath = await _download.modelPath(model.extraShardFilename);
+    }
+    final engineChoice =
+        imageModel ? 'sd' : await _chooseEngineFor(filename);
     if (engineChoice == 'cancel') return;
     if (engineChoice == 'tarkh') {
-      if (isLoadingTarkh.value) return;
-      isLoadingTarkh.value = true;
+      _cancelLoad = Completer<void>();
+      tarkhLoadPhase.value = TarkhLoadPhase.preparing;
       loadingTarkhModelName.value = filename;
       try {
         await _loadTarkhModel(filename, path);
       } catch (error) {
-        showToast('Tarkh', '$error', tone: ToastTone.error);
+        if (!_cancelLoad.isCompleted) {
+          showToast('Tarkh', 'Could not load $filename. $error',
+              tone: ToastTone.error);
+        }
       } finally {
-        isLoadingTarkh.value = false;
+        if (!_cancelLoad.isCompleted) _cancelLoad.complete();
+        tarkhLoadPhase.value = null;
         loadingTarkhModelName.value = '';
       }
       return;
     }
-    // Ein anderes Modell braucht den RAM der Tarkh-Engine.
-    await _stopTarkhEngine();
     final isLiteRt = filename.toLowerCase().endsWith('.litertlm') ||
         model?.runtime == AiModel.runtimeLiteRt;
     // The LiteRT engine is Android-only: say so instead of letting it throw.
@@ -758,20 +831,25 @@ class ModelController extends GetxController {
       isLiteRt: isLiteRt,
     );
     if (loadAction == _ModelLoadAction.cancel) return;
+    if (isLiteRt && !await _confirmLiteRtGpuWarning()) return;
+    // Keep the current engine until the user has confirmed every prompt.
     if (loadAction == _ModelLoadAction.unloadAndContinue) {
       await unloadModel();
+    } else {
+      await _stopTarkhEngine();
     }
-    if (isLiteRt && !await _confirmLiteRtGpuWarning()) return;
 
-    if (isImageModel(model ??
-        AiModel(
-          name: filename,
-          filename: filename,
-          url: '',
-          size: '',
-          description: '',
-          template: '',
-        ))) {
+    if (imageModel) {
+      if (LocalImageService.isDesktop) {
+        final result = await _localImage.loadModel(path, modelName: filename);
+        final ready = !result.startsWith('ERROR:') &&
+            _localImage.isModelLoaded.value &&
+            _localImage.loadedModelName.value == filename;
+        if (ready) await _settings.setInferenceMode('local');
+        showToast(ready ? 'Image Model' : 'Model Not Loaded', result,
+            tone: ready ? ToastTone.success : ToastTone.warning);
+        return;
+      }
       // Auto-download TAESD for fast VAE decode if not present
       String? taesdPath;
       try {
@@ -804,6 +882,7 @@ class ModelController extends GetxController {
           modelName: filename, taesdPath: taesdPath);
 
       final isError = !_localImage.isModelLoaded.value;
+      if (!isError) await _settings.setInferenceMode('local');
       showToast(
         isError ? 'Model Not Loaded' : 'Image Model',
         result,
@@ -834,6 +913,7 @@ class ModelController extends GetxController {
         modelRuntime: model?.runtime,
         enableLiteRtVision: model != null && isLiteRt && isVisionModel(model),
         mmprojPath: mmprojPath,
+        extraShardPath: extraShardPath,
       );
       if (_inference.isModelLoaded.value) {
         final fallbackToText = result.toLowerCase().contains('text-only');
@@ -849,23 +929,18 @@ class ModelController extends GetxController {
         await _settings.setInferenceMode('local');
         showToast('Model Loaded', result, tone: ToastTone.success);
       } else {
-        _showLoadFailedSheet(filename, result);
+        showLoadFailedSheet(filename, result);
       }
     }
   }
 
-  /// Fragt, mit welcher Engine das Modell laufen soll, wenn es mehr als eine
-  /// Möglichkeit gibt. Gibt die Engine-ID zurück (llama, litert, tarkh-local,
-  /// tarkh-server) oder null, wenn keine Engine passt.
   /// Wählt die Engine: `.tarkh` läuft ausschließlich über Tarkh (keine
   /// Auswahl), GGUF kann llama.cpp oder Tarkh nutzen – dann entscheidet
   /// der Nutzer.
-  Future<String?> _chooseEngineFor(String filename, String path) async {
+  Future<String?> _chooseEngineFor(String filename) async {
     final lower = filename.toLowerCase();
     if (lower.endsWith('.tarkh')) return 'tarkh';
-    if (lower.endsWith('.litertlm') || lower.endsWith('.safetensors')) {
-      return 'continue';
-    }
+    if (!lower.endsWith('.gguf')) return 'continue';
     final localEngine =
         TarkhLocalEngineService.supported || TarkhAppleEngineService.supported;
     final canTarkh = localEngine ||
@@ -877,7 +952,7 @@ class ModelController extends GetxController {
     if (context == null) return 'llama';
     final choice = await showAppSheet<String>(
       context,
-      title: 'Engine wählen',
+      title: 'Choose engine',
       subtitle: filename,
       builder: (ctx) => Column(
         mainAxisSize: MainAxisSize.min,
@@ -891,9 +966,7 @@ class ModelController extends GetxController {
           ListTile(
             leading: const Icon(Icons.hub_rounded),
             title: const Text('Tarkh'),
-            subtitle: Text(localEngine
-                ? 'quanta_core · dieses Gerät'
-                : 'quanta_core · Server im LAN'),
+            subtitle: Text(localEngine ? 'On this device' : 'Remote server'),
             onTap: () => Navigator.of(ctx).pop('tarkh'),
           ),
           const SizedBox(height: 8),
@@ -914,26 +987,40 @@ class ModelController extends GetxController {
       final model = availableModels.firstWhereOrNull(
         (m) => m.filename == filename,
       );
-      if (!await File(path).exists()) {
+      final file = File(path);
+      final bytes = await file.exists() ? await file.length() : 0;
+      if (_cancelLoad.isCompleted) return;
+      if (bytes == 0) {
         showToast(
           'Tarkh',
-          'Modelldatei nicht gefunden.',
+          '$filename is missing or empty. Import or download it again.',
           tone: ToastTone.error,
         );
         return;
       }
-      final bytes = await _modelFileBytes(filename, path, model);
+      fileSizes[filename] = bytes;
       if (model != null && _isIncompleteCatalogFile(model, bytes)) {
         showToast(
           'Tarkh',
-          'Modelldatei unvollständig. Bitte erneut herunterladen.',
+          '$filename is incomplete. Download it again.',
           tone: ToastTone.error,
         );
         return;
       }
-      await _inference.unloadModel();
-      await _localImage.unloadModel();
+      if (_inference.isGenerating.value ||
+          _localImage.isGenerating.value ||
+          TarkhEngine.shared.isGenerating) {
+        showToast(
+            'Tarkh', 'Wait for generation to finish before switching models.',
+            tone: ToastTone.warning);
+        return;
+      }
+      if (_inference.isModelLoaded.value) await _inference.unloadModel();
+      if (_cancelLoad.isCompleted) return;
+      if (_localImage.isModelLoaded.value) await _localImage.unloadModel();
+      if (_cancelLoad.isCompleted) return;
       await _stopTarkhEngine();
+      if (_cancelLoad.isCompleted) return;
     }
     final siblings = <String>[];
     try {
@@ -974,20 +1061,24 @@ class ModelController extends GetxController {
         ? TarkhEngine.shared
         : TarkhEngine(baseUrl: 'http://127.0.0.1:$port', apiKey: '');
     if (port == null) {
-      if (startError != null && startError.isNotEmpty) {
+      if (_cancelLoad.isCompleted) return;
+      if (localSupported) {
         showToast(
           'Tarkh',
-          startError,
+          'Could not start Tarkh on this device. ${startError ?? ''}'.trim(),
           tone: ToastTone.error,
           duration: const Duration(seconds: 6),
         );
         return;
       }
-      final url = await engine.ensureServer();
+      final url = await engine.ensureServer(
+        cancelled: () => _cancelLoad.isCompleted,
+      );
+      if (_cancelLoad.isCompleted) return;
       if (url == null) {
         showToast(
           'Tarkh',
-          'Bitte einen eindeutigen Server in den Einstellungen auswählen.',
+          'Choose a server in Settings → Tarkh server, then try again.',
           tone: ToastTone.error,
           duration: const Duration(seconds: 6),
         );
@@ -997,6 +1088,8 @@ class ModelController extends GetxController {
 
     var activated = false;
     try {
+      if (_cancelLoad.isCompleted) return;
+      tarkhLoadPhase.value = TarkhLoadPhase.waiting;
       // A local process needs warm-up time; a saved remote server need not
       // block the UI for minutes when it is simply offline or unauthorized.
       final deadline = DateTime.now().add(
@@ -1007,23 +1100,27 @@ class ModelController extends GetxController {
       var ready = false;
       String? failureReason;
       final initialConnection = engine.connectionSnapshot;
+      late TarkhEngine probe;
       final serverUrl = initialConnection.baseUrl;
       var credential = initialConnection.apiKey;
-      bool isCurrentConnection() => engine.connectionSnapshot == initialConnection;
+      bool isCurrentConnection() =>
+          engine.connectionSnapshot == initialConnection;
       do {
+        if (_cancelLoad.isCompleted) return;
         if (!isCurrentConnection()) {
-          showToast('Tarkh', 'Server wurde während des Ladens geändert.',
+          showToast('Tarkh', 'Server changed during loading. Try again.',
               tone: ToastTone.warning);
           return;
         }
         // Never obtain a credential from a mutable settings getter after an
         // asynchronous operation. The probe always owns a fixed URL/key pair.
-        final probe = TarkhEngine(baseUrl: serverUrl, apiKey: credential);
-        final availability = await probe.checkAvailability();
+        probe = tarkhProbe(serverUrl, credential);
+        final availability = await _untilCancelled(probe.checkAvailability());
+        if (availability == null || _cancelLoad.isCompleted) return;
         if (!isCurrentConnection()) {
           showToast(
             'Tarkh',
-            'Server wurde während des Ladens geändert.',
+            'Server changed during loading. Try again.',
             tone: ToastTone.warning,
           );
           return;
@@ -1032,14 +1129,17 @@ class ModelController extends GetxController {
           ready = true;
           break;
         }
-        failureReason = availability.reason;
+        final reason = availability.reason ?? '';
         if (port == null &&
-            (failureReason?.contains('HTTP 401') == true ||
-                failureReason?.contains('HTTP 403') == true)) {
-          if (askedKey) break;
+            (reason.contains('HTTP 401') || reason.contains('HTTP 403'))) {
+          if (askedKey) {
+            failureReason =
+                'Access denied. Check the API key in Settings → Tarkh server.';
+            break;
+          }
           final enteredKey = await _promptTarkhApiKey(serverUrl);
           if (!isCurrentConnection()) return;
-          if (enteredKey == null || enteredKey.isEmpty) break;
+          if (enteredKey == null || enteredKey.isEmpty) return;
           credential = enteredKey;
           askedKey = true;
           continue;
@@ -1050,19 +1150,25 @@ class ModelController extends GetxController {
             attempt % 3 == 0) {
           final local = Get.find<TarkhLocalEngineService>();
           await local.refresh();
+          if (_cancelLoad.isCompleted) return;
           if (!local.running.value) {
             final tail = _engineOutputTail(local.lastOutput.value);
-            failureReason =
-                tail.isEmpty ? 'Die lokale Tarkh-Engine wurde beendet.' : tail;
+            failureReason = tail.isEmpty
+                ? 'Tarkh stopped before the model was ready. Try a smaller model.'
+                : tail;
             break;
           }
         }
         await Future.delayed(const Duration(seconds: 1));
       } while (DateTime.now().isBefore(deadline));
+      if (_cancelLoad.isCompleted) return;
       if (!ready) {
         showToast(
           'Tarkh',
-          failureReason ?? 'Server nicht rechtzeitig bereit.',
+          failureReason ??
+              (port == null
+                  ? 'Tarkh is not ready. Check the connection and model in Settings → Tarkh server.'
+                  : 'Tarkh took too long to load $filename. Retry or choose a smaller model.'),
           tone: ToastTone.error,
           duration: const Duration(seconds: 8),
         );
@@ -1071,39 +1177,43 @@ class ModelController extends GetxController {
 
       List<String> models;
       try {
-        models = await TarkhEngine(baseUrl: serverUrl, apiKey: credential).models();
+        final result = await _untilCancelled(probe.models());
+        if (result == null || _cancelLoad.isCompleted) return;
+        models = result;
       } catch (_) {
-        models = const [];
+        if (!_cancelLoad.isCompleted) {
+          showToast('Tarkh', 'Could not read the model list. Try again.',
+              tone: ToastTone.error);
+        }
+        return;
       }
       if (!isCurrentConnection()) {
-        showToast('Tarkh', 'Server wurde während des Ladens geändert.',
+        showToast('Tarkh', 'Server changed during loading. Try again.',
             tone: ToastTone.warning);
         return;
       }
-      final desired = _normalizedTarkhModel(filename);
-      final matches =
-          models.where((id) => _normalizedTarkhModel(id) == desired).toList();
-      // The embedded engine has its own single-model alias. On a remote host
-      // do not pretend that a different first model is the file chosen by the user.
-      final modelId = matches.length == 1
-          ? matches.single
-          : port != null && models.length == 1
-              ? models.single
-              : null;
+      final modelId = TarkhModelFiles.selectModelId(
+        filename,
+        models,
+        embedded: port != null,
+      );
       if (modelId == null) {
         showToast(
           'Tarkh',
-          'Der Server bietet dieses Modell nicht eindeutig an. Bitte in den Tarkh-Einstellungen ein Servermodell wählen.',
+          port == null
+              ? 'No unique match for $filename. Choose a model in Settings → Tarkh server.'
+              : 'Tarkh could not identify $filename. Check the model files and retry.',
           tone: ToastTone.warning,
           duration: const Duration(seconds: 8),
         );
         return;
       }
+      tarkhLoadPhase.value = TarkhLoadPhase.activating;
       if (port != null) {
         TarkhEngine.localServerUrl.value = serverUrl;
         TarkhEngine.localModelId.value = modelId;
         TarkhEngine.loadedModelName.value = filename;
-        await _settings.setInferenceMode('tarkh');
+        await _selectTarkhMode();
         TarkhEngine.settingsRevision.value++;
       } else {
         await activateTarkhRemoteModel(
@@ -1116,7 +1226,7 @@ class ModelController extends GetxController {
       activated = true;
       showToast(
         'Model Loaded',
-        '$modelId läuft über Tarkh · $serverUrl',
+        '$modelId is ready in Tarkh · $serverUrl',
         tone: ToastTone.success,
       );
     } finally {
@@ -1129,12 +1239,22 @@ class ModelController extends GetxController {
     }
   }
 
-  String _normalizedTarkhModel(String id) => id
-      .split(RegExp(r'[/\\]'))
-      .last
-      .replaceFirst(RegExp(r'\.(?:tarkh|gguf)$', caseSensitive: false), '')
-      .trim()
-      .toLowerCase();
+  Future<void> _selectTarkhMode() async {
+    // setInferenceMode updates the UI before the settings write completes.
+    final previous = _settings.inferenceMode.value;
+    try {
+      await _settings.setInferenceMode('tarkh');
+    } catch (_) {
+      if (_settings.inferenceMode.value == 'tarkh') {
+        _settings.inferenceMode.value = previous;
+      }
+      rethrow;
+    }
+  }
+
+  @protected
+  TarkhEngine tarkhProbe(String url, String key) =>
+      TarkhEngine(baseUrl: url, apiKey: key);
 
   /// Activate an explicitly chosen remote model without replacing the local
   /// on-device llama/image engines or leaking a prior Tarkh server key.
@@ -1144,6 +1264,9 @@ class ModelController extends GetxController {
     required String apiKey,
     TarkhConnectionSnapshot? expectedConnection,
   }) async {
+    if (_loadInProgress && expectedConnection == null) {
+      throw StateError('Finish or cancel the current model load first.');
+    }
     final url = TarkhEngine.normalizeBaseUrl(baseUrl);
     final id = modelId.trim();
     final key = apiKey.trim();
@@ -1172,8 +1295,8 @@ class ModelController extends GetxController {
             (baseUrl: url, apiKey: key, modelId: id)) {
       throw StateError('Tarkh server settings changed while loading.');
     }
+    await _selectTarkhMode();
     TarkhEngine.loadedModelName.value = id;
-    await _settings.setInferenceMode('tarkh');
     TarkhEngine.settingsRevision.value++;
   }
 
@@ -1193,13 +1316,13 @@ class ModelController extends GetxController {
   Future<String?> _promptTarkhApiKey(String serverUrl) async {
     final context = Get.context;
     if (context == null) return null;
-    final controller = TextEditingController();
-    final key = await showDialog<String>(
+    var key = '';
+    return showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Tarkh API-Key · $serverUrl'),
+        title: Text('Tarkh API key · $serverUrl'),
         content: TextField(
-          controller: controller,
+          onChanged: (value) => key = value.trim(),
           obscureText: true,
           autofocus: true,
           decoration: const InputDecoration(hintText: 'tk-…'),
@@ -1207,17 +1330,15 @@ class ModelController extends GetxController {
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Abbrechen'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
-            child: const Text('Speichern'),
+            onPressed: () => Navigator.of(ctx).pop(key),
+            child: const Text('Connect'),
           ),
         ],
       ),
     );
-    controller.dispose();
-    return key?.trim();
   }
 
   Future<int> _modelFileBytes(
@@ -1326,7 +1447,9 @@ class ModelController extends GetxController {
         ? _inference.loadedModelName.value
         : _localImage.isModelLoaded.value
             ? _localImage.loadedModelName.value
-            : '';
+            : TarkhEngine.localServerUrl.value.isNotEmpty
+                ? TarkhEngine.loadedModelName.value
+                : '';
     final hasLoadedModel = loadedName.isNotEmpty;
     final isSameModelLoaded = hasLoadedModel && loadedName == filename;
     final loadedBytes = hasLoadedModel ? (fileSizes[loadedName] ?? 0) : 0;
@@ -1454,24 +1577,11 @@ class ModelController extends GetxController {
               color: warningSerious ? t.orange : null,
             ),
             const SizedBox(height: 20),
-            // A model is already loaded: the only choice is to swap it out.
             if (hasLoadedModel)
-              Row(children: [
-                Expanded(
-                  child: TonalButton.neutral(
-                    ctx,
-                    label: 'Cancel',
-                    onTap: () => pop(_ModelLoadAction.cancel),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: PrimaryButton(
-                    label: 'Unload & continue',
-                    onPressed: () => pop(_ModelLoadAction.unloadAndContinue),
-                  ),
-                ),
-              ])
+              PrimaryButton(
+                label: isSameModelLoaded ? 'Reload' : 'Switch model',
+                onPressed: () => pop(_ModelLoadAction.unloadAndContinue),
+              )
             else ...[
               PrimaryButton(
                 label: 'Continue',
@@ -1506,13 +1616,13 @@ class ModelController extends GetxController {
                   },
                 ),
               ],
-              const SizedBox(height: 10),
-              TonalButton.neutral(
-                ctx,
-                label: 'Cancel',
-                onTap: () => pop(_ModelLoadAction.cancel),
-              ),
             ],
+            const SizedBox(height: 10),
+            TonalButton.neutral(
+              ctx,
+              label: 'Cancel',
+              onTap: () => pop(_ModelLoadAction.cancel),
+            ),
           ],
         );
       },
@@ -1576,6 +1686,17 @@ class ModelController extends GetxController {
   Future<void> _stopTarkhEngine() async {
     TarkhEngine.shared.cancel();
     if (TarkhEngine.localServerUrl.value.isNotEmpty) {
+      // Clearing loopback exposes the saved remote endpoint. Never silently
+      // switch a local chat to that server after unloading or a failed swap.
+      if (_settings.inferenceMode.value == 'tarkh') {
+        try {
+          await _settings.setInferenceMode('local');
+        } catch (_) {
+          // Never let a failed settings write prevent engine cleanup or
+          // leave chat pointed at a saved remote server.
+          _settings.inferenceMode.value = 'local';
+        }
+      }
       await _stopTarkhNativeServices();
     }
     TarkhEngine.localServerUrl.value = '';
@@ -1925,6 +2046,10 @@ class ModelController extends GetxController {
 
   String _getFriendlyErrorMessage(String rawError) {
     final lower = rawError.toLowerCase();
+    final vramAt = rawError.indexOf(LocalMaxxerEngine.vramErrorPrefix);
+    if (vramAt >= 0) return rawError.substring(vramAt);
+    final hardwareAt = rawError.indexOf(LocalMaxxerHardware.errorPrefix);
+    if (hardwareAt >= 0) return rawError.substring(hardwareAt);
     if (_isClusterError(rawError)) {
       // "ERROR: Failed to load model — Exception: <message>"
       final at = rawError.lastIndexOf('Exception: ');
@@ -1963,7 +2088,7 @@ class ModelController extends GetxController {
     return 'The native AI engine encountered an unexpected error while loading the model. Please check the technical details below for more information.';
   }
 
-  void _showLoadFailedSheet(String filename, String result) {
+  void showLoadFailedSheet(String filename, String result) {
     final friendlyMsg = _getFriendlyErrorMessage(result);
     final context = Get.context;
     if (context == null) {
@@ -1974,6 +2099,7 @@ class ModelController extends GetxController {
     final showLiteRtTip = result.toLowerCase().contains('litert') ||
         filename.toLowerCase().endsWith('.litertlm');
     final isCluster = _isClusterError(result);
+    final isVram = result.contains(LocalMaxxerEngine.vramErrorPrefix);
     bool showDetails = false;
     showAppSheet<void>(
       context,
@@ -1992,6 +2118,9 @@ class ModelController extends GetxController {
                     'On each worker, open PrivateLM > Phone cluster and check that Worker is on and shows its QR code.'),
                 _buildTipRow(ctx, Icons.wifi_rounded,
                     'Keep every device on the same Wi-Fi. iPads must keep PrivateLM open.'),
+              ] else if (isVram) ...[
+                _buildTipRow(ctx, Icons.memory_rounded,
+                    'The model files are fine. You do not need to download them again.'),
               ] else ...[
                 _buildTipRow(ctx, Icons.delete_outline_rounded,
                     'Delete the model and try redownloading it completely.'),

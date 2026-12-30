@@ -3,12 +3,14 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart' show Scrollable;
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:hive/hive.dart';
 import 'package:privatelm/controllers/server_controller.dart';
 import 'package:privatelm/core/constants.dart';
 import 'package:privatelm/services/hive_service.dart';
+import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/inference_service.dart';
 import 'package:privatelm/services/server_monitor.dart';
 import 'package:privatelm/views/server_view.dart';
@@ -48,6 +50,8 @@ class _SlowInference extends InferenceService {
     int? maxTokens,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
+    GenerationHandle? handle,
+    String? conversationId,
   }) {
     emit = onToken;
     started.add(null);
@@ -88,7 +92,12 @@ void main() {
     final net = _LoopbackOnly();
     final widgetHttp = HttpOverrides.current;
 
+    const permission = MethodChannel('com.aichat.ai_chat/model_import');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
     setUp(() async {
+      messenger.setMockMethodCallHandler(permission, (call) async => true);
       HttpOverrides.global = null;
       IOOverrides.global = net;
       net.requested.clear();
@@ -107,6 +116,7 @@ void main() {
     });
 
     tearDown(() async {
+      messenger.setMockMethodCallHandler(permission, null);
       client.close(force: true);
       await inference.stopGeneration();
       await server.stopServer();

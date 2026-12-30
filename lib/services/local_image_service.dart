@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show File, Platform;
+import 'dart:io' show File, Platform, ProcessException;
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:image/image.dart' as img;
@@ -9,15 +9,22 @@ import '../core/ui.dart';
 import '../ffi/sd_ffi_bindings.dart';
 import 'app_log_service.dart';
 import 'hive_service.dart';
+import 'desktop_image_runner.dart';
 import 'sd_isolate_processor.dart';
 
 class LocalImageService extends GetxService {
   final HiveService _hive = Get.find<HiveService>();
 
-  /// Stable Diffusion only runs natively on Android (FFI) and iOS (method
-  /// channel). Desktop and web can neither load nor generate image models,
-  /// so they must never be advertised as image hosts.
-  static bool get canHostImage => Platform.isAndroid || Platform.isIOS;
+  static bool get isDesktop =>
+      Platform.isLinux || Platform.isMacOS || Platform.isWindows;
+  static bool get canHostImage =>
+      Platform.isAndroid ||
+      Platform.isIOS ||
+      (isDesktop && DesktopImageRunner.discover() != null);
+
+  DesktopImageRunner? _desktop;
+  bool get isBusy =>
+      isLoadingModel.value || _nativeJobRunning || isGenerating.value;
 
   final isModelLoaded = false.obs;
   final isLoadingModel = false.obs;
@@ -153,9 +160,34 @@ class LocalImageService extends GetxService {
           'then load the model.';
     }
 
+    final executable = isDesktop ? DesktopImageRunner.discover() : null;
+    if (isDesktop && executable == null) {
+      return 'ERROR: Install sd-cli next to the app or set PRIVATELM_SD_CLI to its absolute path.';
+    }
+    isLoadingModel.value = true;
     try {
+      if (isDesktop) {
+        loadingModelName.value =
+            modelName ?? File(modelPath).uri.pathSegments.last;
+        final file = File(modelPath);
+        if (!await file.exists() ||
+            await file.length() == 0 ||
+            !RegExp(r'\.(safetensors|gguf)$', caseSensitive: false)
+                .hasMatch(modelPath)) {
+          return 'ERROR: Select a non-empty Stable Diffusion checkpoint (.safetensors or .gguf).';
+        }
+        final name = modelName ?? file.uri.pathSegments.last;
+        await _hive.setSetting(
+            AppConstants.keyImageModelPath, file.absolute.path);
+        await _hive.setSetting(AppConstants.keyImageModelName, name);
+        _desktop = DesktopImageRunner(executable!, file.absolute.path);
+        loadedModelName.value = name;
+        isModelLoaded.value = true;
+        currentBackend.value = Backend.cpu;
+        return 'Image model selected. sd-cli loads it on each generation.';
+      }
       if (isModelLoaded.value) {
-        await unloadModel();
+        await _unloadModel();
       }
 
       loadingModelName.value = modelName ?? modelPath.split('/').last;
@@ -331,15 +363,25 @@ class LocalImageService extends GetxService {
       );
       return 'Could not load this model. Try CyberRealistic, Realistic Vision, or AbsoluteReality - these work reliably on most devices.\n\nTechnical detail: All backend candidates failed.';
     } catch (e) {
+      if (isDesktop) {
+        return 'ERROR: Could not select image model. Check file access and storage.';
+      }
       isModelLoaded.value = false;
       isLoadingModel.value = false;
       Get.find<AppLogService>().error('Image model load exception',
           details: 'model=${modelName ?? modelPath.split('/').last}, error=$e');
       return 'Could not load this model. Try CyberRealistic, Realistic Vision, or AbsoluteReality - these work reliably on most devices.\n\nTechnical detail: $e';
+    } finally {
+      isLoadingModel.value = false;
     }
   }
 
   Future<void> unloadModel() async {
+    if (isLoadingModel.value) return;
+    await _unloadModel();
+  }
+
+  Future<void> _unloadModel() async {
     // Tearing down the isolate while sd.cpp is mid-render leaks the native
     // context (GBs) and can crash, so wait until the job has finished.
     if (_nativeJobRunning) {
@@ -350,6 +392,7 @@ class LocalImageService extends GetxService {
       );
       return;
     }
+    _desktop = null;
     print('[LocalImageService] Unloading model...');
     isModelLoaded.value = false;
     loadedModelName.value = '';
@@ -398,6 +441,7 @@ class LocalImageService extends GetxService {
 
   void cancelGeneration() {
     _jobId++;
+    _desktop?.cancel();
     if (isGenerating.value) {
       print('[LocalImageService] Generation cancelled by user');
       isGenerating.value = false;
@@ -406,9 +450,28 @@ class LocalImageService extends GetxService {
 
   Future<Uint8List?> generateImage({
     required String prompt,
+    int? size,
     void Function(int step, int totalSteps)? onProgress,
   }) async {
     lastFailureReason = null;
+    if (prompt.trim().isEmpty ||
+        prompt.contains('\x00') ||
+        prompt.length > 4096) {
+      lastFailureReason = 'Use a prompt of 1–4096 characters without NUL.';
+      return null;
+    }
+    if (size != null &&
+        (size < 256 ||
+            size > 512 ||
+            size % 64 != 0 ||
+            (Platform.isIOS && size != 512))) {
+      lastFailureReason = 'Unsupported image size.';
+      return null;
+    }
+    if (isLoadingModel.value || !isModelLoaded.value) {
+      lastFailureReason = 'Load an image model first.';
+      return null;
+    }
     if (_nativeJobRunning) {
       lastFailureReason = 'The previous image is still finishing in the '
           'background. Try again in a few seconds.';
@@ -419,6 +482,7 @@ class LocalImageService extends GetxService {
     try {
       final bytes = await _generateImage(
         prompt: prompt,
+        size: size,
         onProgress: (step, total) {
           if (jobId == _jobId) onProgress?.call(step, total);
         },
@@ -431,10 +495,11 @@ class LocalImageService extends GetxService {
 
   Future<Uint8List?> _generateImage({
     required String prompt,
+    int? size,
     void Function(int step, int totalSteps)? onProgress,
   }) async {
     if (!isModelLoaded.value) return null;
-    if (!Platform.isIOS && _processor == null) return null;
+    if (!Platform.isIOS && _desktop == null && _processor == null) return null;
     if (isGenerating.value) return null;
 
     isGenerating.value = true;
@@ -458,8 +523,8 @@ class LocalImageService extends GetxService {
         }
       }
 
-      final selectedImageSize = _hive.getSetting<int>(
-              AppConstants.keyImageGenSize,
+      final selectedImageSize = size ??
+          _hive.getSetting<int>(AppConstants.keyImageGenSize,
               defaultValue: AppConstants.defaultImageGenSize) ??
           AppConstants.defaultImageGenSize;
       final autoImageSize = currentBackend.value == Backend.cpu
@@ -470,7 +535,31 @@ class LocalImageService extends GetxService {
           : selectedImageSize.clamp(256, 512).toInt();
 
       print(
-          '[LocalImageService] generateImage start: prompt="$prompt", backend=${currentBackend.value.displayName}, size=${imageSize}x$imageSize, steps=$effectiveSteps, availableRam=${availableRamMb}MB, sizeMode=${selectedImageSize == 0 ? "auto" : "fixed"}');
+          '[LocalImageService] generateImage start: backend=${currentBackend.value.displayName}, size=${imageSize}x$imageSize, steps=$effectiveSteps, availableRam=${availableRamMb}MB, sizeMode=${selectedImageSize == 0 ? "auto" : "fixed"}');
+
+      final desktop = _desktop;
+      if (desktop != null) {
+        try {
+          return await desktop.generate(
+              prompt: prompt,
+              size: imageSize,
+              steps: effectiveSteps,
+              onProgress: onProgress);
+        } on TimeoutException {
+          lastFailureReason = 'sd-cli timed out after 15 minutes.';
+        } on StateError catch (e) {
+          lastFailureReason = e.message;
+        } on ProcessException {
+          lastFailureReason =
+              'Could not start sd-cli. Check its location and permissions.';
+        } catch (_) {
+          lastFailureReason =
+              'sd-cli did not produce a valid PNG. Check disk space and model compatibility.';
+        } finally {
+          isGenerating.value = false;
+        }
+        return null;
+      }
 
       GenerationResult? result;
 

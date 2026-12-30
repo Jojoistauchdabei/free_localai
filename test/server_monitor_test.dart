@@ -50,6 +50,31 @@ void main() {
     expect(r.duration, const Duration(milliseconds: 7510));
   });
 
+  test('times each phase and keeps the one a cancelled request ended in', () {
+    final r = start('a');
+    after(20);
+    expect(r.phaseTime, const Duration(milliseconds: 20));
+    submit(r);
+    after(40);
+    expect(r.phaseTime, const Duration(milliseconds: 40));
+    r.engineStarted();
+    after(114500);
+    expect(r.phaseTime, const Duration(milliseconds: 114500));
+    expect(r.endedDuring, isNull);
+    r.cancel('Client disconnected');
+    after(60000);
+    r
+      ..engineStarted()
+      ..output('late')
+      ..complete();
+    expect(r.phase, ServerRequestPhase.cancelled);
+    expect(r.endedDuring, ServerRequestPhase.processing);
+    expect(r.phaseTime, const Duration(milliseconds: 114500));
+    expect(r.outputTokens, 0);
+    expect(r.timeToFirstOutput, isNull);
+    expect(monitor.active, isEmpty);
+  });
+
   test('reports nothing it cannot measure', () {
     for (final engine in [
       ServerEngine.litert,

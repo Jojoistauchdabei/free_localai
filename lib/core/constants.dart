@@ -29,6 +29,7 @@ class AppConstants {
 
   /// Automatically find and connect to the T3 Code server in the LAN.
   static const String keyT3AutoConnect = 't3_auto_connect';
+
   /// New T3 threads require approvals unless explicitly opted into full access.
   static const String keyT3RuntimeMode = 't3_runtime_mode';
   static const String keyT3ThreadRuntimeMode = 't3_thread_runtime_mode';
@@ -78,18 +79,23 @@ class AppConstants {
   static const String keyContextSize = 'context_size';
   static const String keyHapticsEnabled = 'haptics_enabled';
   static const String keyAutoUpdateCheck = 'auto_update_check';
+  static const String keyLastCheckedVersion = 'last_checked_version';
   static const String keyLastUpdateCheck = 'last_update_check';
   static const String keyLastUpdatePrompt = 'last_update_prompt';
   static const String keySkippedUpdateVersion = 'skipped_update_version';
 
   /// GitHub repository whose releases ship the Android APKs.
-  static const String githubRepo = 'orailnoor/cross-platform-llm-client';
+  static const String githubRepo = String.fromEnvironment(
+    'PRIVATELM_UPDATE_REPO',
+    defaultValue: 'Jojoistauchdabei/free_localai',
+  );
   static const String keyServerApiKey = 'server_api_key';
   static const String keyServerUseApiKey = 'server_use_api_key';
   static const String keyServerAllowNetwork = 'server_allow_network';
   static const String keyClusterEnabled = 'cluster_enabled';
   static const String keyClusterWorkers = 'cluster_workers';
   static const String keyClusterGpuSelection = 'cluster_gpu_selection';
+  static const String keyClusterGpuNames = 'cluster_gpu_names';
   static const String keyClusterScheduleMode = 'cluster_schedule_mode';
   static const String keyClusterWorkerWeights = 'cluster_worker_weights';
   static const String keyClusterLocalWeight = 'cluster_local_weight';
@@ -580,6 +586,18 @@ class AppConstants {
           'DeepSeek V4.1 Flash shard 1; all four shards must be imported before loading',
       'template': 'chatml',
       'recommended': 'uncensored',
+    },
+    {
+      'name': 'DeepSeek V4.1 Flash (IQ1_S + Engram)',
+      'filename': 'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf',
+      'url':
+          'https://huggingface.co/davidondrej/DeepSeek-V4.1-Flash-1214-Cloudroom-GGUF/resolve/main/DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf',
+      'size': '115.8 GB',
+      'description':
+          'Requires the separate Engram GGUF in the same model folder: engram-DeepSeek-V4.1-Flash-1214-IQ4_NL.gguf (110.6 GB). Import both files before loading.',
+      'extra_shard_filename': 'engram-DeepSeek-V4.1-Flash-1214-IQ4_NL.gguf',
+      'template': 'chatml',
+      'recommended': 'general,uncensored',
     },
     {
       'name': 'AnyLoRA (SD 1.5)',

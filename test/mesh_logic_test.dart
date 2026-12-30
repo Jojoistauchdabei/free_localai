@@ -1136,4 +1136,32 @@ void main() {
       expect(image.keys, ['imageSteps']);
     });
   });
+
+  group('balance', () {
+    MeshChatTarget host(String id, {String model = 'm', bool system = false}) =>
+        MeshChatTarget(
+            nodeId: id, endpoint: '$id:1', modelName: model, systemMode: system);
+    List<String> order(List<MeshChatTarget> targets, Map<String, double> score) =>
+        [for (final t in MeshLogic.balance(targets, (t) => score[t.nodeId]!)) t.nodeId];
+
+    test('least occupied host of the same model first, ties keep order', () {
+      final hosts = [host('a'), host('b'), host('c')];
+      expect(order(hosts, {'a': 1, 'b': 1, 'c': 1}), ['a', 'b', 'c']);
+      expect(order(hosts, {'a': 2, 'b': 1, 'c': .5}), ['c', 'b', 'a']);
+    });
+
+    test('other models only serve as failover', () {
+      expect(
+          order([host('a'), host('x', model: 'other'), host('b')],
+              {'a': 3, 'x': 0, 'b': 1}),
+          ['b', 'a', 'x']);
+    });
+
+    test('a desktop with four slots counts as free longer than a phone', () {
+      double pc(int chats) => MeshLogic.chatScore(chats: chats, slots: 4);
+      final idlePhone = MeshLogic.chatScore(chats: 0, slots: 1);
+      expect(pc(2) < idlePhone, isTrue);
+      expect(pc(4) > idlePhone, isTrue);
+    });
+  });
 }

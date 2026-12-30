@@ -3,6 +3,7 @@ import 'package:get/get.dart';
 
 import '../controllers/model_controller.dart';
 import '../core/constants.dart';
+import '../services/local_network_access.dart';
 import '../core/server_endpoint.dart';
 import '../core/ui.dart';
 import '../services/hive_service.dart';
@@ -144,6 +145,10 @@ class _TarkhSettingsSectionState extends State<TarkhSettingsSection> {
       });
 
   Future<void> _discover() => _perform('Searching…', () async {
+        if (!await LocalNetworkAccess.ensure()) {
+          throw StateError(LocalNetworkAccess.denied);
+        }
+        if (!mounted) return;
         final peers = await TarkhDiscoveryService().scan();
         if (!mounted) return;
         setState(() {

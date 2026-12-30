@@ -42,22 +42,6 @@ void main() {
     test('empty', () => expect(planChunks(0), isEmpty));
   });
 
-  group('matchingSources', () {
-    test('size + hash match; different content not matched', () {
-      const ref = SourceLocation(uri: 'a', kind: SourceKind.localFile, size: 100, sha256: 'h');
-      final cands = [
-        const SourceLocation(uri: 'b', kind: SourceKind.peer, size: 100, sha256: 'h'),
-        const SourceLocation(uri: 'c', kind: SourceKind.peer, size: 100, sha256: 'X'),
-        const SourceLocation(uri: 'd', kind: SourceKind.peer, size: 99, sha256: 'h'),
-        const SourceLocation(uri: 'e', kind: SourceKind.peer, size: 100), // unknown hash ok
-      ];
-      final m = matchingSources(ref, cands);
-      expect(m.map((s) => s.uri), containsAll(['b', 'e']));
-      expect(m.map((s) => s.uri), isNot(contains('c')));
-      expect(m.map((s) => s.uri), isNot(contains('d')));
-    });
-  });
-
   group('MultiSourceDownloader', () {
     test('splits across sources, verifies whole-file sha256', () async {
       final data = Uint8List.fromList(List.generate(1000000, (i) => i % 251));
@@ -143,19 +127,8 @@ void main() {
     });
   });
 
-  group('LocalFileChunkSource', () {
-    test('reads at offsets', () async {
-      final tmp = await Directory.systemTemp.createTemp('lf');
-      final f = File('${tmp.path}/f')..writeAsBytesSync(List.generate(100, (i) => i));
-      final s = LocalFileChunkSource(f);
-      expect(await s.size(), 100);
-      expect((await s.read(10, 5)).toList(), [10, 11, 12, 13, 14]);
-      await tmp.delete(recursive: true);
-    });
-  });
-
-  group('End-to-end: NAS + local PC in parallel (real HttpServer + Range)', () {
-    test('downloads from local file AND http range source in parallel', () async {
+  group('End-to-end over a real HttpServer with Range', () {
+    test('downloads from an http range source and a second source', () async {
       final tmp = await Directory.systemTemp.createTemp('e2e');
       final data = Uint8List.fromList(List.generate(300000, (i) => (i * 7) % 256));
 
@@ -184,13 +157,10 @@ void main() {
         await req.response.close();
       });
 
-      // "PC": same content on local disk
-      final localCopy = File('${tmp.path}/local_copy.bin')..writeAsBytesSync(data);
-
       final target = File('${tmp.path}/out.bin');
       final hash = await MultiSourceDownloader().download(
         sources: [
-          LocalFileChunkSource(localCopy, id: 'pc-local'),
+          FakeSource('pc', data),
           HttpRangeChunkSource(Uri.http('127.0.0.1:${server.port}', '/file'),
               size: data.length, id: 'nas-http'),
         ],

@@ -1,6 +1,8 @@
 # PrivateLM
 
-[![Live Web App](https://img.shields.io/badge/Live_Demo-Try_Web_App-02569B?style=for-the-badge&logo=flutter&logoColor=white)](https://ai-chat-orailnoor.web.app/)
+[![Old web preview (v1.0.0)](https://img.shields.io/badge/Old_Web_Preview-v1.0.0-6B7280?style=for-the-badge&logo=flutter&logoColor=white)](https://ai-chat-orailnoor.web.app/)
+
+_The web preview is the early "AI Chat" 1.0.0 build. It does not show the current app._
 
 A production-ready, cross-platform AI chat client built with Flutter. It unifies local on-device LLM inference (Android) with cloud API access, giving users full control over how their models run.
 
@@ -20,6 +22,7 @@ _Generated on pixel 6 with 20 step_
 - **Multimodal Chat** — Send text and images in conversations. Vision support works with both local models (Qwen2-VL) and cloud providers.
 - **Workspaces** — Bundle files (PDF, DOCX, text, code) and standing instructions once, then share them across every chat assigned to the workspace. Workspace context is fitted to the model's context window automatically.
 - **Interactive artifacts** — The agent can answer with a self-contained HTML/JS block that runs client-side right inside the chat: charts, diagrams, animations or small interactive widgets. Executed in a sandboxed iframe/WebView (web, Android, iOS, macOS, Windows); Linux opens the preview in the browser.
+- **Studio (Linux x64)** — Pictures and 3D objects from a prompt or photo. The app installs and runs its own ComfyUI, picks the PyTorch build for the graphics card, and can open the full ComfyUI interface. See [docs/STUDIO.md](docs/STUDIO.md).
 - **Persistent Sessions** — All chats and settings are stored locally via Hive. Nothing leaves your device unless you explicitly choose cloud mode.
 - **Background Services** — Firebase Cloud Messaging integration for push updates and background task handling.
 - **Smart Auto-Configuration** — On first launch, the app detects your device's RAM and recommends optimal context size and token limits automatically.
@@ -148,6 +151,35 @@ capability discovery, typed errors and a `ChatProvider` interface your UI can
 code against. Because the server is OpenAI-compatible, the official OpenAI SDKs
 and any OpenAI-compatible client work as well. See
 [`sdk/privatelm_sdk/README.md`](./sdk/privatelm_sdk/README.md) for details.
+
+### Linux server CLI
+
+The Linux bundle includes the standalone Flint text server and its native bridge.
+From the unpacked bundle, run `./flint_server check --model /path/to/model.gguf`,
+then `./flint_server serve --model /path/to/model.gguf`. Check readiness from a
+second terminal with `./flint_server status`. The default address is
+`127.0.0.1:8081`. See [server configuration and LAN access](docs/flint-resources.md).
+
+### Local image generation API
+
+See [image model setup](docs/IMAGE_MODELS.md) for backend requirements.
+
+Load an image model in PrivateLM and start the app's built-in server.
+`GET /v1/models` identifies the loaded image model with
+`type: image_generation`. The `image_generation` capability is separate from
+vision input. This endpoint runs locally and does not forward prompts to peers.
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A lake at sunrise","size":"512x512"}' \
+  | jq -r '.data[0].b64_json' | base64 --decode > lake.png
+```
+
+Add `-H "Authorization: Bearer $PRIVATELM_API_KEY"` when authentication is
+enabled. Omit `model` to use the loaded model. Only one image per request is
+supported. Omit `size` to use app settings or select a square side of 256,
+320, 384, 448 or 512 pixels (iOS accepts 512). A busy server returns HTTP 429.
 
 ---
 

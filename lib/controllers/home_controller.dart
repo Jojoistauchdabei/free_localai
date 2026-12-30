@@ -14,10 +14,15 @@ class HomeController extends GetxController {
   /// at startup.
   final appsReady = false.obs;
 
+  /// Built the first time the Studio tab is opened, so the graphics card is
+  /// not probed at startup.
+  final studioReady = false.obs;
+
   // Tab order: Chat, Models, Server, Settings, Apps, Agent (Agent only where
-  // the shell or the WebView exists).
+  // the shell or the WebView exists), Studio (Linux x64, which has the shell).
   static const appsTab = 4;
   static const agentTab = 5;
+  static const studioTab = 6;
 
   /// Root scaffold key — the chat sidebar hangs off the root so it slides
   /// over the bottom navigation bar instead of under it.
@@ -32,6 +37,7 @@ class HomeController extends GetxController {
     }
     if (index == agentTab) agentReady.value = true;
     if (index == appsTab) appsReady.value = true;
+    if (index == studioTab) studioReady.value = true;
     currentTab.value = index;
   }
 

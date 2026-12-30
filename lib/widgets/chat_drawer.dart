@@ -273,10 +273,13 @@ class _ChatDrawerState extends State<ChatDrawer> {
           // List
           Expanded(child: Obx(() {
             final current = _chat.currentSessionId.value;
+            final generating = _chat.generatingSessions.toSet();
             // Hide blank "New Chat" shells, except the one that's open.
             final all = _chat.sessions
                 .where((s) =>
-                    (s.lastMessage ?? '').trim().isNotEmpty || s.id == current)
+                    (s.lastMessage ?? '').trim().isNotEmpty ||
+                    s.id == current ||
+                    generating.contains(s.id))
                 .where((s) =>
                     _query.isEmpty ||
                     s.title.toLowerCase().contains(_query) ||
@@ -326,6 +329,7 @@ class _ChatDrawerState extends State<ChatDrawer> {
                     _SessionRow(
                       session: s,
                       active: s.id == current,
+                      generating: generating.contains(s.id),
                       text: text,
                       selected: selected,
                       workspaceName:
@@ -353,6 +357,7 @@ class _ChatDrawerState extends State<ChatDrawer> {
 class _SessionRow extends StatelessWidget {
   final ChatSession session;
   final bool active;
+  final bool generating;
   final Color text;
   final Color selected;
   final String? workspaceName;
@@ -362,6 +367,7 @@ class _SessionRow extends StatelessWidget {
   const _SessionRow({
     required this.session,
     required this.active,
+    this.generating = false,
     required this.text,
     required this.selected,
     this.workspaceName,
@@ -395,6 +401,17 @@ class _SessionRow extends StatelessWidget {
                         fontWeight: active ? FontWeight.w600 : FontWeight.w400,
                         color: text)),
               ),
+              if (generating) ...[
+                const SizedBox(width: 6),
+                SizedBox.square(
+                  dimension: 12,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    color: Theme.of(context).hintColor,
+                    semanticsLabel: 'Generating',
+                  ),
+                ),
+              ],
               if (workspaceName != null) ...[
                 const SizedBox(width: 6),
                 Icon(Icons.workspaces_outline,

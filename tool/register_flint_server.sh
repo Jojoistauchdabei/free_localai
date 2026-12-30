@@ -16,7 +16,7 @@ if curl -fsS -m 4 "$BASE/health" >/dev/null 2>&1; then
   echo "health: OK"
 else
   echo "health: FAIL — start the server first:"
-  echo "  LD_LIBRARY_PATH=<libdir> FLINT_MODEL=<...gguf> FLINT_HOST=0.0.0.0 FLINT_PORT=8081 dart run flint_server.dart"
+  echo "  LD_LIBRARY_PATH=<libdir> FLINT_MODEL=<...gguf> FLINT_HOST=0.0.0.0 FLINT_API_KEY_FILE=/etc/flint/api-key FLINT_PORT=8081 dart run flint_server.dart"
   echo "  FLINT_NODES=http://127.0.0.1:8081 FLINT_ROUTER_PORT=$PORT dart run flint_router.dart"
 fi
 echo

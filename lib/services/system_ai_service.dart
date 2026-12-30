@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+
+import 'generation_handle.dart';
 
 /// Availability of the on-device system AI:
 /// Gemini Nano (Android/AICore) or Apple Intelligence (iPadOS/iOS/macOS).
@@ -69,6 +73,9 @@ class SystemAiService extends GetxService {
   final downloadBytes = 0.obs;
 
   void Function(String token)? _activeOnToken;
+
+  /// The platform serves one request at a time; further chats wait in order.
+  final _gate = GenerationGate();
 
   @override
   void onInit() {
@@ -186,20 +193,50 @@ class SystemAiService extends GetxService {
     int? maxTokens,
     double? temperature,
     void Function(String token)? onToken,
+    GenerationHandle? handle,
   }) async {
     if (!isSupportedPlatform) {
       return 'ERROR: System AI is only available on Android and iPadOS/iOS.';
-    }
-    if (isGenerating.value) {
-      return 'ERROR: A system AI request is already running.';
     }
     final current = availability.value ?? await refreshAvailability();
     if (!current.available) {
       return 'ERROR: ${current.label}.';
     }
 
+    final request = handle ?? GenerationHandle();
     isGenerating.value = true;
-    _activeOnToken = onToken;
+    try {
+      final result = await _gate.run(
+        request,
+        () => _generateNow(
+          request: request,
+          prompt: prompt,
+          systemPrompt: systemPrompt,
+          conversationHistory: conversationHistory,
+          maxTokens: maxTokens,
+          temperature: temperature,
+          onToken: onToken,
+        ),
+      );
+      return result ?? '';
+    } finally {
+      if (_gate.isIdle) isGenerating.value = false;
+    }
+  }
+
+  Future<String> _generateNow({
+    required GenerationHandle request,
+    required String prompt,
+    required String? systemPrompt,
+    required List<Map<String, String>>? conversationHistory,
+    required int? maxTokens,
+    required double? temperature,
+    required void Function(String token)? onToken,
+  }) async {
+    _activeOnToken = (token) {
+      if (!request.isCancelled) onToken?.call(token);
+    };
+    final unregister = request.onCancel(() => unawaited(cancel()));
     try {
       final result = await _channel.invokeMethod<String>('generate', {
         'prompt': prompt,
@@ -215,11 +252,12 @@ class SystemAiService extends GetxService {
     } on MissingPluginException {
       return 'ERROR: Native system AI bridge is not installed in this build.';
     } finally {
-      isGenerating.value = false;
+      unregister();
       _activeOnToken = null;
     }
   }
 
+  /// Stops the request the platform is working on right now.
   Future<void> cancel() async {
     try {
       await _channel.invokeMethod('cancel');

@@ -1,0 +1,265 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:privatelm/services/comfy/comfy_catalog.dart';
+import 'package:privatelm/services/comfy/comfy_studio_service.dart';
+import 'package:privatelm/views/studio_view.dart';
+
+const _kfd = 'simd_count 80\ngfx_target_version 100100\n'
+    'location_id 768\ndomain 0\n';
+
+ComfyGpu _gpu() => amdGpu(_kfd, 0, (_) => 8573157376)!;
+
+void main() {
+  group('graphics cards', () {
+    test('an RX 5700 XT gets AMD\'s gfx101X build and its PCI address', () {
+      final gpu = _gpu();
+      expect(gpu.pci, '0000:03:00.0');
+      expect(gpu.name, 'AMD Radeon (gfx1010)');
+      expect(gpu.index, contains('gfx101X-dgpu'));
+      expect(gpu.environment, {'HIP_VISIBLE_DEVICES': '0'});
+      expect(gpu.isAmd, isTrue);
+    });
+
+    test('gfx versions map to published families only', () {
+      expect(rocmFamily(100306), 'gfx103X-all');
+      expect(rocmFamily(110001), 'gfx110X-all');
+      expect(rocmFamily(110501), 'gfx1151');
+      expect(rocmFamily(110503), isNull);
+      expect(rocmFamily(120001), 'gfx120X-all');
+      expect(rocmFamily(90000), isNull);
+      expect(rocmFamily(0), isNull);
+    });
+
+    test('NVIDIA: Pascal gets the CUDA 12.6 build, newer cards 13.0', () {
+      final gpus = nvidiaGpus('0, Quadro P2000, 5120, 00000000:07:00.0, 6.1\n'
+          '1, NVIDIA GeForce RTX 4070, 12282, 00000000:08:00.0, 8.9\n'
+          '2, Old, 2048, 00000000:09:00.0, 3.5\n'
+          'broken line\n');
+      expect(gpus.map((g) => g.name),
+          ['NVIDIA Quadro P2000', 'NVIDIA GeForce RTX 4070']);
+      expect(gpus[0].packages.first, contains('cu126'));
+      expect(gpus[1].packages.first, contains('cu130'));
+      expect(gpus[1].environment['CUDA_VISIBLE_DEVICES'], '1');
+      expect(gpus[0].vramBytes, 5120 << 20);
+    });
+  });
+
+  group('workflows', () {
+    test('every link points to an existing node', () {
+      for (final model in StudioModel.values) {
+        for (final image in [null, 'photo.png']) {
+          final flow =
+              studioWorkflow(model, prompt: 'x', seed: 1, image: image);
+          for (final node in flow.values) {
+            for (final input in (node['inputs'] as Map).values) {
+              if (input is List) expect(flow.keys, contains(input.first));
+            }
+          }
+        }
+      }
+    });
+
+    test('shape, prompt and photo reach the workflow', () {
+      final flux = studioWorkflow(StudioModel.flux,
+          prompt: 'a fox', seed: 7, shape: StudioShape.portrait);
+      expect(flux['positive']['inputs']['text'], 'a fox');
+      expect(flux['latent']['inputs']['height'], 1216);
+      expect(flux['sigmas']['inputs']['height'], 1216);
+      final photo =
+          studioWorkflow(StudioModel.dust, prompt: '', seed: 1, image: 'a.png');
+      expect(photo['program']['class_type'], 'DustGenerate');
+      expect(photo['photo']['inputs']['image'], 'a.png');
+      final text = studioWorkflow(StudioModel.dust, prompt: 'cup', seed: 1);
+      expect(text['program']['class_type'], 'DustGenerateText');
+    });
+  });
+
+  group('results', () {
+    final out = Directory('/out');
+    test('finds pictures and 3D models, skips previews', () {
+      File of(Map outputs) => ComfyStudioService.resultFile({
+            'status': {'status_str': 'success'},
+            'outputs': outputs,
+          }, out);
+      expect(
+          of({
+            'a': {
+              'images': [
+                {'filename': 'p.png', 'subfolder': '', 'type': 'temp'}
+              ]
+            },
+            'b': {
+              '3d': [
+                {'filename': 'm.glb', 'subfolder': '3d', 'type': 'output'}
+              ]
+            },
+          }).path,
+          '/out/3d/m.glb');
+      expect(() => of({}), throwsA(isA<StudioException>()));
+    });
+
+    test('explains a full graphics card and recognises cancelling', () {
+      Map failed(String type, String text) => {
+            'status': {
+              'status_str': 'error',
+              'messages': [
+                ['execution_start', {}],
+                [
+                  type,
+                  {'exception_message': text}
+                ],
+              ],
+            },
+            'outputs': {},
+          };
+      expect(
+          () => ComfyStudioService.resultFile(
+              failed('execution_error', 'HIP out of memory. Tried'), out),
+          throwsA(isA<StudioException>()
+              .having((e) => e.message, 'message', contains('Unload'))));
+      expect(
+          () => ComfyStudioService.resultFile(
+              failed('execution_interrupted', ''), out),
+          throwsA(isA<StudioCancelled>()));
+    });
+  });
+
+  group('files', () {
+    late Directory root;
+    late ComfyStudioService studio;
+    setUp(() async {
+      HttpOverrides.global = null;
+      root = await Directory.systemTemp.createTemp('studio');
+      studio = ComfyStudioService(
+          root: Directory('${root.path}/own'),
+          sharedModels: [Directory('${root.path}/shared')]);
+    });
+    tearDown(() => root.delete(recursive: true));
+
+    test('the generated model paths are valid for unusual folders', () {
+      final paths = jsonDecode(jsonEncode(studio.modelPaths())) as Map;
+      expect(paths['privatelm_0']['is_default'], isTrue);
+      expect(paths['privatelm_1']['base_path'], '${root.path}/shared');
+      expect(paths['privatelm_1']['vae'], 'vae/');
+    });
+
+    test('a broken download resumes and is verified', () async {
+      final data = List.generate(300000, (i) => i * 7 % 256);
+      final ranges = <String?>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        final range = request.headers.value('range');
+        ranges.add(range);
+        final response = request.response;
+        if (range == null) {
+          // Promise everything, deliver a part, drop the connection.
+          final socket = await response.detachSocket(writeHeaders: false);
+          socket.write('HTTP/1.1 200 OK\r\nContent-Length: ${data.length}'
+              '\r\n\r\n');
+          socket.add(data.sublist(0, 100000));
+          await socket.flush();
+          await socket.close();
+          return;
+        }
+        final from = int.parse(RegExp(r'\d+').firstMatch(range)!.group(0)!);
+        response.statusCode = HttpStatus.partialContent;
+        response.add(data.sublist(from));
+        await response.close();
+      });
+      addTearDown(() => server.close(force: true));
+      final url = 'http://127.0.0.1:${server.port}/m';
+      await studio.fetch(ComfyFile(
+          'vae/m.bin', url, data.length, sha256.convert(data).toString()));
+      expect(ranges.first, isNull);
+      expect(ranges.last, startsWith('bytes='));
+      expect(await File('${studio.models.path}/vae/m.bin').readAsBytes(), data);
+
+      await expectLater(
+          studio.fetch(ComfyFile('vae/bad.bin', url, data.length, 'wrong')),
+          throwsA(isA<StudioException>()));
+      expect(File('${studio.models.path}/vae/bad.bin').existsSync(), isFalse);
+      expect(
+          File('${studio.models.path}/vae/bad.bin.part').existsSync(), isFalse);
+    });
+
+    test('an install step that cannot start leaves a clear state', () async {
+      expect(studio.start(), throwsA(isA<StudioException>()));
+    });
+  });
+
+  group('screen', () {
+    late Directory root;
+    late ComfyStudioService studio;
+    setUp(() {
+      root = Directory.systemTemp.createTempSync('studio');
+      studio = ComfyStudioService(root: root, sharedModels: const []);
+      studio.gpu.value = _gpu();
+      studio.ramGb.value = 64;
+    });
+    tearDown(() {
+      Get.reset();
+      root.deleteSync(recursive: true);
+    });
+
+    Future<void> show(WidgetTester tester, Size size) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester
+          .pumpWidget(GetMaterialApp(home: StudioView(service: studio)));
+      await tester.pump();
+    }
+
+    testWidgets('offers the setup first', (tester) async {
+      studio.phase.value = StudioPhase.notInstalled;
+      await show(tester, const Size(900, 700));
+      expect(find.text('Set up'), findsOneWidget);
+      expect(find.textContaining('gfx1010'), findsOneWidget);
+      expect(find.text('Open ComfyUI'), findsNothing);
+    });
+
+    for (final size in const [Size(1100, 800), Size(420, 800)]) {
+      testWidgets('download, create and running states at $size',
+          (tester) async {
+        studio.phase.value = StudioPhase.stopped;
+        await show(tester, size);
+        expect(find.text('Open ComfyUI'), findsOneWidget);
+        expect(find.text('Download model'), findsOneWidget);
+
+        studio.installed.add(StudioModel.flux);
+        await tester.pump();
+        expect(find.text('Create'), findsOneWidget);
+        expect(find.text('Landscape'), findsOneWidget);
+
+        studio.generating.value = true;
+        studio.status.value = 'Painting';
+        studio.progress.value = 0.5;
+        await tester.pump();
+        expect(find.text('Painting'), findsOneWidget);
+        expect(find.text('Cancel'), findsOneWidget);
+        expect(find.text('Create'), findsNothing);
+
+        studio.generating.value = false;
+        await tester.pump();
+        await tester.tap(find.text('3D object'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('non-commercial'), findsOneWidget);
+        expect(find.text('Download model'), findsOneWidget);
+      });
+    }
+
+    testWidgets('an empty prompt is explained', (tester) async {
+      studio.phase.value = StudioPhase.ready;
+      studio.installed.add(StudioModel.flux);
+      await show(tester, const Size(1100, 800));
+      await tester.tap(find.text('Create'));
+      await tester.pumpAndSettle();
+      expect(find.text('Describe the picture first.'), findsOneWidget);
+    });
+  });
+}

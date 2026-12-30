@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:privatelm/controllers/chat_controller.dart';
 import 'package:privatelm/controllers/server_controller.dart';
 import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/services/local_network_access.dart';
 import 'package:privatelm/services/system_ai_service.dart';
 import 'package:get/get.dart';
 import 'package:hive/hive.dart';
@@ -85,6 +86,30 @@ void main() {
     expect(cloud.activeProvider, 'google');
     await cloud.selectModel('google', 'test', showSnackbar: false);
     expect(cloud.isActiveProvider('google'), isTrue);
+  });
+
+  test('denied network permission leaves server access local', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    const channel = MethodChannel('com.aichat.ai_chat/model_import');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final prompts = <bool>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'localNetworkAccess');
+      prompts.add(call.arguments['prompt'] as bool);
+      return false;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    Get.put(InferenceService());
+    final server = Get.put(ServerController());
+    expect(await LocalNetworkAccess.ensure(prompt: false), isFalse);
+    await server.setAllowNetwork(true);
+    expect(prompts, [false, true]);
+    expect(server.allowNetwork.value, isFalse);
+    expect(server.lastError.value, LocalNetworkAccess.denied);
+    expect(
+        hive.getSetting<bool>(AppConstants.keyServerAllowNetwork), isNot(true));
   });
 
   test('server examples use the available model, including system AI',

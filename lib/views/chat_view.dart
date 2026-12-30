@@ -17,6 +17,7 @@ import '../services/local_image_service.dart';
 import '../services/hive_service.dart';
 import '../services/t3_agent_service.dart';
 import '../services/agent_mesh_service.dart';
+import '../services/mesh/mesh_logic.dart';
 import '../services/mesh_service.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
 import '../core/constants.dart';
@@ -25,6 +26,8 @@ import '../utils/thought_parser.dart';
 import '../widgets/attachment_preview.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_drawer.dart';
+import '../widgets/computer_button.dart';
+import '../widgets/noca_button.dart';
 import '../widgets/home_empty_state.dart';
 import 'workspace_view.dart';
 import '../core/ui.dart';
@@ -396,6 +399,17 @@ class ChatView extends GetView<ChatController> {
         canUnload: true,
       );
     }
+    final host = _meshChatHost();
+    if (host != null) {
+      return (
+        name: pretty(host.modelName ??
+            host.systemModels.firstOrNull ??
+            'Mesh model'),
+        meta: 'Mesh · ${host.name}',
+        dot: green,
+        canUnload: false,
+      );
+    }
     return (
       name: 'No model loaded',
       meta: 'Load a model to continue this chat',
@@ -646,8 +660,8 @@ class ChatView extends GetView<ChatController> {
         ],
         if (hasText && !isImageGen)
           Obx(() {
-            final inf = Get.find<InferenceService>();
-            if (inf.tokensPerSecond.value <= 0) {
+            final speed = controller.streamingTokensPerSecond.value;
+            if (speed <= 0) {
               return const SizedBox(height: 28);
             }
             return SizedBox(
@@ -655,7 +669,7 @@ class ChatView extends GetView<ChatController> {
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                    '${inf.tokensPerSecond.value.toStringAsFixed(1)} tok/s',
+                    '${speed.toStringAsFixed(1)} tok/s',
                     style: GoogleFonts.inter(
                         fontSize: 12,
                         color:
@@ -670,7 +684,9 @@ class ChatView extends GetView<ChatController> {
 
   Widget _typingHint(BuildContext context, bool isDark,
       {String? attachmentType}) {
-    final msg = attachmentType == 'image'
+    final msg = controller.isWaitingForModel.value
+        ? 'Waiting for the model…'
+        : attachmentType == 'image'
         ? 'Reading image…'
         : attachmentType == 'audio'
             ? 'Listening to audio…'
@@ -813,6 +829,7 @@ class ChatView extends GetView<ChatController> {
                         children: [
                           _StepButton(
                             icon: Icons.remove_rounded,
+                            label: 'Fewer steps',
                             enabled: steps > 1,
                             onTap: () => settings.setImageSteps(steps - 1),
                           ),
@@ -826,6 +843,7 @@ class ChatView extends GetView<ChatController> {
                           ),
                           _StepButton(
                             icon: Icons.add_rounded,
+                            label: 'More steps',
                             enabled: steps < 20,
                             onTap: () => settings.setImageSteps(steps + 1),
                           ),
@@ -957,6 +975,10 @@ class ChatView extends GetView<ChatController> {
                 ),
                 child:
                     Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                  if (Platform.isLinux)
+                    ComputerButton(draft: controller.textController),
+                  if (Platform.isLinux || Platform.isMacOS)
+                    NocaButton(draft: controller.textController),
                   // Attach button (image + file) — shown for cloud & local vision
                   Obx(() {
                     final s = Get.find<SettingsController>();
@@ -1099,6 +1121,7 @@ class ChatView extends GetView<ChatController> {
                               shape: BoxShape.circle,
                             ),
                             child: Icon(Icons.add_rounded,
+                                semanticLabel: 'Add prompt to batch',
                                 size: 22, color: _appleBlue(context)),
                           ),
                         ),
@@ -1161,8 +1184,7 @@ class ChatView extends GetView<ChatController> {
                       button: true,
                       enabled: onTap != null,
                       label: label,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
+                      child: PlainTap(
                         onTap: onTap,
                         child: SizedBox.square(
                           dimension: 48,
@@ -1202,13 +1224,22 @@ class ChatView extends GetView<ChatController> {
     );
   }
 
-  /// Local mode with no text or image model loaded (cloud never counts).
+  /// The device that answers local-mode chats while no model is loaded here
+  /// (same rule as ChatController).
+  MeshNodeInfo? _meshChatHost() {
+    if (!Get.isRegistered<MeshClusterService>()) return null;
+    return Get.find<MeshClusterService>().chatHost;
+  }
+
+  /// Local mode with nothing to chat with: no text or image model loaded here
+  /// and none offered by another device (cloud never counts).
   bool _localModelMissing() {
     if (Get.find<SettingsController>().inferenceMode.value != 'local') {
       return false;
     }
     return !Get.find<InferenceService>().isModelLoaded.value &&
-        !Get.find<LocalImageService>().isModelLoaded.value;
+        !Get.find<LocalImageService>().isModelLoaded.value &&
+        _meshChatHost() == null;
   }
 
   // ── Markdown styles ──
@@ -1288,13 +1319,13 @@ class _AttachButton extends StatelessWidget {
   Widget build(BuildContext buildContext) {
     return Padding(
       padding: const EdgeInsets.only(right: 2),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
+      child: PlainTap(
         onTap: () => _showMenu(buildContext),
         child: SizedBox(
           width: 36,
           height: 40,
           child: Icon(Icons.add_rounded,
+              semanticLabel: 'Add attachment',
               color: Theme.of(buildContext)
                   .colorScheme
                   .onSurface
@@ -1484,11 +1515,13 @@ class _PulsingDotState extends State<_PulsingDot>
 
 class _StepButton extends StatelessWidget {
   final IconData icon;
+  final String label;
   final bool enabled;
   final VoidCallback onTap;
 
   const _StepButton({
     required this.icon,
+    required this.label,
     required this.enabled,
     required this.onTap,
   });
@@ -1504,7 +1537,7 @@ class _StepButton extends StatelessWidget {
       child: SizedBox(
         width: 30,
         height: 30,
-        child: Icon(icon, size: 16, color: color),
+        child: Icon(icon, size: 16, color: color, semanticLabel: label),
       ),
     );
   }

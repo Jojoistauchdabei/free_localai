@@ -9,6 +9,7 @@ import '../core/constants.dart';
 import '../core/haptics.dart';
 import '../core/ui.dart';
 import '../services/hive_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 import '../services/app_log_service.dart';
 import '../services/local_image_service.dart';
 import '../services/agent_mesh_service.dart';
@@ -383,7 +384,10 @@ class SettingsController extends GetxController {
 
   Future<void> setInferenceMode(String mode) async {
     inferenceMode.value = mode;
-    await _hive.setSetting(AppConstants.keyInferenceMode, mode);
+    // An embedded endpoint expires with the process. Never resume its
+    // session against a previously configured remote Tarkh server.
+    final embedded = mode == 'tarkh' && TarkhEngine.localServerUrl.value.isNotEmpty;
+    await _hive.setSetting(AppConstants.keyInferenceMode, embedded ? 'local' : mode);
   }
 
   /// Points chat at a model hosted by another mesh device and switches the

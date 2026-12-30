@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../models/chat_message.dart';
+import '../views/store_page.dart';
 import '../utils/artifact_parser.dart';
 import '../utils/thought_parser.dart';
 import 'artifact_card.dart';
@@ -26,7 +27,11 @@ class ChatBubble extends StatelessWidget {
 
     // Premium Generated Image Card (Assistant only)
     if (!isUser && message.decodedImageBytes != null) {
-      return _buildGeneratedImageCard(context, isDark);
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        _buildGeneratedImageCard(context, isDark),
+        if (reportUrl != null)
+          Padding(padding: const EdgeInsets.only(left: 14), child: _report(context)),
+      ]);
     }
 
     final visibleContent = message.fileName == null
@@ -42,6 +47,15 @@ class ChatBubble extends StatelessWidget {
     final answerContent = thoughtParts.answer.trim();
     return _buildAssistant(context, isDark, thoughtParts, answerContent);
   }
+
+  Widget _report(BuildContext context) => IconButton(
+        tooltip: 'Report response',
+        icon: const Icon(Icons.flag_outlined, size: 19),
+        color: Theme.of(context).hintColor,
+        onPressed: () => Navigator.push(context, MaterialPageRoute(
+          builder: (_) => StorePage(title: 'Report response', url: reportUrl!),
+        )),
+      );
 
   // ── User: compact neutral bubble on the right ──
   Widget _buildUser(BuildContext context, bool isDark, String text) {
@@ -221,11 +235,12 @@ class ChatBubble extends StatelessWidget {
         // Nudge left so the copy glyph lines up with the text edge.
         Transform.translate(
             offset: const Offset(-6, 0),
-            child: Row(children: [
+            child: Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
               if (answerContent.isNotEmpty)
                 _CopyButton(text: answerContent, color: muted),
               if (onRegenerate != null)
                 _RegenButton(onPressed: onRegenerate!, color: muted),
+              if (reportUrl != null) _report(context),
               if (meta.isNotEmpty) ...[
                 const SizedBox(width: 6),
                 Text(meta.join(' · '),

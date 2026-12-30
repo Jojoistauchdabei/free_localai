@@ -5,7 +5,9 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/services/local_image_service.dart';
 import 'package:privatelm/services/mesh/mesh_logic.dart';
 import 'package:privatelm/services/mesh_service.dart';
 import 'package:privatelm/services/openai_server_service_io.dart';
@@ -22,7 +24,7 @@ void main() {
   });
   late OpenAiServerService server;
   late HttpClient client;
-  const port = 18765;
+  int port() => Uri.parse(server.localUrl!).port;
 
   setUp(() {
     server = OpenAiServerService();
@@ -41,7 +43,7 @@ void main() {
     String? body,
   }) async {
     final req = await client.openUrl(
-        method, Uri.parse('http://127.0.0.1:$port$path'));
+        method, Uri.parse('http://127.0.0.1:${port()}$path'));
     req.persistentConnection = false;
     headers.forEach(req.headers.set);
     if (body != null) req.write(body);
@@ -51,20 +53,20 @@ void main() {
   }
 
   test('binds to loopback only by default', () async {
-    await server.start(port: port);
-    expect(server.localUrl, 'http://127.0.0.1:$port');
+    await server.start(port: 0);
+    expect(server.localUrl, 'http://127.0.0.1:${port()}');
   });
 
   test('network mode refuses to start without an API key', () async {
     expect(
-      () => server.start(port: port, allowNetwork: true),
+      () => server.start(port: 0, allowNetwork: true),
       throwsArgumentError,
     );
     expect(server.isRunning, isFalse);
   });
 
   test('enforces the API key and applies key changes live', () async {
-    await server.start(port: port, apiKey: 'first');
+    await server.start(port: 0, apiKey: 'first');
 
     expect((await send('GET', '/v1/models')).statusCode, 401);
     expect(
@@ -84,19 +86,19 @@ void main() {
 
   test('LAN listener never becomes unauthenticated when clearing its key',
       () async {
-    await server.start(port: port, allowNetwork: true, apiKey: 'first');
+    await server.start(port: 0, allowNetwork: true, apiKey: 'first');
     server.updateApiKey(null);
     expect((await send('GET', '/v1/models')).statusCode, 401);
     server.updateApiKey('  ');
     expect((await send('GET', '/v1/models')).statusCode, 401);
     await server.stop();
-    await server.start(port: port); // loopback is allowed to be keyless
+    await server.start(port: 0); // loopback is allowed to be keyless
     final res = await send('GET', '/v1/unknown');
     expect(res.statusCode, 404);
   });
 
   test('malformed JSON and invalid API parameter types return 400', () async {
-    await server.start(port: port);
+    await server.start(port: 0);
     for (final body in ['{', '[]', '{"model":7}', '{"stream":"yes"}']) {
       final res = await send('POST', '/v1/chat/completions',
           headers: {'Content-Type': 'application/json'}, body: body);
@@ -105,8 +107,8 @@ void main() {
   });
 
   test('rejects oversized declared request bodies before reading them', () async {
-    await server.start(port: port);
-    final socket = await Socket.connect(InternetAddress.loopbackIPv4, port);
+    await server.start(port: 0);
+    final socket = await Socket.connect(InternetAddress.loopbackIPv4, port());
     try {
       socket.write('POST /v1/chat/completions HTTP/1.1\r\n'
           'Host: localhost\r\nContent-Type: application/json\r\n'
@@ -125,7 +127,7 @@ void main() {
   });
 
   test('rejects POST bodies that are not JSON', () async {
-    await server.start(port: port);
+    await server.start(port: 0);
     final res = await send('POST', '/v1/chat/completions',
         headers: {'Content-Type': 'text/plain'},
         body: jsonEncode({'messages': []}));
@@ -133,21 +135,21 @@ void main() {
   });
 
   test('only sends CORS headers when a key is required', () async {
-    await server.start(port: port);
+    await server.start(port: 0);
     var res = await send('GET', '/health');
     expect(res.headers.value('access-control-allow-origin'), isNull);
     await server.stop();
 
-    await server.start(port: port, apiKey: 'k');
+    await server.start(port: 0, apiKey: 'k');
     res = await send('GET', '/health');
     expect(res.headers.value('access-control-allow-origin'), '*');
   });
 
   test('serves the bundled web chat client at the root', () async {
-    await server.start(port: port);
+    await server.start(port: 0);
     for (final path in ['/', '/index.html', '/web']) {
       final req = await client
-          .openUrl('GET', Uri.parse('http://127.0.0.1:$port$path'));
+          .openUrl('GET', Uri.parse('http://127.0.0.1:${port()}$path'));
       final res = await req.close();
       final body = await res.transform(utf8.decoder).join();
       expect(res.statusCode, 200, reason: path);
@@ -158,9 +160,9 @@ void main() {
   });
 
   test('web client page stays public while the API keeps its key', () async {
-    await server.start(port: port, apiKey: 'k');
+    await server.start(port: 0, apiKey: 'k');
     final req =
-        await client.openUrl('GET', Uri.parse('http://127.0.0.1:$port/'));
+        await client.openUrl('GET', Uri.parse('http://127.0.0.1:${port()}/'));
     final res = await req.close();
     await res.drain<void>();
     expect(res.statusCode, 200, reason: 'the page is a client, not output');
@@ -181,20 +183,76 @@ void main() {
     setUp(() async {
       fake = FakeInference();
       Get.put<InferenceService>(fake);
-      await server.start(port: port);
+      await server.start(port: 0);
     });
 
     tearDown(Get.reset);
 
     Future<(int, String)> post(String path, Map<String, dynamic> body) async {
       final req = await client.openUrl(
-          'POST', Uri.parse('http://127.0.0.1:$port$path'));
+          'POST', Uri.parse('http://127.0.0.1:${port()}$path'));
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode(body));
       final res = await req.close();
       return (res.statusCode, await res.transform(utf8.decoder).join()
           .timeout(const Duration(seconds: 5)));
     }
+
+    const images = '/v1/images/generations';
+    test('image-only servers advertise generation separately from vision', () async {
+      fake.isModelLoaded.value = false;
+      Get.put<LocalImageService>(FakeImage());
+      Future<Map> getJson(String path) async {
+        final req = await client.getUrl(Uri.parse('http://127.0.0.1:${port()}$path'));
+        final res = await req.close();
+        return jsonDecode(await res.transform(utf8.decoder).join()) as Map;
+      }
+
+      final models = await getJson('/v1/models');
+      expect(models['data'].single['type'], 'image_generation');
+      expect(models['data'].single['id'], 'sd');
+      final info = await getJson('/v1/server/capabilities');
+      expect(info['capabilities']['image_generation'], isTrue);
+      expect(info['capabilities']['image'], isFalse);
+      expect(info['capabilities']['text'], isFalse);
+    });
+
+    test('image requests enforce authorization and validate options', () async {
+      server.updateApiKey('secret');
+      expect((await post(images, {'prompt': 'sky'})).$1, 401);
+      server.updateApiKey(null);
+      expect((await post(images, {'prompt': 'sky'})).$1, 503);
+      final image = FakeImage();
+      Get.put<LocalImageService>(image);
+      for (final invalid in [
+        {'prompt': '  '},
+        {'prompt': 'bad\x00prompt'},
+        {'n': 2},
+        {'size': '512x256'},
+        {'response_format': 'url'},
+        {'stream': true},
+      ]) {
+        expect((await post(images, {'prompt': 'sky', ...invalid})).$1, 400);
+      }
+      expect((await post(images, {'prompt': 'sky', 'model': 'other'})).$1, 404);
+      expect(image.calls, 0);
+    });
+
+    test('image generation shares the server lease and recovers after failure', () async {
+      final image = FakeImage();
+      Get.put<LocalImageService>(image);
+      final pending = post(images, {'prompt': ' sky ', 'size': '512x512'});
+      await image.started.future.timeout(const Duration(seconds: 5));
+      expect(image.size, 512);
+      expect(image.prompt, 'sky');
+      expect((await post(images, {'prompt': 'second'})).$1, 429);
+      image.result.complete(null);
+      expect((await pending).$1, 500);
+      image.result = Completer()..complete(Uint8List.fromList([1, 2, 3]));
+      final (status, body) = await post(images, {'prompt': 'sky', 'model': 'sd'});
+      expect(status, 200);
+      expect(jsonDecode(body)['data'][0]['b64_json'], 'AQID');
+    });
 
     test('invalid max tokens and a non-user final message return 400', () async {
       final (badTokens, _) = await post('/v1/chat/completions', {
@@ -441,6 +499,21 @@ void main() {
       expect(res.statusCode, 429);
     });
 
+    test('runs a repeated web client attempt only once', () async {
+      Future<int> post(String? id) async => (await send(
+              'POST', '/v1/chat/completions',
+              headers: {...json, if (id != null) 'X-PrivateLM-Attempt': id},
+              body: chatBody()))
+          .statusCode;
+      expect(await post('a'), 200);
+      fake.lastSystemPrompt = null;
+      expect(await post('a'), HttpStatus.conflict);
+      expect(fake.lastSystemPrompt, isNull, reason: 'the model was not asked');
+      expect(await post('b'), 200, reason: 'a deliberate retry has a new id');
+      expect(await post(null), 200);
+      expect(await post(null), 200, reason: 'other clients are unaffected');
+    });
+
     test('reports 503 when the generation is interrupted', () async {
       fake.tokensToEmit = 50;
       final pending = send('POST', '/v1/chat/completions',
@@ -454,7 +527,7 @@ void main() {
         () async {
       fake.tokensToEmit = 1000;
       final req = await client.openUrl(
-          'POST', Uri.parse('http://127.0.0.1:$port/v1/chat/completions'));
+          'POST', Uri.parse('http://127.0.0.1:${port()}/v1/chat/completions'));
       req.headers.contentType = ContentType.json;
       req.write(chatBody(stream: true));
       final res = await req.close();
@@ -478,10 +551,31 @@ void main() {
           headers: json, body: chatBody());
       expect(next.statusCode, 200, reason: 'server must not stay busy');
     });
+
+    test('a plain JSON hangup stops the model and frees the server', () async {
+      fake.tokensToEmit = 1000;
+      final socket = await Socket.connect('127.0.0.1', port());
+      final body = chatBody();
+      socket.write('POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n'
+          'Content-Type: application/json\r\n'
+          'Content-Length: ${utf8.encode(body).length}\r\n\r\n$body');
+      await socket.flush();
+      await Future.delayed(const Duration(milliseconds: 200));
+      expect(fake.stops, 0);
+      socket.destroy();
+      for (var i = 0; i < 40 && fake.stops == 0; i++) {
+        await Future.delayed(const Duration(milliseconds: 50));
+      }
+      expect(fake.stops, 1);
+      await Future.delayed(const Duration(milliseconds: 100));
+      fake.tokensToEmit = 1;
+      final next = await send('POST', '/v1/chat/completions',
+          headers: json, body: chatBody());
+      expect(next.statusCode, 200);
+    });
   });
 
   group('system AI (Gemini Nano / Apple Intelligence)', () {
-    const json = {'Content-Type': 'application/json'};
     const channel = MethodChannel('com.orailnoor.privatelm/system_ai');
     late FakeInference fake;
     late SystemAiService system;
@@ -506,7 +600,7 @@ void main() {
 
     Future<(int, String)> postChat(String body) async {
       final req = await client.openUrl(
-          'POST', Uri.parse('http://127.0.0.1:$port/v1/chat/completions'));
+          'POST', Uri.parse('http://127.0.0.1:${port()}/v1/chat/completions'));
       req.headers.contentType = ContentType.json;
       req.write(body);
       final res = await req.close();
@@ -516,7 +610,7 @@ void main() {
 
     Future<String> getBody(String path) async {
       final req =
-          await client.openUrl('GET', Uri.parse('http://127.0.0.1:$port$path'));
+          await client.openUrl('GET', Uri.parse('http://127.0.0.1:${port()}$path'));
       final res = await req.close();
       return res.transform(utf8.decoder).join();
     }
@@ -527,7 +621,7 @@ void main() {
       fake.isModelLoaded.value = false;
       Get.put<InferenceService>(fake);
       system = Get.put(SystemAiService());
-      await server.start(port: port);
+      await server.start(port: 0);
       // Let the fire-and-forget availability check finish.
       await Future.delayed(const Duration(milliseconds: 50));
     });
@@ -637,14 +731,14 @@ void main() {
         ),
       ]);
       Get.put<MeshClusterService>(mesh);
-      await server.start(port: port);
+      await server.start(port: 0);
     });
 
     tearDown(Get.reset);
 
     Future<Map> getJson(String path) async {
       final req =
-          await client.openUrl('GET', Uri.parse('http://127.0.0.1:$port$path'));
+          await client.openUrl('GET', Uri.parse('http://127.0.0.1:${port()}$path'));
       final res = await req.close();
       return jsonDecode(await res.transform(utf8.decoder).join()) as Map;
     }
@@ -657,7 +751,7 @@ void main() {
 
     test('mesh SSE emits final tail and honors stop sequences', () async {
       final req = await client.openUrl(
-          'POST', Uri.parse('http://127.0.0.1:$port/v1/chat/completions'));
+          'POST', Uri.parse('http://127.0.0.1:${port()}/v1/chat/completions'));
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode({
         'model': 'mesh:system:Gemini Nano',
@@ -717,14 +811,14 @@ void main() {
         ),
       ]);
       Get.put<MeshClusterService>(mesh);
-      await server.start(port: port);
+      await server.start(port: 0);
     });
 
     tearDown(Get.reset);
 
     Future<(int, String)> post(String path, Map<String, dynamic> body) async {
       final req = await client
-          .openUrl('POST', Uri.parse('http://127.0.0.1:$port$path'));
+          .openUrl('POST', Uri.parse('http://127.0.0.1:${port()}$path'));
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode(body));
       final res = await req.close();
@@ -733,7 +827,7 @@ void main() {
 
     test('does not advertise an image model as a chat model', () async {
       final req = await client.openUrl(
-          'GET', Uri.parse('http://127.0.0.1:$port/v1/models'));
+          'GET', Uri.parse('http://127.0.0.1:${port()}/v1/models'));
       final res = await req.close();
       final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
       final ids = [for (final m in body['data'] as List) (m as Map)['id']];
@@ -792,7 +886,10 @@ class FakeInference extends GetxService implements InferenceService {
     int? maxTokens,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
+    String? conversationId,
+    GenerationHandle? handle,
   }) async {
+    handle?.onCancel(stopGeneration);
     lastMaxTokens = maxTokens;
     lastSystemPrompt = systemPrompt;
     lastStop = stopSequences;
@@ -851,12 +948,46 @@ class FakeMesh extends GetxService implements MeshClusterService {
     List<Map<String, String>>? conversationHistory,
     int? maxTokens,
     void Function(String token)? onToken,
+    GenerationHandle? handle,
   }) async {
     lastNodeId = nodeId;
     lastSystemMode = systemMode;
     lastModelName = modelName;
     onToken?.call('remote ');
     return 'remote answer';
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class FakeImage extends GetxService implements LocalImageService {
+  @override
+  final isModelLoaded = true.obs;
+  @override
+  final isLoadingModel = false.obs;
+  @override
+  final loadedModelName = 'sd'.obs;
+  @override
+  bool get isBusy => false;
+
+  int calls = 0;
+  int? size;
+  String? prompt;
+  final started = Completer<void>();
+  var result = Completer<Uint8List?>();
+
+  @override
+  Future<Uint8List?> generateImage({
+    required String prompt,
+    int? size,
+    void Function(int, int)? onProgress,
+  }) {
+    calls++;
+    this.prompt = prompt;
+    this.size = size;
+    if (!started.isCompleted) started.complete();
+    return result.future;
   }
 
   @override

@@ -14,11 +14,13 @@ import 'controllers/cloud_model_controller.dart';
 import 'controllers/server_controller.dart';
 import 'controllers/model_controller.dart';
 import 'core/theme.dart';
+import 'views/privacy_view.dart';
 //////
 import 'core/routes.dart';
 import 'services/hive_service.dart';
 import 'services/inference_service.dart';
 import 'services/cluster_service.dart';
+import 'services/comfy/comfy_studio_service.dart';
 import 'services/mesh_service.dart';
 import 'services/agent_mesh_service.dart';
 import 'services/cloud_service.dart';
@@ -32,12 +34,12 @@ import 'services/local_image_service.dart';
 import 'services/app_log_service.dart';
 import 'services/crash_reporting_service.dart';
 import 'services/lan_model_share_service.dart';
-import 'services/shared_storage_service.dart';
 import 'services/image_generation_notification_service.dart';
 import 'services/node_background_service.dart';
 import 'services/shizuku_service.dart';
 import 'services/workspace_service.dart';
 import 'services/runtimes/runtime_manager.dart';
+import 'services/runtimes/engines/tarkh_engine.dart';
 import 'services/tarkh_local_engine_service.dart';
 import 'services/tps_optimizer_service.dart';
 import 'core/constants.dart';
@@ -95,6 +97,14 @@ void main() {
             return HiveService();
           },
         ));
+    final turboProfile = !kIsWeb && Platform.isLinux &&
+        Platform.environment['PLM_LMX_ISOLATED'] == '1';
+    if (turboProfile) {
+      final hive = Get.find<HiveService>();
+      if (hive.getSetting<int>(AppConstants.keyContextSize) == null) {
+        await hive.setSetting(AppConstants.keyContextSize, 262144);
+      }
+    }
     Get.put(WorkspaceService(), permanent: true);
     Get.put(T3AgentService());
     Get.put(AgentMeshService());
@@ -114,21 +124,24 @@ void main() {
     Get.put(InferenceService());
     // Live TPS optimizer: re-tunes threads/context when RAM or cluster
     // membership changes. Runs after the services it observes.
-    await Get.putAsync(() => TpsOptimizerService().init().timeout(
+    await Get.putAsync(() => TpsOptimizerService(manageContext: !turboProfile).init().timeout(
           const Duration(seconds: 5),
           onTimeout: () {
             appLog.error('TpsOptimizerService.init timed out');
-            return TpsOptimizerService();
+            return TpsOptimizerService(manageContext: !turboProfile);
           },
         ));
     if (MeshClusterService.isSupported) {
       Get.put(MeshClusterService(), permanent: true);
     }
-    Get.put(CloudService());
+    Get.put(CloudService(
+      confirmSharing: !kIsWeb && (Platform.isAndroid || Platform.isIOS)
+          ? confirmCloudSharing
+          : null,
+    ));
     Get.put(SystemAiService());
     Get.put(DownloadService());
     Get.put(LanModelShareService(), permanent: true);
-    Get.put(SharedStorageService(), permanent: true);
     if (UpdateService.isSupported) Get.put(UpdateService(), permanent: true);
     Get.put(LocalImageService());
     final crashReporting =
@@ -174,7 +187,16 @@ void main() {
     Get.put(ServerController(), permanent: true);
     Get.put(ModelController());
     Get.put(RuntimeManager.instance);
-    Get.put(TarkhLocalEngineService());
+    final tarkh = Get.put(TarkhLocalEngineService());
+    if (!kIsWeb && Platform.isLinux) {
+      AppLifecycleListener(onExitRequested: () async {
+        await tarkh.stop();
+        if (Get.isRegistered<ComfyStudioService>()) {
+          await Get.find<ComfyStudioService>().stop();
+        }
+        return ui.AppExitResponse.exit;
+      });
+    }
     appLog.info('All services initialized, launching app');
 
     // Auto-configure inference settings based on device RAM
@@ -229,7 +251,37 @@ void main() {
     }
 
     runApp(const PrivateLMApp());
+    if (turboProfile && Platform.environment['PLM_LMX_RESUME_API'] == '1') {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        const name = 'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf';
+        final downloads = Get.find<DownloadService>();
+        final inference = Get.find<InferenceService>();
+        final result = await inference.loadModel(
+            await downloads.modelPath(name),
+            modelName: name,
+            extraShardPath: await downloads.modelPath(
+                'engram-DeepSeek-V4.1-Flash-1214-IQ4_NL.gguf'));
+        if (!inference.isModelLoaded.value) {
+          Get.find<ModelController>().showLoadFailedSheet(name, result);
+          return;
+        }
+        final server = Get.find<ServerController>();
+        if (!server.allowNetwork.value) {
+          await server.startServer();
+        }
+      });
+    }
     unawaited(_debugAutoScreenshot());
+
+    final startupTarkhModel =
+        Platform.environment['PRIVATELM_TARKH_AUTOLOAD']?.trim();
+    if (Platform.isLinux &&
+        startupTarkhModel != null &&
+        startupTarkhModel.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_autoloadTarkhModel(startupTarkhModel, appLog));
+      });
+    }
 
     // Apply system UI after frame is rendered so Get.mediaQuery is available
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -256,6 +308,40 @@ void main() {
       parent.print(zone, line);
     },
   ));
+}
+
+Future<void> _autoloadTarkhModel(
+  String filename,
+  AppLogService appLog,
+) async {
+  if (filename.contains(Platform.pathSeparator)) {
+    appLog.error(
+      '[Tarkh] startup autoload expects a model filename, not a path',
+      details: filename,
+    );
+    return;
+  }
+  try {
+    final models = Get.find<ModelController>();
+    await models.refreshDownloaded();
+    if (!models.isDownloaded(filename)) {
+      appLog.error('[Tarkh] startup model is not in the app model directory',
+          details: filename);
+      return;
+    }
+    await models.loadModel(filename);
+    if (TarkhEngine.localServerUrl.value.isEmpty) {
+      final local = Get.find<TarkhLocalEngineService>();
+      appLog.error(
+        '[Tarkh] startup autoload did not activate the local engine',
+        details: local.lastError.value,
+      );
+      return;
+    }
+    appLog.info('[Tarkh] startup autoload ready: $filename');
+  } catch (error, stack) {
+    appLog.error('[Tarkh] startup autoload failed', details: '$error\n$stack');
+  }
 }
 
 bool _isPairingModeRequested() {
@@ -334,13 +420,17 @@ void _autoConfigureForDevice() {
       hive.getSetting<bool>('device_auto_configured') ?? false;
   if (hasConfigured) return;
 
-  hive.setSetting(AppConstants.keyContextSize, device.recommendedContextSize);
+  // Keep the profile default or a context already chosen by the user.
+  final context = hive.getSetting<int>(AppConstants.keyContextSize);
+  if (context == null) {
+    hive.setSetting(AppConstants.keyContextSize, device.recommendedContextSize);
+  }
   hive.setSetting(AppConstants.keyMaxTokens, device.recommendedMaxTokens);
   hive.setSetting(AppConstants.keyTemperature, 0.3);
   hive.setSetting('device_auto_configured', true);
 
   Get.find<AppLogService>().info(
-      '[AutoConfig] Set context=${device.recommendedContextSize}, '
+      '[AutoConfig] Set context=${context ?? device.recommendedContextSize}, '
       'maxTokens=${device.recommendedMaxTokens} for ${device.totalRamGB.value.toStringAsFixed(1)}GB RAM');
 }
 

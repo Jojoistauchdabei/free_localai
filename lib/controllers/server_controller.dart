@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -6,10 +7,12 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
 import '../core/constants.dart';
+import '../services/local_network_access.dart';
 import '../core/ui.dart';
 import '../services/app_log_service.dart';
 import '../services/hive_service.dart';
 import '../services/inference_service.dart';
+import '../services/local_image_service.dart';
 import '../services/cluster_service.dart';
 import '../services/openai_server_service.dart';
 import '../services/server_monitor.dart';
@@ -38,7 +41,14 @@ class ServerController extends GetxController {
 
   late final TextEditingController apiKeyCtrl;
 
-  static const int port = 8080;
+  /// 8080 unless the app profile sets its own, so that other local servers
+  /// on this popular port cannot take the place of the API.
+  static final int port = portFrom(Platform.environment['PLM_API_PORT']);
+
+  static int portFrom(String? value) {
+    final port = int.tryParse(value ?? '');
+    return port != null && port >= 1024 && port <= 65535 ? port : 8080;
+  }
 
   @override
   void onInit() {
@@ -70,11 +80,15 @@ class ServerController extends GetxController {
         (service.availability.value?.available ?? false);
   }
 
-  bool get canServe => hasLocalModel || hasSystemModel;
+  bool get hasImageModel => Get.isRegistered<LocalImageService>() &&
+      Get.find<LocalImageService>().isModelLoaded.value;
+  bool get canChat => hasLocalModel || hasSystemModel;
+  bool get canServe => canChat || hasImageModel;
 
   String get modelName {
     if (hasLocalModel) return inference.loadedModelName.value;
     if (hasSystemModel) return Get.find<SystemAiService>().platformEngineName;
+    if (hasImageModel) return Get.find<LocalImageService>().loadedModelName.value;
     return 'No model loaded';
   }
 
@@ -115,9 +129,13 @@ class ServerController extends GetxController {
 
     isStarting.value = true;
     serverStatus.value = 'Starting server...';
-    await saveSettings();
-
     try {
+      if (allowNetwork.value && !await LocalNetworkAccess.ensure()) {
+        lastError.value = LocalNetworkAccess.denied;
+        serverStatus.value = 'Server stopped';
+        return;
+      }
+      await saveSettings();
       await _server.start(
         port: port,
         apiKey: _effectiveApiKey,
@@ -185,6 +203,11 @@ class ServerController extends GetxController {
         _switchingNetwork) return;
     _switchingNetwork = true;
     try {
+      if (enabled && !await LocalNetworkAccess.ensure()) {
+        lastError.value = LocalNetworkAccess.denied;
+        return;
+      }
+      if (isStarting.value) return;
       final active = isRunning.value ? _server.activeRequests : 0;
       if (active > 0) {
         if (confirmRestart == null) {

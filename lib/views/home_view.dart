@@ -9,8 +9,11 @@ import 'chat_view.dart';
 import 'model_view.dart';
 import 'server_view.dart';
 import 'settings_view.dart';
+import 'studio_view.dart';
 import '../core/haptics.dart';
+import '../core/ui.dart';
 import '../services/agent_webview_service.dart';
+import '../services/comfy/comfy_studio_service.dart';
 import '../services/unkernel_shell.dart';
 
 class HomeView extends GetView<HomeController> {
@@ -49,6 +52,11 @@ class HomeView extends GetView<HomeController> {
               icon: Icons.smart_toy_outlined,
               activeIcon: Icons.smart_toy_rounded,
               label: 'Agent'),
+        if (ComfyStudioService.isSupported)
+          const _NavItem(
+              icon: Icons.brush_outlined,
+              activeIcon: Icons.brush_rounded,
+              label: 'Studio'),
       ];
 
   bool get _isWide {
@@ -81,6 +89,10 @@ class HomeView extends GetView<HomeController> {
                 if (_agentAvailable)
                   controller.agentReady.value
                       ? const AgentView()
+                      : const SizedBox.shrink(),
+                if (ComfyStudioService.isSupported)
+                  controller.studioReady.value
+                      ? const StudioView()
                       : const SizedBox.shrink(),
               ],
             );
@@ -131,8 +143,7 @@ class HomeView extends GetView<HomeController> {
                   excludeSemantics: true,
                   label: _tabs[i].label,
                   onTap: () => controller.changeTab(i),
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
+                  child: PlainTap(
                     onTap: () {
                       if (current != i) Haptics.selectionClick();
                       controller.changeTab(i);

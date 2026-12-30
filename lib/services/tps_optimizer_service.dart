@@ -66,6 +66,11 @@ class TpsProfile {
 class TpsOptimizerService extends GetxService {
   static const String _tag = 'TpsOptimizer';
 
+  TpsOptimizerService({this.manageContext = true});
+
+  // The isolated Turbo profile manages its own context and user selection.
+  final bool manageContext;
+
   /// KV cache cost per 1K context tokens for the big MoE models, in GB.
   /// (40 layers, GQA 2 KV heads, head_dim 256 -> ~80 MB / 1K.)
   static const double _kvGbPer1k = 0.08;
@@ -260,7 +265,9 @@ class TpsOptimizerService extends GetxService {
     }
     pendingApply.value = false;
 
-    _hive.setSetting(AppConstants.keyContextSize, profile.contextSize);
+    if (manageContext) {
+      _hive.setSetting(AppConstants.keyContextSize, profile.contextSize);
+    }
     _hive.setSetting(
         AppConstants.keyTpsLastProfile, jsonEncode(profile.toJson()));
 

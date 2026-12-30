@@ -619,7 +619,11 @@ class _Starters extends StatelessWidget {
       final imageMode =
           isLocal && img.isModelLoaded.value && !inf.isModelLoaded.value;
       var ready =
-          !isLocal || inf.isModelLoaded.value || img.isModelLoaded.value;
+          !isLocal ||
+          inf.isModelLoaded.value ||
+          img.isModelLoaded.value ||
+          (Get.isRegistered<MeshClusterService>() &&
+              Get.find<MeshClusterService>().chatHost != null);
       if (mode == 't3code') {
         final agent = Get.find<T3AgentService>();
         agent.settingsRevision.value;

@@ -287,6 +287,22 @@ class _Overview extends StatelessWidget {
     return (t.green, 'Ready', _lastResult());
   }
 
+  /// The request the shown state is about, while there is no output to watch.
+  ServerRequest? _silentRequest() {
+    if (activity.starting || !activity.running) return null;
+    if (_count(ServerRequestPhase.generating) > 0) return null;
+    final processing = monitor.active
+        .where((r) => r.phase == ServerRequestPhase.processing);
+    if (processing.isNotEmpty) {
+      return processing.firstWhere((r) => r.engine?.observable ?? false,
+          orElse: () => processing.first);
+    }
+    if (activity.loadingModel != null) return null;
+    return monitor.active
+        .where((r) => r.phase == ServerRequestPhase.waiting)
+        .firstOrNull;
+  }
+
   String _summary() {
     final n = monitor.active.length;
     return n == 1 ? '1 request is running.' : '$n requests are running.';
@@ -298,7 +314,9 @@ class _Overview extends StatelessWidget {
     return switch (last.phase) {
       ServerRequestPhase.completed => 'The last request was completed.',
       ServerRequestPhase.cancelled =>
-        'The last request was cancelled: ${last.reason}',
+        ['The last request was cancelled: ${last.reason}', _endedText(last)]
+            .nonNulls
+            .join('. '),
       _ => 'The last request failed: ${last.reason}',
     };
   }
@@ -307,6 +325,7 @@ class _Overview extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = AppTokens.of(context);
     final (color, title, message) = _state(t);
+    final silent = _silentRequest();
     final speeds = [
       for (final r in monitor.active)
         if (r.tokensPerSecond != null) r.tokensPerSecond!,
@@ -334,6 +353,18 @@ class _Overview extends StatelessWidget {
             ),
           ]),
         ),
+        // Outside the live region: screen readers must not read every tick.
+        if (silent != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 20, top: 2),
+            child: Text(
+              silent.phase == ServerRequestPhase.processing
+                  ? '${_duration(silent.phaseTime)} so far · progress not reported'
+                  : '${_duration(silent.phaseTime)} so far',
+              style: t.caption.copyWith(
+                  fontFeatures: const [FontFeature.tabularFigures()]),
+            ),
+          ),
         const SizedBox(height: 14),
         _FactGrid([
           ('Running now', '${monitor.active.length}'),
@@ -451,6 +482,10 @@ class _RequestCard extends StatelessWidget {
                           const SizedBox(height: 2),
                           Text(r.reason!,
                               style: t.caption.copyWith(color: color)),
+                        ],
+                        if (_endedText(r) case final ended?) ...[
+                          const SizedBox(height: 2),
+                          Text(ended, style: t.caption),
                         ],
                         const SizedBox(height: 4),
                         Text('${_time(r.receivedAt)} · ${r.id}',
@@ -777,6 +812,18 @@ class _FactGrid extends StatelessWidget {
       ServerRequestPhase.cancelled => (t.orange, 'Cancelled'),
       ServerRequestPhase.failed => (t.red, 'Failed'),
     };
+
+/// How far a cancelled or failed request got.
+String? _endedText(ServerRequest r) => r.phase == ServerRequestPhase.completed
+    ? null
+    : switch (r.endedDuring) {
+        ServerRequestPhase.waiting => 'Ended while waiting for the model',
+        ServerRequestPhase.processing => (r.engine?.observable ?? false)
+            ? 'Ended during prompt processing, before any reply text'
+            : 'Ended before any reply text',
+        ServerRequestPhase.generating => 'Ended while writing the reply',
+        _ => null,
+      };
 
 String _duration(Duration d) {
   final ms = d.inMilliseconds;

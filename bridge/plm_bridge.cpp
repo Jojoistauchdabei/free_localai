@@ -198,11 +198,6 @@ static bool gpu_selected(int index) {
     return !g_gpu_selection_set || g_gpu_selection.count(index) != 0;
 }
 
-static bool gpu_selected(int index) {
-    std::lock_guard<std::mutex> lock(g_gpu_selection_mutex);
-    return !g_gpu_selection_set || g_gpu_selection.count(index) != 0;
-}
-
 static std::vector<ggml_backend_dev_t> gpu_devices(bool respect_selection = false) {
     std::vector<ggml_backend_dev_t> devices;
     int gpu_index = 0;
@@ -391,7 +386,9 @@ static void background_load(std::string model_path,
     std::vector<float> tensor_split;
     // A mesh instance must expose only its selected local device; otherwise
     // every instance on one host adds all GPUs to the model split.
-    const auto local_gpus = n_gpu_layers == 0
+    // 0 layers means "all on the selected GPUs", except for models with an
+    // extra shard, which stay on the CPU unless layers are requested.
+    const auto local_gpus = n_gpu_layers == 0 && !extra_shard_path.empty()
         ? std::vector<ggml_backend_dev_t>{}
         : gpu_devices(/* respect_selection */ true);
     {
@@ -443,7 +440,7 @@ static void background_load(std::string model_path,
             cluster_devices = local_gpus;
             cluster_devices.push_back(nullptr);
             params.devices = cluster_devices.data();
-            params.n_gpu_layers = n_gpu_layers < 0 ? -1 : n_gpu_layers;
+            params.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : -1;
             if (local_gpus.size() > 1) {
                 // Multi-GPU local load (e.g. integrated GPU + discrete GPU):
                 // split layers and the KV cache across the selected devices by

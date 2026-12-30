@@ -11,6 +11,7 @@ import 'server_view.dart';
 import 'settings_view.dart';
 import 'studio_view.dart';
 import '../core/haptics.dart';
+import '../core/ui.dart';
 import '../services/agent_webview_service.dart';
 import '../services/comfy/comfy_studio_service.dart';
 import '../services/unkernel_shell.dart';
@@ -142,8 +143,7 @@ class HomeView extends GetView<HomeController> {
                   excludeSemantics: true,
                   label: _tabs[i].label,
                   onTap: () => controller.changeTab(i),
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
+                  child: PlainTap(
                     onTap: () {
                       if (current != i) Haptics.selectionClick();
                       controller.changeTab(i);

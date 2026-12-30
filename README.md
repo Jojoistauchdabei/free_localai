@@ -1,6 +1,8 @@
 # PrivateLM
 
-[![Live Web App](https://img.shields.io/badge/Live_Demo-Try_Web_App-02569B?style=for-the-badge&logo=flutter&logoColor=white)](https://ai-chat-orailnoor.web.app/)
+[![Old web preview (v1.0.0)](https://img.shields.io/badge/Old_Web_Preview-v1.0.0-6B7280?style=for-the-badge&logo=flutter&logoColor=white)](https://ai-chat-orailnoor.web.app/)
+
+_The web preview is the early "AI Chat" 1.0.0 build. It does not show the current app._
 
 A production-ready, cross-platform AI chat client built with Flutter. It unifies local on-device LLM inference (Android) with cloud API access, giving users full control over how their models run.
 

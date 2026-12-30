@@ -829,6 +829,7 @@ class ChatView extends GetView<ChatController> {
                         children: [
                           _StepButton(
                             icon: Icons.remove_rounded,
+                            label: 'Fewer steps',
                             enabled: steps > 1,
                             onTap: () => settings.setImageSteps(steps - 1),
                           ),
@@ -842,6 +843,7 @@ class ChatView extends GetView<ChatController> {
                           ),
                           _StepButton(
                             icon: Icons.add_rounded,
+                            label: 'More steps',
                             enabled: steps < 20,
                             onTap: () => settings.setImageSteps(steps + 1),
                           ),
@@ -1119,6 +1121,7 @@ class ChatView extends GetView<ChatController> {
                               shape: BoxShape.circle,
                             ),
                             child: Icon(Icons.add_rounded,
+                                semanticLabel: 'Add prompt to batch',
                                 size: 22, color: _appleBlue(context)),
                           ),
                         ),
@@ -1181,8 +1184,7 @@ class ChatView extends GetView<ChatController> {
                       button: true,
                       enabled: onTap != null,
                       label: label,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
+                      child: PlainTap(
                         onTap: onTap,
                         child: SizedBox.square(
                           dimension: 48,
@@ -1317,13 +1319,13 @@ class _AttachButton extends StatelessWidget {
   Widget build(BuildContext buildContext) {
     return Padding(
       padding: const EdgeInsets.only(right: 2),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
+      child: PlainTap(
         onTap: () => _showMenu(buildContext),
         child: SizedBox(
           width: 36,
           height: 40,
           child: Icon(Icons.add_rounded,
+              semanticLabel: 'Add attachment',
               color: Theme.of(buildContext)
                   .colorScheme
                   .onSurface
@@ -1513,11 +1515,13 @@ class _PulsingDotState extends State<_PulsingDot>
 
 class _StepButton extends StatelessWidget {
   final IconData icon;
+  final String label;
   final bool enabled;
   final VoidCallback onTap;
 
   const _StepButton({
     required this.icon,
+    required this.label,
     required this.enabled,
     required this.onTap,
   });
@@ -1533,7 +1537,7 @@ class _StepButton extends StatelessWidget {
       child: SizedBox(
         width: 30,
         height: 30,
-        child: Icon(icon, size: 16, color: color),
+        child: Icon(icon, size: 16, color: color, semanticLabel: label),
       ),
     );
   }

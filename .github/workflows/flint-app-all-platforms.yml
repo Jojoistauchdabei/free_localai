@@ -43,6 +43,8 @@ jobs:
       - run: flutter pub get
       - run: flutter analyze --no-fatal-warnings --no-fatal-infos lib test
       - run: flutter test
+      - name: Web chat client tests
+        run: node --test test/web_client_recovery.test.mjs
 
   android:
     # The debug APK and release AAB share no compiled output, so each gets a runner.

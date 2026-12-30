@@ -198,6 +198,11 @@ static bool gpu_selected(int index) {
     return !g_gpu_selection_set || g_gpu_selection.count(index) != 0;
 }
 
+static bool gpu_selected(int index) {
+    std::lock_guard<std::mutex> lock(g_gpu_selection_mutex);
+    return !g_gpu_selection_set || g_gpu_selection.count(index) != 0;
+}
+
 static std::vector<ggml_backend_dev_t> gpu_devices(bool respect_selection = false) {
     std::vector<ggml_backend_dev_t> devices;
     int gpu_index = 0;
@@ -1227,6 +1232,15 @@ const char *plm_gpu_name(int index) {
     return index >= 0 && (size_t)index < g_gpu_names.size()
                ? g_gpu_names[index].c_str()
                : "";
+}
+
+// PCI address ("0000:03:00.0"), empty when the driver does not report one.
+const char *plm_gpu_pci_id(int index) {
+    const auto devices = gpu_devices();
+    if (index < 0 || (size_t)index >= devices.size()) return "";
+    ggml_backend_dev_props props{};
+    ggml_backend_dev_get_props(devices[index], &props);
+    return props.device_id ? props.device_id : "";
 }
 
 uint64_t plm_gpu_free_memory(int index) {

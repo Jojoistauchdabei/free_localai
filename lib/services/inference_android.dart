@@ -346,17 +346,33 @@ class InferenceEngine {
 
     await _lmx?.close();
     _lmx = null;
-    _openLmx = () => LocalMaxxerEngine.open(modelPath, extraShardPath, contextSize);
+    // A restart after a crash keeps the hardware this load was started with.
+    LocalMaxxerHardware? hardware;
+    _openLmx = () async {
+      if (!LocalMaxxerEngine.handles(modelPath)) return null;
+      hardware ??= await LocalMaxxerHardware.resolve(
+          Get.isRegistered<ClusterService>()
+              ? Get.find<ClusterService>().localGpuDevices.toList()
+              : const []);
+      return LocalMaxxerEngine.open(modelPath, extraShardPath, contextSize,
+          hardware: hardware);
+    };
     final turbo = await _openLmx!();
     if (turbo != null) {
       _lmx = turbo;
       onProgress?.call(1);
+      final onCpu = hardware!.cpuOnly || turbo.gpuOff != null;
       return LoadResult(
         success: true,
-        message: 'LocalMaxxer Turbo (experimental, text only)',
+        message: 'LocalMaxxer Turbo (experimental, text only)'
+            '${hardware!.cpuOnly || turbo.gpuOff == null ? '' : '. Runs on '
+                'the CPU, the graphics card could not be used: '
+                '${turbo.gpuOff}'}',
         runtime: 'localmaxxer',
-        backend: 'gpu',
-        gpuName: 'LocalMaxxer Turbo · Vulkan',
+        backend: onCpu ? 'cpu' : 'gpu',
+        gpuName: onCpu
+            ? ''
+            : 'LocalMaxxer Turbo · ${hardware!.gpu?.name ?? 'Vulkan'}',
       );
     }
 

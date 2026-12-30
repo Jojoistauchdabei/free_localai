@@ -3,12 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
-import '../core/constants.dart';
 import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import '../services/cluster_service.dart';
-import '../services/hive_service.dart';
 import '../services/inference_service.dart';
+import '../services/localmaxxer_engine.dart';
 
 /// Lets the user pick which GPUs local GGUF inference may use, so a card can
 /// be kept free for other work. No GPU selected means CPU only.
@@ -56,14 +55,7 @@ class _HardwareSelectorState extends State<HardwareSelector> {
   }
 
   Future<void> _reload() async {
-    final path = Get.find<HiveService>()
-        .getSetting<String>(AppConstants.keyLocalModelPath);
-    if (path == null || path.isEmpty) return;
-    final result = await _inference.loadModel(
-      path,
-      modelName: _inference.loadedModelName.value,
-      modelRuntime: _inference.loadedModelRuntime.value,
-    );
+    final result = await _inference.reloadModel();
     final ok = _inference.isModelLoaded.value;
     showToast(ok ? 'Model reloaded' : 'Model not loaded', result,
         tone: ok ? ToastTone.success : ToastTone.error);
@@ -120,6 +112,15 @@ class _HardwareSelectorState extends State<HardwareSelector> {
                       'Turn a card off to keep it free for yourself.',
               style: t.caption,
             ),
+            if (LocalMaxxerEngine.profileActive) ...[
+              const SizedBox(height: 8),
+              Text(
+                'LocalMaxxer Turbo runs on one dedicated card: the one with '
+                'the most memory that is switched on. DeepSeek needs a card '
+                'with 5.5 GB of free memory.',
+                style: t.caption,
+              ),
+            ],
           ],
           if (needsReload) ...[
             const SizedBox(height: 16),

@@ -76,6 +76,13 @@ class InferenceService extends GetxService {
   /// The loaded GGUF model has a working vision projector (images allowed).
   bool get ggufVisionLoaded => _engine?.ggufVisionLoaded ?? false;
 
+  Future<String> Function()? _repeatLoad;
+
+  /// Loads the current model again with the same files and options, e.g.
+  /// after the hardware selection changed.
+  Future<String> reloadModel() async =>
+      await _repeatLoad?.call() ?? 'ERROR: No model loaded.';
+
   Future<String> loadModel(
     String modelPath, {
     String? modelName,
@@ -206,6 +213,14 @@ class InferenceService extends GetxService {
 
       _gate = GenerationGate(_engine!.maxParallel);
       isModelLoaded.value = result.success;
+      _repeatLoad = () => loadModel(
+            modelPath,
+            modelName: modelName,
+            modelRuntime: modelRuntime,
+            enableLiteRtVision: enableLiteRtVision,
+            mmprojPath: mmprojPath,
+            extraShardPath: extraShardPath,
+          );
       isLoadingModel.value = false;
       loadingModelName.value = '';
       modelLoadProgress.value = 1.0;

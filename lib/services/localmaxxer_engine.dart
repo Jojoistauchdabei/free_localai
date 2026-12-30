@@ -3,6 +3,73 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'cluster_service.dart' show LocalGpuDevice;
+
+/// Where the engine may run, taken from the hardware selection. The engine
+/// itself always takes the first dedicated card it sees, so the others are
+/// hidden from its process.
+class LocalMaxxerHardware {
+  /// The card to use, null for CPU only.
+  final LocalGpuDevice? gpu;
+  final List<String> environment;
+  const LocalMaxxerHardware._(this.gpu, this.environment);
+
+  static const _mesa = '/usr/share/vulkan/icd.d/radeon_icd.json';
+  static const _nvidia = '/usr/share/vulkan/icd.d/nvidia_icd.json';
+
+  /// Reads "vendor:device" of a card, e.g. "1002:731f".
+  static Future<String> readVulkanId(String pciId,
+      {String pci = '/sys/bus/pci/devices'}) async {
+    Future<String> read(String name) async =>
+        (await File('$pci/$pciId/$name').readAsString())
+            .trim()
+            .replaceFirst('0x', '');
+    return '${await read('vendor')}:${await read('device')}';
+  }
+
+  /// The engine drives one card: the selected one with the most memory.
+  /// Throws when the selection cannot be honoured, never uses another card.
+  static Future<LocalMaxxerHardware> resolve(List<LocalGpuDevice> devices,
+      {Future<String> Function(String pciId) vulkanId = readVulkanId}) async {
+    // Detection found nothing to choose from: the profile's default card.
+    if (devices.isEmpty) {
+      return const LocalMaxxerHardware._(null, ['VK_DRIVER_FILES=$_mesa']);
+    }
+    final selected = devices.where((d) => d.selected).toList();
+    if (selected.isEmpty) {
+      return const LocalMaxxerHardware._(null, ['LMX_CPU=1']);
+    }
+    final cards = selected.where((d) => !d.isIntegrated).toList()
+      ..sort((a, b) => b.totalMemoryBytes.compareTo(a.totalMemoryBytes));
+    if (cards.isEmpty) {
+      throw Exception('$errorPrefix cannot use integrated graphics. Turn on '
+          'a dedicated graphics card in Settings > Hardware.');
+    }
+    final gpu = cards.first;
+    final String id;
+    try {
+      id = await vulkanId(gpu.pciId);
+      for (final other in devices) {
+        if (other.selected || other.isIntegrated) continue;
+        if (await vulkanId(other.pciId) == id) throw StateError('same model');
+      }
+    } catch (_) {
+      throw Exception('$errorPrefix cannot tell ${gpu.name} apart from the '
+          'cards that are turned off, so it was not started.');
+    }
+    return LocalMaxxerHardware._(gpu, [
+      'MESA_VK_DEVICE_SELECT=$id!',
+      if (id.startsWith('1002:')) 'VK_DRIVER_FILES=$_mesa',
+      if (id.startsWith('10de:')) 'VK_DRIVER_FILES=$_nvidia',
+    ]);
+  }
+
+  bool get cpuOnly => environment.contains('LMX_CPU=1');
+
+  /// Start of messages about the selection, which the UI shows as they are.
+  static const errorPrefix = 'LocalMaxxer Turbo';
+}
+
 /// LocalMaxxer v0.3.0, text only. Never send agent or tool configuration.
 class LocalMaxxerEngine {
   static const profiles = {
@@ -16,6 +83,9 @@ class LocalMaxxerEngine {
   late final StreamIterator<Map<String, dynamic>> _events;
   String? _active;
   int used = 0;
+
+  /// Why the engine left the graphics card out and runs on the CPU, if so.
+  String? gpuOff;
   int _seq = 0;
   bool _closed = false;
   bool _stopping = false;
@@ -93,14 +163,19 @@ class LocalMaxxerEngine {
         'tools, games or browsers, then load the model again.';
   }
 
-  /// Free and total VRAM of the largest AMD card, the one the engine uses.
+  /// Free and total VRAM of the card at [pciId], or of the largest AMD card.
   static Future<({int free, int total})?> readVram(
-      {String drm = '/sys/class/drm'}) async {
+      {String drm = '/sys/class/drm', String? pciId}) async {
     ({int free, int total})? best;
     try {
       await for (final card in Directory(drm).list()) {
         if (!RegExp(r'/card\d+$').hasMatch(card.path)) continue;
         try {
+          if (pciId != null &&
+              !(await Directory('${card.path}/device').resolveSymbolicLinks())
+                  .endsWith('/$pciId')) {
+            continue;
+          }
           Future<int> read(String name) async => int.parse(
               (await File('${card.path}/device/$name').readAsString()).trim());
           final total = await read('mem_info_vram_total');
@@ -118,8 +193,19 @@ class LocalMaxxerEngine {
   /// the drive busy (164 s measured, 26 s when idle).
   static const loadLimit = Duration(minutes: 10);
 
+  /// Whether the app was started with the Turbo profile.
+  static bool get profileActive =>
+      Platform.isLinux &&
+      (Platform.environment['PLM_LMX_ROOT'] ?? '').isNotEmpty;
+
+  /// Whether this model runs on LocalMaxxer in this app profile.
+  static bool handles(String path) =>
+      profileActive &&
+      profiles.containsKey(File(path).uri.pathSegments.last);
+
   static Future<LocalMaxxerEngine?> open(
-      String path, String? shard, int context) async {
+      String path, String? shard, int context,
+      {LocalMaxxerHardware? hardware}) async {
     final root = Platform.environment['PLM_LMX_ROOT'];
     final name = File(path).uri.pathSegments.last;
     final profile = profiles[name];
@@ -144,6 +230,11 @@ class LocalMaxxerEngine {
                     .resolveSymbolicLinks()))) {
       throw StateError('Engram mismatch');
     }
+    hardware ??= await LocalMaxxerHardware.resolve(const []);
+    if (deep && hardware.cpuOnly) {
+      throw Exception('${LocalMaxxerHardware.errorPrefix} needs a graphics '
+          'card for DeepSeek V4.1 Flash. Turn one on in Settings > Hardware.');
+    }
     final p = await Process.start('/usr/bin/systemd-run', [
       '--user',
       '--scope',
@@ -156,7 +247,7 @@ class LocalMaxxerEngine {
       'LMX_MODELS=$root/$profile',
       if (deep) 'PLM_LMX_HOST_KV=1',
       'HOME=$root/sandbox',
-      'VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json',
+      ...hardware.environment,
       '$root/engine/target/release/lmx-engine',
       'serve',
       '--parent-pid',
@@ -173,7 +264,8 @@ class LocalMaxxerEngine {
       print('[LocalMaxxer] load failed: $e');
       await engine.close();
       if (deep && e is StateError && isVramRefusal(e.message)) {
-        throw Exception(vramMessage(await readVram()));
+        throw Exception(
+            vramMessage(await readVram(pciId: hardware.gpu?.pciId)));
       }
       rethrow;
     }
@@ -236,7 +328,9 @@ class LocalMaxxerEngine {
             throw StateError(
                 'Requested $context tokens, received ${e['context']}');
           }
-          print('[LocalMaxxer] $model loaded with $context tokens');
+          gpuOff = e['gpu_off'] as String?;
+          print('[LocalMaxxer] $model loaded with $context tokens'
+              '${gpuOff == null ? '' : ', CPU only: $gpuOff'}');
           return '';
         }
         if (e['type'] == 'gen_start') {

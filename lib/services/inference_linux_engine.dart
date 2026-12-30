@@ -608,6 +608,17 @@ class LinuxLlamaEngine {
           PlmBridge._read(PlmBridge.gpuName(i)),
       ];
 
+  /// PCI address of a GPU, or empty when it is unknown.
+  static String gpuPciId(int index) {
+    try {
+      return PlmBridge._read(PlmBridge._dylib
+          .lookupFunction<_GpuNameC, Pointer<ffi.Utf8> Function(int)>(
+              'plm_gpu_pci_id')(index));
+    } catch (_) {
+      return ''; // Older bridge library.
+    }
+  }
+
   static int gpuFreeMemoryBytes(int index) => PlmBridge.gpuFreeMemory(index);
 
   static int gpuTotalMemory(int index) => PlmBridge.gpuTotalMemory(index);

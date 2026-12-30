@@ -67,6 +67,9 @@ class LocalGpuDevice {
   /// RAM, shown and planned separately from the CPU's share.
   final bool isIntegrated;
 
+  /// PCI address such as "0000:03:00.0", empty when unknown.
+  final String pciId;
+
   const LocalGpuDevice({
     required this.index,
     required this.name,
@@ -77,6 +80,7 @@ class LocalGpuDevice {
     this.memoryCheckSpeedGbps = 0,
     this.memoryError = false,
     this.isIntegrated = false,
+    this.pciId = '',
   });
 
   LocalGpuDevice copyWith({bool? selected}) => LocalGpuDevice(
@@ -89,6 +93,7 @@ class LocalGpuDevice {
         memoryCheckSpeedGbps: memoryCheckSpeedGbps,
         memoryError: memoryError,
         isIntegrated: isIntegrated,
+        pciId: pciId,
       );
 }
 
@@ -445,6 +450,7 @@ class ClusterService extends GetxService {
         memoryError: errored.isNotEmpty && errored[i],
         selected: isSelected(i),
         isIntegrated: i < integrated.length && integrated[i],
+        pciId: LinuxLlamaEngine.gpuPciId(i),
       ));
     }
 

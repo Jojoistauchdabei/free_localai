@@ -2048,6 +2048,8 @@ class ModelController extends GetxController {
     final lower = rawError.toLowerCase();
     final vramAt = rawError.indexOf(LocalMaxxerEngine.vramErrorPrefix);
     if (vramAt >= 0) return rawError.substring(vramAt);
+    final hardwareAt = rawError.indexOf(LocalMaxxerHardware.errorPrefix);
+    if (hardwareAt >= 0) return rawError.substring(hardwareAt);
     if (_isClusterError(rawError)) {
       // "ERROR: Failed to load model — Exception: <message>"
       final at = rawError.lastIndexOf('Exception: ');

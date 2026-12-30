@@ -105,7 +105,7 @@ class HomeView extends GetView<HomeController> {
 
   Widget _buildBottomNav(BuildContext context, bool isDark) {
     final accent = isDark ? const Color(0xFF0A84FF) : const Color(0xFF007AFF);
-    final muted = isDark ? const Color(0xFF7C7C80) : const Color(0xFF8E8E93);
+    final muted = isDark ? const Color(0xFFA1A1A6) : const Color(0xFF65656B);
     final current = controller.currentTab.value;
     return Container(
       decoration: BoxDecoration(
@@ -121,14 +121,16 @@ class HomeView extends GetView<HomeController> {
       child: SafeArea(
         top: false,
         child: SizedBox(
-          height: 54,
+          height: 60,
           child: Row(children: [
             for (var i = 0; i < _tabs.length; i++)
               Expanded(
                 child: Semantics(
                   selected: current == i,
                   button: true,
+                  excludeSemantics: true,
                   label: _tabs[i].label,
+                  onTap: () => controller.changeTab(i),
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
@@ -138,24 +140,42 @@ class HomeView extends GetView<HomeController> {
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        AnimatedSwitcher(
+                        AnimatedContainer(
                           duration: const Duration(milliseconds: 160),
-                          child: Icon(
-                            current == i ? _tabs[i].activeIcon : _tabs[i].icon,
-                            key: ValueKey(current == i),
-                            size: 23,
-                            color: current == i ? accent : muted,
+                          width: 46,
+                          height: 30,
+                          decoration: BoxDecoration(
+                            color: current == i
+                                ? accent.withValues(alpha: 0.13)
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(15),
+                          ),
+                          child: AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 160),
+                            child: Icon(
+                              current == i
+                                  ? _tabs[i].activeIcon
+                                  : _tabs[i].icon,
+                              key: ValueKey(current == i),
+                              size: 23,
+                              color: current == i ? accent : muted,
+                            ),
                           ),
                         ),
-                        const SizedBox(height: 3),
-                        Text(_tabs[i].label,
-                            style: GoogleFonts.inter(
-                                fontSize: 10.5,
-                                letterSpacing: 0.1,
-                                fontWeight: current == i
-                                    ? FontWeight.w600
-                                    : FontWeight.w500,
-                                color: current == i ? accent : muted)),
+                        const SizedBox(height: 2),
+                        Flexible(
+                            child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(_tabs[i].label,
+                                    maxLines: 1,
+                                    style: GoogleFonts.inter(
+                                        fontSize: 10.5,
+                                        letterSpacing: 0.1,
+                                        fontWeight: current == i
+                                            ? FontWeight.w600
+                                            : FontWeight.w500,
+                                        color:
+                                            current == i ? accent : muted)))),
                       ],
                     ),
                   ),

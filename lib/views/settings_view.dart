@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
+import '../services/local_network_access.dart';
 import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import '../widgets/home_empty_state.dart' show providerLabel;
@@ -22,7 +23,9 @@ import '../services/shizuku_service.dart';
 import '../models/agent_mesh_host.dart';
 import '../services/t3_agent_service.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
+import '../widgets/hardware_selector.dart';
 import 'cluster_view.dart';
+import 'privacy_view.dart';
 import 'resources_view.dart';
 import 'log_view.dart';
 import 'debug_dashboard_view.dart';
@@ -83,7 +86,7 @@ class SettingsView extends GetView<SettingsController> {
                   'system' => 'System AI',
                   _ => 'Cloud',
                 },
-                builder: (ctx) => _buildInferenceGroup(ctx),
+                builder: _buildInferenceGroup,
               ),
               if (PlatformCaps.current != 'web')
                 _navRow(
@@ -153,6 +156,15 @@ class SettingsView extends GetView<SettingsController> {
                     : 'GPU',
                 builder: (ctx) => _buildImageGenerationGroup(ctx),
               ),
+              if (HardwareSelector.isSupported)
+                _navRow(
+                  context,
+                  icon: Icons.developer_board_rounded,
+                  title: 'Hardware',
+                  value: HardwareSelector.summary(),
+                  builder: (ctx) => const HardwareSelector(),
+                  reactive: false,
+                ),
               if (Get.isRegistered<ClusterService>())
                 AppRow(
                   icon: Icons.hub_outlined,
@@ -171,7 +183,7 @@ class SettingsView extends GetView<SettingsController> {
               if (Get.isRegistered<ClusterService>())
                 AppRow(
                   icon: Icons.memory_rounded,
-                  title: 'Ressourcen',
+                  title: 'Resources',
                   chevron: true,
                   onTap: () => Get.to(() => const ResourcesView()),
                 ),
@@ -182,6 +194,13 @@ class SettingsView extends GetView<SettingsController> {
             ],
             const SectionHeader('About'),
             AppGroup(dividerIndent: 60, children: [
+              AppRow(
+                icon: Icons.privacy_tip_outlined,
+                title: 'Privacy',
+                subtitle: 'Data sharing and permissions',
+                chevron: true,
+                onTap: () => Get.to(() => const PrivacyView()),
+              ),
               if (showUpdates) _buildUpdatesRow(context),
               _navRow(
                 context,
@@ -283,54 +302,55 @@ class SettingsView extends GetView<SettingsController> {
   }
 
   Widget _buildInferenceGroup(BuildContext context) {
-    return Obx(() => AppGroup(dividerIndent: 60, children: [
-          AppRow(
-            icon: Icons.phone_iphone_rounded,
-            title: 'Local (on-device)',
-            subtitle: _localSubtitle(),
-            selected: controller.inferenceMode.value == 'local',
-            onTap: () => controller.setInferenceMode('local'),
-          ),
-          AppRow(
-            icon: Icons.hub_rounded,
-            title: 'Tarkh',
-            subtitle: _tarkhInferenceSubtitle(),
-            selected: controller.inferenceMode.value == 'tarkh',
-            onTap: () => controller.setInferenceMode('tarkh'),
-          ),
-          AppRow(
-            icon: Icons.cloud_outlined,
-            title: 'Cloud API',
-            subtitle: providerLabel(controller),
-            selected: controller.inferenceMode.value == 'cloud',
-            onTap: () => controller.setInferenceMode('cloud'),
-          ),
-          AppRow(
-            icon: Icons.auto_awesome_rounded,
-            title: 'System AI (built-in)',
-            subtitle: _systemAiSubtitle(),
-            selected: controller.inferenceMode.value == 'system',
-            onTap: () {
-              controller.setInferenceMode('system');
-              // Downloads Gemini Nano when Android reports it as downloadable.
-              Get.find<SystemAiService>().prepare();
-            },
-          ),
-          AppRow(
-            icon: Icons.terminal_rounded,
-            title: 'T3 Code',
-            subtitle: _t3CodeSubtitle(),
-            selected: controller.inferenceMode.value == 't3code',
-            onTap: () => controller.setInferenceMode('t3code'),
-          ),
-          AppRow(
-            icon: Icons.link_rounded,
-            title: 'Agent Mesh',
-            subtitle: _agentMeshSubtitle(),
-            chevron: true,
-            onTap: () => _showAgentMeshSheet(context),
-          ),
-        ]));
+    // _SettingsPage observes these values and rebuilds the list.
+    return AppGroup(dividerIndent: 60, children: [
+      AppRow(
+        icon: Icons.phone_iphone_rounded,
+        title: 'Local (on-device)',
+        subtitle: _localSubtitle(),
+        selected: controller.inferenceMode.value == 'local',
+        onTap: () => controller.setInferenceMode('local'),
+      ),
+      AppRow(
+        icon: Icons.hub_rounded,
+        title: 'Tarkh',
+        subtitle: _tarkhInferenceSubtitle(),
+        selected: controller.inferenceMode.value == 'tarkh',
+        onTap: () => controller.setInferenceMode('tarkh'),
+      ),
+      AppRow(
+        icon: Icons.cloud_outlined,
+        title: 'Cloud API',
+        subtitle: providerLabel(controller),
+        selected: controller.inferenceMode.value == 'cloud',
+        onTap: () => controller.setInferenceMode('cloud'),
+      ),
+      AppRow(
+        icon: Icons.auto_awesome_rounded,
+        title: 'System AI (built-in)',
+        subtitle: _systemAiSubtitle(),
+        selected: controller.inferenceMode.value == 'system',
+        onTap: () {
+          controller.setInferenceMode('system');
+          // Downloads Gemini Nano when Android reports it as downloadable.
+          Get.find<SystemAiService>().prepare();
+        },
+      ),
+      AppRow(
+        icon: Icons.terminal_rounded,
+        title: 'T3 Code',
+        subtitle: _t3CodeSubtitle(),
+        selected: controller.inferenceMode.value == 't3code',
+        onTap: () => controller.setInferenceMode('t3code'),
+      ),
+      AppRow(
+        icon: Icons.link_rounded,
+        title: 'Agent Mesh',
+        subtitle: _agentMeshSubtitle(),
+        chevron: true,
+        onTap: () => _showAgentMeshSheet(context),
+      ),
+    ]);
   }
 
   String _agentMeshSubtitle() {
@@ -461,7 +481,13 @@ class SettingsView extends GetView<SettingsController> {
                   ? '${(updates.progress.value * 100).round()}%'
                   : '${update.version} available',
               color: t.accent)
-          : Text('Up to date', style: t.caption.copyWith(fontSize: 14)),
+          : Text(
+              updates.state.value == UpdateState.error
+                  ? 'Check failed'
+                  : updates.lastCheck.value == null
+                      ? 'Not checked'
+                      : 'Up to date',
+              style: t.caption.copyWith(fontSize: 14)),
       chevron: true,
       onTap: () => Get.to(() => _SettingsPage(
           title: 'App updates', builder: (ctx) => _buildUpdatesGroup(ctx))),
@@ -477,6 +503,8 @@ class SettingsView extends GetView<SettingsController> {
     final String status;
     if (update != null) {
       status = 'You have $current · see what\'s new';
+    } else if (updates.state.value == UpdateState.error) {
+      status = updates.lastError.value;
     } else if (checked != null) {
       status = 'Up to date · checked ${_ago(checked)}';
     } else {
@@ -1454,6 +1482,11 @@ class _T3SettingsSectionState extends State<_T3SettingsSection> {
   Future<void> _searchNetwork({bool silent = false}) async {
     if (_agent.discoveryState.value == 'searching' || _busy) return;
     await _runOperation(() async {
+      if (!await LocalNetworkAccess.ensure(prompt: !silent)) {
+        if (!silent) throw StateError(LocalNetworkAccess.denied);
+        return;
+      }
+      if (!mounted) return;
       final found = await _agent.discoverServers();
       if (!mounted || silent) return;
       if (found.isEmpty) {
@@ -1913,7 +1946,7 @@ class _SettingsPage extends StatelessWidget {
 // ── Agent Mesh Sheet ────────────────────────────────────────────────────────
 
 class _AgentMeshSheet extends StatefulWidget {
-  const _AgentMeshSheet({super.key});
+  const _AgentMeshSheet();
 
   @override
   State<_AgentMeshSheet> createState() => _AgentMeshSheetState();

@@ -670,7 +670,25 @@ class ModelController extends GetxController {
       );
       return;
     }
-    final engineChoice = await _chooseEngineFor(filename, path);
+    final imageModel = isImageModel(model ??
+        AiModel(
+          name: filename,
+          filename: filename,
+          url: '',
+          size: '',
+          description: '',
+          template: '',
+        ));
+    if (imageModel && !LocalImageService.canHostImage) {
+      showToast(
+        'Image runtime unavailable',
+        'Install sd-cli next to the app or set PRIVATELM_SD_CLI to its absolute path.',
+        tone: ToastTone.warning,
+      );
+      return;
+    }
+    final engineChoice =
+        imageModel ? 'sd' : await _chooseEngineFor(filename, path);
     if (engineChoice == 'cancel') return;
     if (engineChoice == 'tarkh') {
       if (isLoadingTarkh.value) return;
@@ -763,15 +781,17 @@ class ModelController extends GetxController {
     }
     if (isLiteRt && !await _confirmLiteRtGpuWarning()) return;
 
-    if (isImageModel(model ??
-        AiModel(
-          name: filename,
-          filename: filename,
-          url: '',
-          size: '',
-          description: '',
-          template: '',
-        ))) {
+    if (imageModel) {
+      if (LocalImageService.isDesktop) {
+        final result = await _localImage.loadModel(path, modelName: filename);
+        final ready = !result.startsWith('ERROR:') &&
+            _localImage.isModelLoaded.value &&
+            _localImage.loadedModelName.value == filename;
+        if (ready) await _settings.setInferenceMode('local');
+        showToast(ready ? 'Image Model' : 'Model Not Loaded', result,
+            tone: ready ? ToastTone.success : ToastTone.warning);
+        return;
+      }
       // Auto-download TAESD for fast VAE decode if not present
       String? taesdPath;
       try {
@@ -804,6 +824,7 @@ class ModelController extends GetxController {
           modelName: filename, taesdPath: taesdPath);
 
       final isError = !_localImage.isModelLoaded.value;
+      if (!isError) await _settings.setInferenceMode('local');
       showToast(
         isError ? 'Model Not Loaded' : 'Image Model',
         result,
@@ -1576,6 +1597,9 @@ class ModelController extends GetxController {
   Future<void> _stopTarkhEngine() async {
     TarkhEngine.shared.cancel();
     if (TarkhEngine.localServerUrl.value.isNotEmpty) {
+      if (_settings.inferenceMode.value == 'tarkh') {
+        await _settings.setInferenceMode('local');
+      }
       await _stopTarkhNativeServices();
     }
     TarkhEngine.localServerUrl.value = '';

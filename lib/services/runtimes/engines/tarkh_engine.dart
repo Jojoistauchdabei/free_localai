@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:get/get.dart';
 
 import '../../../core/constants.dart';
+import '../../generation_handle.dart';
 import '../../hive_service.dart';
 import '../../openai_compatible_endpoint.dart';
 import '../../tarkh_discovery_service.dart';
@@ -58,8 +60,7 @@ class TarkhEngine extends RuntimeEngine {
   String? _lastError;
   DateTime? _lastErrorAt;
   int _activeConnections = 0;
-  int _chatGeneration = 0;
-  HttpClient? _chatClient;
+  final _activeChats = <GenerationHandle>{};
 
   HiveService? get _hive =>
       Get.isRegistered<HiveService>() ? Get.find<HiveService>() : null;
@@ -389,18 +390,31 @@ class TarkhEngine extends RuntimeEngine {
     }
   }
 
+  /// Bricht alle laufenden Chats ab und schließt ihre Verbindungen. Einzelne
+  /// Chats werden über das an [chat] übergebene Handle beendet.
+  void cancel() {
+    for (final run in List.of(_activeChats)) {
+      run.cancel();
+    }
+  }
+
+  /// Wartet auf [future]. Solange andere Chats denselben Server belegen, ist
+  /// eine späte Antwort kein Fehler: Tarkh arbeitet sie nacheinander ab.
+  Future<T> _awaitTurn<T>(Future<T> future) async {
+    while (true) {
+      try {
+        return await future.timeout(_generationTimeout);
+      } on TimeoutException {
+        if (_activeChats.length < 2) rethrow;
+      }
+    }
+  }
+
   /// Chat-Generierung über den Tarkh-Server (OpenAI-kompatibel, SSE).
   ///
   /// Das Modell kann auf diesem Gerät oder auf einem anderen Gerät im LAN
-  /// liegen – der Aufrufer merkt keinen Unterschied.
-  /// Close the server connection, not just the UI spinner.
-  void cancel() {
-    _chatGeneration++;
-    final client = _chatClient;
-    _chatClient = null;
-    client?.close(force: true);
-  }
-
+  /// liegen – der Aufrufer merkt keinen Unterschied. Mehrere Chats dürfen
+  /// gleichzeitig laufen; [handle] beendet nur diesen einen.
   Future<String> chat({
     required String prompt,
     String systemPrompt = '',
@@ -409,9 +423,41 @@ class TarkhEngine extends RuntimeEngine {
     int maxTokens = 512,
     double temperature = 0.7,
     void Function(String token)? onToken,
+    GenerationHandle? handle,
   }) async {
-    cancel();
-    final generation = _chatGeneration;
+    final run = GenerationHandle();
+    final unregister = handle?.onCancel(run.cancel);
+    _activeChats.add(run);
+    try {
+      return await _chat(
+        run: run,
+        prompt: prompt,
+        systemPrompt: systemPrompt,
+        history: history,
+        modelId: modelId,
+        maxTokens: maxTokens,
+        temperature: temperature,
+        onToken: (token) {
+          handle?.countToken();
+          onToken?.call(token);
+        },
+      );
+    } finally {
+      unregister?.call();
+      _activeChats.remove(run);
+    }
+  }
+
+  Future<String> _chat({
+    required GenerationHandle run,
+    required String prompt,
+    required String systemPrompt,
+    required List<Map<String, String>> history,
+    required String? modelId,
+    required int maxTokens,
+    required double temperature,
+    required void Function(String token) onToken,
+  }) async {
     final endpoint = baseUrl;
     final credential = apiKey;
     if (endpoint.isEmpty) {
@@ -440,7 +486,7 @@ class TarkhEngine extends RuntimeEngine {
         if (!error.message.startsWith('HTTP 404')) rethrow;
       }
     }
-    if (generation != _chatGeneration) {
+    if (run.isCancelled) {
       throw StateError('Tarkh-Anfrage abgebrochen.');
     }
     final messages = <Map<String, String>>[
@@ -452,22 +498,13 @@ class TarkhEngine extends RuntimeEngine {
 
     final uri = _uri('/v1/chat/completions', endpoint: endpoint);
     final client = HttpClient()..connectionTimeout = _timeout;
-    _chatClient = client;
+    run.onCancel(() => client.close(force: true));
     final stopwatch = Stopwatch()..start();
     final buffer = StringBuffer();
     var tokenCount = 0;
     var finished = false;
     _activeConnections++;
     try {
-      final request = await client.postUrl(uri).timeout(_timeout);
-      request.followRedirects = false;
-      request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
-      if (credential.isNotEmpty) {
-        request.headers.set(
-          HttpHeaders.authorizationHeader,
-          'Bearer $credential',
-        );
-      }
       final payload = utf8.encode(
         jsonEncode({
           if (model != null) 'model': model,
@@ -477,13 +514,34 @@ class TarkhEngine extends RuntimeEngine {
           'stream': true,
         }),
       );
-      request.headers.contentType = ContentType.json;
-      request.contentLength = payload.length;
-      request.add(payload);
-      _bytesSent += payload.length;
+      Future<HttpClientResponse> send() async {
+        final request = await client.postUrl(uri).timeout(_timeout);
+        request.followRedirects = false;
+        request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+        if (credential.isNotEmpty) {
+          request.headers.set(
+            HttpHeaders.authorizationHeader,
+            'Bearer $credential',
+          );
+        }
+        request.headers.contentType = ContentType.json;
+        request.contentLength = payload.length;
+        request.add(payload);
+        _bytesSent += payload.length;
+        // A local model can spend much longer than 5 seconds prefilling.
+        return _awaitTurn(request.close());
+      }
 
-      // A local model can spend much longer than 5 seconds prefilling.
-      final response = await request.close().timeout(_generationTimeout);
+      var response = await send();
+      // Our own other chats keep a single-answer server busy: wait for them.
+      while ((response.statusCode == HttpStatus.tooManyRequests ||
+              response.statusCode == HttpStatus.serviceUnavailable) &&
+          _activeChats.length > 1 &&
+          !run.isCancelled) {
+        await response.drain<void>();
+        await Future<void>.delayed(const Duration(seconds: 1));
+        response = await send();
+      }
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final body = await utf8.decoder
             .bind(response)
@@ -493,11 +551,11 @@ class TarkhEngine extends RuntimeEngine {
       }
 
       void addContent(dynamic content) {
-        if (generation != _chatGeneration) return;
+        if (run.isCancelled) return;
         if (content is String && content.isNotEmpty) {
           tokenCount++;
           buffer.write(content);
-          onToken?.call(content);
+          onToken(content);
         }
       }
 
@@ -521,9 +579,14 @@ class TarkhEngine extends RuntimeEngine {
         final lines = response
             .transform(utf8.decoder)
             .transform(const LineSplitter())
-            .timeout(_generationTimeout);
+            .timeout(_generationTimeout, onTimeout: (sink) {
+          if (_activeChats.length > 1) return; // waiting for its turn
+          sink
+            ..addError(TimeoutException('Tarkh', _generationTimeout))
+            ..close();
+        });
         await for (final line in lines) {
-          if (generation != _chatGeneration) break;
+          if (run.isCancelled) break;
           _bytesReceived += utf8.encode(line).length;
           final trimmed = line.trim();
           if (!trimmed.startsWith('data:')) continue;
@@ -546,7 +609,7 @@ class TarkhEngine extends RuntimeEngine {
           addContent(delta is Map ? delta['content'] : null);
         }
       }
-      if (generation != _chatGeneration) {
+      if (run.isCancelled) {
         throw StateError('Tarkh-Anfrage abgebrochen.');
       }
       if (buffer.isEmpty) {
@@ -562,10 +625,9 @@ class TarkhEngine extends RuntimeEngine {
           ? buffer.toString()
           : '${buffer.toString()}\n\n⚠️ Die Antwort wurde vorzeitig unterbrochen.';
     } catch (e) {
-      if (generation == _chatGeneration) _recordError('$e');
+      if (!run.isCancelled) _recordError('$e');
       rethrow;
     } finally {
-      if (identical(_chatClient, client)) _chatClient = null;
       _activeConnections--;
       client.close(force: true);
     }

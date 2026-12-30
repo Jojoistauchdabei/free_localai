@@ -1,166 +1,245 @@
-// Flint failover API router. Stable decentralized API endpoint with NO model
-// of its own. Forwards /v1/* to replicated Flint nodes; on node failure marks
-// it down, retries on another node, re-adds nodes on recovery (self-heal).
-//
-//   dart run flint_router.dart
-//   FLINT_NODES=http://192.168.1.109:8081,http://192.168.1.59:8081 \
-//   FLINT_ROUTER_PORT=8090 dart run flint_router.dart
+// Replica router. Configure identical models on all FLINT_NODES.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-String _env(String k, String d) => Platform.environment[k] ?? d;
-int _envInt(String k, int d) => int.tryParse(Platform.environment[k] ?? '') ?? d;
-
-class Node {
-  final String base;
-  bool up = true;
-  int failures = 0;
-  int successes = 0;
-  DateTime lastCheck = DateTime.fromMillisecondsSinceEpoch(0);
-  Node(this.base);
+final env = Platform.environment;
+int positive(String key, int fallback) {
+  final value = int.parse(env[key] ?? '$fallback');
+  if (value < 1) throw ArgumentError(key);
+  return value;
 }
 
-void main() async {
-  final nodes = _env('FLINT_NODES', 'http://127.0.0.1:8081')
-      .split(',')
-      .map((s) => s.trim())
-      .where((s) => s.isNotEmpty)
-      .map((s) => Node(s))
-      .toList();
-  final host = _env('FLINT_ROUTER_HOST', '0.0.0.0');
-  final port = _envInt('FLINT_ROUTER_PORT', 8090);
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+final limit = positive('FLINT_QUEUE_SIZE', 32);
+final wait = Duration(seconds: positive('FLINT_QUEUE_SECONDS', 120));
+const idle = Duration(seconds: 120);
+const maxBytes = 8 * 1024 * 1024;
+final nodes = (env['FLINT_NODES'] ?? 'http://127.0.0.1:8081')
+    .split(',')
+    .map((s) => s.trim().replaceFirst(RegExp(r'/+$'), ''))
+    .where((s) => s.isNotEmpty)
+    .toSet()
+    .map(Node.new)
+    .toList();
+final pending = <Job>[];
+int cursor = 0;
+HttpClient client() => HttpClient()
+  ..connectionTimeout = const Duration(seconds: 3)
+  ..autoUncompress = false;
 
-  // periodic health check + re-join (self-heal)
-  Timer.periodic(const Duration(seconds: 3), (_) async {
-    for (final n in nodes) {
-      try {
-        final req = await client.getUrl(Uri.parse('${n.base}/health'));
-        final resp = await req.close().timeout(const Duration(seconds: 3));
-        await resp.drain<void>();
-        final ok = resp.statusCode == 200;
-        if (ok && !n.up) {
-          stdout.writeln('[router] node re-joined: ${n.base}');
-        }
-        n.up = ok;
-      } catch (_) {
-        n.up = false;
-      }
-      n.lastCheck = DateTime.now();
+class Node {
+  Node(this.base);
+  final String base;
+  bool up = false, busy = false, checking = false;
+  int failures = 0, successes = 0;
+
+  Future<void> probe() async {
+    if (checking || busy) return;
+    checking = true;
+    final http = client();
+    try {
+      final status = await readHealth(http).timeout(const Duration(seconds: 3));
+      if (!busy) up = status;
+    } catch (_) {
+      if (!busy) up = false;
+    } finally {
+      http.close(force: true);
+      checking = false;
+      dispatch();
     }
-  });
+  }
 
-  var rr = 0;
-  final server = await HttpServer.bind(host, port);
-  stdout.writeln('[router] ${nodes.length} nodes; listening on http://$host:$port');
-  await for (final req in server) {
-    await _route(req, nodes, client, () => rr++);
+  Future<bool> readHealth(HttpClient http) async {
+    final request = await http.getUrl(Uri.parse('$base/health'));
+    request.followRedirects = false;
+    final response = await request.close();
+    if (response.statusCode != 200) return false;
+    final data = jsonDecode(await utf8.decoder.bind(response).join());
+    return data['status'] == 'ok' && data['loaded'] != false;
   }
 }
 
-Future<void> _route(HttpRequest req, List<Node> nodes, HttpClient client,
-    int Function() nextRr) async {
-  final path = req.uri.path;
-  final query = req.uri.hasQuery ? '?${req.uri.query}' : '';
+class Job {
+  Job(this.req, this.body);
+  final HttpRequest req;
+  final Uint8List body;
+  final tried = <Node>{};
+  Timer? timer;
+  HttpClient? active;
+  bool done = false;
 
+  void cancel() {
+    done = true;
+    pending.remove(this);
+    timer?.cancel();
+    active?.close(force: true);
+  }
+
+  void enqueue() {
+    if (done) return;
+    if (!nodes.any((n) => n.up && !tried.contains(n))) {
+      fail(503, 'No ready replica');
+      return;
+    }
+    if (pending.length >= limit) {
+      fail(429, 'Inference queue full');
+      return;
+    }
+    pending.add(this);
+    timer = Timer(wait, () => fail(503, 'Queue timeout'));
+    dispatch();
+  }
+
+  void fail(int code, String message) {
+    cancel();
+    reply(req, code, {'error': message});
+  }
+
+  Future<void> run(Node node) async {
+    final http = active = client();
+    tried.add(node);
+    var committed = false;
+    var retry = false;
+    try {
+      final out =
+          await http.openUrl(req.method, Uri.parse('${node.base}${req.uri}'));
+      out.followRedirects = false;
+      out.headers.contentType = req.headers.contentType;
+      final auth = req.headers[HttpHeaders.authorizationHeader];
+      if (env['FLINT_FORWARD_AUTH'] == '1' && auth != null) {
+        out.headers.set(HttpHeaders.authorizationHeader, auth);
+      }
+      final accept = req.headers['accept'];
+      if (accept != null) out.headers.set('accept', accept);
+      out.add(body);
+      final result = await out.close().timeout(idle);
+      if (result.statusCode >= 500) {
+        throw HttpException('Upstream ${result.statusCode}');
+      }
+      final response = req.response;
+      response.statusCode = result.statusCode;
+      response.headers.contentType =
+          result.headers.contentType ?? ContentType.json;
+      response.headers.set('x-flint-node', nodes.indexOf(node));
+      response.headers.set('x-flint-attempts', tried.length);
+      response.bufferOutput = false;
+      committed = true;
+      await response.addStream(result.timeout(idle));
+      await response.close();
+      node.successes++;
+    } catch (_) {
+      if (!done) {
+        node.failures++;
+        node.up = false;
+        if (committed) {
+          // A second response could duplicate already delivered tokens.
+          try {
+            await req.response.close();
+          } catch (_) {}
+        } else {
+          retry = req.uri.path == '/v1/chat/completions' || req.method == 'GET';
+          if (!retry) fail(502, 'Upstream failed');
+        }
+      }
+    } finally {
+      http.close(force: true);
+      active = null;
+      node.busy = false;
+      if (retry) enqueue();
+      dispatch();
+    }
+  }
+}
+
+void dispatch() {
+  for (final job in pending.toList()) {
+    for (var i = 0; i < nodes.length; i++) {
+      final index = (cursor + i) % nodes.length;
+      final node = nodes[index];
+      if (!node.up || node.busy || job.tried.contains(node)) continue;
+      cursor = (index + 1) % nodes.length;
+      node.busy = true;
+      pending.remove(job);
+      job.timer?.cancel();
+      unawaited(job.run(node));
+      break;
+    }
+  }
+}
+
+void reply(HttpRequest req, int status, Object data) {
+  req.response.statusCode = status;
+  req.response.headers.contentType = ContentType.json;
+  req.response.write(jsonEncode(data));
+  unawaited(req.response.close().catchError((_) {}));
+}
+
+int reading = 0;
+Future<void> route(HttpRequest req) async {
+  final path = req.uri.path;
   if (path == '/health') {
     final up = nodes.where((n) => n.up).length;
-    _json(req, 200, {
+    reply(req, up > 0 ? 200 : 503, {
       'status': up > 0 ? 'ok' : 'no-nodes',
       'nodes_total': nodes.length,
       'nodes_up': up,
-      'nodes': nodes
-          .map((n) => {
-                'base': n.base,
-                'up': n.up,
-                'successes': n.successes,
-                'failures': n.failures,
-              })
-          .toList(),
+      'queued': pending.length,
+      'queue_limit': limit,
+      'nodes': [
+        for (final n in nodes)
+          {
+            'base': n.base,
+            'up': n.up,
+            'busy': n.busy,
+            'successes': n.successes,
+            'failures': n.failures,
+          }
+      ],
     });
     return;
   }
-
-  // read body once
-  final bodyBytes = await _readAll(req);
-
-  final order = _orderedNodes(nodes, nextRr());
-  if (order.isEmpty) {
-    _json(req, 503, {'error': 'no Flint node available (decentralized backend down)'});
+  if (!path.startsWith('/v1/') || req.uri.hasAuthority) {
+    reply(req, 404, {'error': 'Expected /v1/'});
     return;
   }
-
-  Object? lastError;
-  for (final node in order) {
-    try {
-      final uri = Uri.parse('${node.base}$path$query');
-      final outReq = await client.openUrl(req.method, uri);
-      outReq.headers.contentType = req.headers.contentType;
-      // copy accept header
-      final accept = req.headers.value(HttpHeaders.acceptHeader);
-      if (accept != null) outReq.headers.set(HttpHeaders.acceptHeader, accept);
-      if (bodyBytes.isNotEmpty) outReq.add(bodyBytes);
-      final resp = await outReq.close().timeout(const Duration(seconds: 120));
-      final respBytes = await _readAllResp(resp);
-
-      // If node answered 503 (gen failed/recovering), try next replicated node.
-      if (resp.statusCode == 503 && order.length > 1) {
-        node.failures++;
-        lastError = 'node ${node.base} returned 503';
-        continue;
+  if (reading + pending.length >= limit) {
+    reply(req, 429, {'error': 'Inference queue full'});
+    return;
+  }
+  reading++;
+  final body = BytesBuilder(copy: false);
+  try {
+    await for (final bytes in req.timeout(const Duration(seconds: 15))) {
+      if (body.length + bytes.length > maxBytes) {
+        reply(req, 413, {'error': 'Request exceeds 8 MiB'});
+        return;
       }
-
-      node.successes++;
-      node.up = true;
-      req.response.statusCode = resp.statusCode;
-      req.response.headers.contentType =
-          resp.headers.contentType ?? ContentType.json;
-      req.response.add(respBytes);
-      await req.response.close();
-      return;
-    } catch (e) {
-      node.up = false;
-      node.failures++;
-      lastError = e;
-      // try next node
+      body.add(bytes);
     }
+  } catch (_) {
+    reply(req, 400, {'error': 'Incomplete request'});
+    return;
+  } finally {
+    reading--;
   }
+  final job = Job(req, body.takeBytes());
+  unawaited(req.response.done
+      .then<void>((_) => job.cancel(), onError: (Object _) => job.cancel()));
+  job.enqueue();
+}
 
-  _json(req, 503, {
-    'error': 'all Flint nodes failed',
-    'last_error': '$lastError',
+Future<void> main() async {
+  if (nodes.isEmpty) throw ArgumentError('Empty FLINT_NODES');
+  await Future.wait(nodes.map((n) => n.probe()));
+  Timer.periodic(const Duration(seconds: 3), (_) {
+    for (final n in nodes) {
+      unawaited(n.probe());
+    }
   });
-}
-
-List<Node> _orderedNodes(List<Node> nodes, int rr) {
-  final up = nodes.where((n) => n.up).toList();
-  final pool = up.isNotEmpty ? up : nodes; // last resort: try down ones anyway
-  if (pool.isEmpty) return [];
-  final start = rr % pool.length;
-  return [...pool.sublist(start), ...pool.sublist(0, start)];
-}
-
-Future<List<int>> _readAll(HttpRequest req) async {
-  final builder = BytesBuilder();
-  await for (final chunk in req) {
-    builder.add(chunk);
-  }
-  return builder.takeBytes();
-}
-
-Future<List<int>> _readAllResp(HttpClientResponse resp) async {
-  final builder = BytesBuilder();
-  await for (final chunk in resp) {
-    builder.add(chunk);
-  }
-  return builder.takeBytes();
-}
-
-void _json(HttpRequest req, int status, Map<String, dynamic> body) {
-  req.response.statusCode = status;
-  req.response.headers.contentType = ContentType.json;
-  req.response.write(jsonEncode(body));
-  req.response.close();
+  final server = await HttpServer.bind(env['FLINT_ROUTER_HOST'] ?? '127.0.0.1',
+      positive('FLINT_ROUTER_PORT', 8090));
+  stdout.writeln(
+      '[router] ${nodes.length} nodes, ${server.address.address}:${server.port}');
+  server.listen(route);
 }

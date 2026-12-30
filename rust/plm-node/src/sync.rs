@@ -316,6 +316,42 @@ mod bidir_tests {
     }
 
     #[test]
+    fn keep_both_skips_existing_conflict_names_on_either_side() {
+        let (src, dst) = setup("kb-collision");
+        std::fs::write(src.join("f"), b"src-version").unwrap();
+        std::fs::write(dst.join("f"), b"dst-version").unwrap();
+        // A conflict file already present on either side must not be clobbered.
+        std::fs::write(src.join("f.conflict.1"), b"reserved-src").unwrap();
+        std::fs::write(dst.join("f.conflict.2"), b"reserved-dst").unwrap();
+
+        let r = sync_bidirectional(&src, &dst, ConflictPolicy::KeepBoth).unwrap();
+
+        assert_eq!(r.kept_both, 1);
+        assert_eq!(std::fs::read(src.join("f.conflict.1")).unwrap(), b"reserved-src");
+        assert_eq!(std::fs::read(dst.join("f.conflict.2")).unwrap(), b"reserved-dst");
+        assert_eq!(std::fs::read(src.join("f.conflict.3")).unwrap(), b"dst-version");
+        assert_eq!(std::fs::read(dst.join("f.conflict.3")).unwrap(), b"dst-version");
+        assert_eq!(std::fs::read(src.join("f")).unwrap(), b"src-version");
+        assert_eq!(std::fs::read(dst.join("f")).unwrap(), b"src-version");
+    }
+
+    #[test]
+    fn resolved_conflict_is_unchanged_on_next_sync() {
+        let (src, dst) = setup("resolved-again");
+        std::fs::write(src.join("f"), b"src-version").unwrap();
+        std::fs::write(dst.join("f"), b"dst-version").unwrap();
+
+        let first = sync_bidirectional(&src, &dst, ConflictPolicy::SrcWins).unwrap();
+        assert_eq!(first.conflicts_resolved, 1);
+        let second = sync_bidirectional(&src, &dst, ConflictPolicy::SrcWins).unwrap();
+
+        assert_eq!(second.conflicts_resolved, 0);
+        assert_eq!(second.unchanged, 1);
+        assert_eq!(std::fs::read(src.join("f")).unwrap(), b"src-version");
+        assert_eq!(std::fs::read(dst.join("f")).unwrap(), b"src-version");
+    }
+
+    #[test]
     fn unchanged_when_same_content() {
         let (src, dst) = setup("same");
         std::fs::write(src.join("f"), b"x").unwrap(); std::fs::write(dst.join("f"), b"x").unwrap();

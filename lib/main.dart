@@ -14,6 +14,7 @@ import 'controllers/cloud_model_controller.dart';
 import 'controllers/server_controller.dart';
 import 'controllers/model_controller.dart';
 import 'core/theme.dart';
+import 'views/privacy_view.dart';
 //////
 import 'core/routes.dart';
 import 'services/hive_service.dart';
@@ -32,12 +33,12 @@ import 'services/local_image_service.dart';
 import 'services/app_log_service.dart';
 import 'services/crash_reporting_service.dart';
 import 'services/lan_model_share_service.dart';
-import 'services/shared_storage_service.dart';
 import 'services/image_generation_notification_service.dart';
 import 'services/node_background_service.dart';
 import 'services/shizuku_service.dart';
 import 'services/workspace_service.dart';
 import 'services/runtimes/runtime_manager.dart';
+import 'services/runtimes/engines/tarkh_engine.dart';
 import 'services/tarkh_local_engine_service.dart';
 import 'services/tps_optimizer_service.dart';
 import 'core/constants.dart';
@@ -124,11 +125,14 @@ void main() {
     if (MeshClusterService.isSupported) {
       Get.put(MeshClusterService(), permanent: true);
     }
-    Get.put(CloudService());
+    Get.put(CloudService(
+      confirmSharing: !kIsWeb && (Platform.isAndroid || Platform.isIOS)
+          ? confirmCloudSharing
+          : null,
+    ));
     Get.put(SystemAiService());
     Get.put(DownloadService());
     Get.put(LanModelShareService(), permanent: true);
-    Get.put(SharedStorageService(), permanent: true);
     if (UpdateService.isSupported) Get.put(UpdateService(), permanent: true);
     Get.put(LocalImageService());
     final crashReporting =
@@ -174,7 +178,13 @@ void main() {
     Get.put(ServerController(), permanent: true);
     Get.put(ModelController());
     Get.put(RuntimeManager.instance);
-    Get.put(TarkhLocalEngineService());
+    final tarkh = Get.put(TarkhLocalEngineService());
+    if (!kIsWeb && Platform.isLinux) {
+      AppLifecycleListener(onExitRequested: () async {
+        await tarkh.stop();
+        return ui.AppExitResponse.exit;
+      });
+    }
     appLog.info('All services initialized, launching app');
 
     // Auto-configure inference settings based on device RAM
@@ -231,6 +241,16 @@ void main() {
     runApp(const PrivateLMApp());
     unawaited(_debugAutoScreenshot());
 
+    final startupTarkhModel =
+        Platform.environment['PRIVATELM_TARKH_AUTOLOAD']?.trim();
+    if (Platform.isLinux &&
+        startupTarkhModel != null &&
+        startupTarkhModel.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_autoloadTarkhModel(startupTarkhModel, appLog));
+      });
+    }
+
     // Apply system UI after frame is rendered so Get.mediaQuery is available
     WidgetsBinding.instance.addPostFrameCallback((_) {
       settingsController.setThemeMode(settingsController.themeMode.value);
@@ -256,6 +276,40 @@ void main() {
       parent.print(zone, line);
     },
   ));
+}
+
+Future<void> _autoloadTarkhModel(
+  String filename,
+  AppLogService appLog,
+) async {
+  if (filename.contains(Platform.pathSeparator)) {
+    appLog.error(
+      '[Tarkh] startup autoload expects a model filename, not a path',
+      details: filename,
+    );
+    return;
+  }
+  try {
+    final models = Get.find<ModelController>();
+    await models.refreshDownloaded();
+    if (!models.isDownloaded(filename)) {
+      appLog.error('[Tarkh] startup model is not in the app model directory',
+          details: filename);
+      return;
+    }
+    await models.loadModel(filename);
+    if (TarkhEngine.localServerUrl.value.isEmpty) {
+      final local = Get.find<TarkhLocalEngineService>();
+      appLog.error(
+        '[Tarkh] startup autoload did not activate the local engine',
+        details: local.lastError.value,
+      );
+      return;
+    }
+    appLog.info('[Tarkh] startup autoload ready: $filename');
+  } catch (error, stack) {
+    appLog.error('[Tarkh] startup autoload failed', details: '$error\n$stack');
+  }
 }
 
 bool _isPairingModeRequested() {

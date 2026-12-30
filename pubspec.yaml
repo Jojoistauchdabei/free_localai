@@ -26,6 +26,7 @@ dependencies:
 
   # FFI for native library interop
   ffi: ^2.1.2
+  args: ^2.7.0
 
   # Web interop (used by local_image_service_web.dart)
   web: ^1.1.1
@@ -58,6 +59,7 @@ dependencies:
   uuid: ^4.5.0
   intl: ^0.19.0
   crypto: ^3.0.8
+  pointycastle: ^4.0.0
 
   # Background / Boot Persistence
   flutter_background_service: ^5.0.5

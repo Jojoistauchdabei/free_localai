@@ -17,6 +17,7 @@ import '../services/local_image_service.dart';
 import '../services/hive_service.dart';
 import '../services/t3_agent_service.dart';
 import '../services/agent_mesh_service.dart';
+import '../services/mesh/mesh_logic.dart';
 import '../services/mesh_service.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
 import '../core/constants.dart';
@@ -25,6 +26,8 @@ import '../utils/thought_parser.dart';
 import '../widgets/attachment_preview.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_drawer.dart';
+import '../widgets/computer_button.dart';
+import '../widgets/noca_button.dart';
 import '../widgets/home_empty_state.dart';
 import 'workspace_view.dart';
 import '../core/ui.dart';
@@ -395,6 +398,17 @@ class ChatView extends GetView<ChatController> {
         canUnload: true,
       );
     }
+    final host = _meshChatHost();
+    if (host != null) {
+      return (
+        name: pretty(host.modelName ??
+            host.systemModels.firstOrNull ??
+            'Mesh model'),
+        meta: 'Mesh · ${host.name}',
+        dot: green,
+        canUnload: false,
+      );
+    }
     return (
       name: 'No model loaded',
       meta: 'Load a model to continue this chat',
@@ -529,6 +543,10 @@ class ChatView extends GetView<ChatController> {
                         onTap: () {
                       Navigator.pop(ctx);
                       final mode = Get.find<SettingsController>().inferenceMode.value;
+                      if (mode == 'cloud' || mode == 'local') {
+                        Get.find<ModelController>().modelScope.value =
+                            mode == 'cloud' ? 'online' : 'local';
+                      }
                       Get.find<HomeController>().changeTab(
                         const {'t3code', 'tarkh', 'agentmesh'}.contains(mode) ? 3 : 1,
                       );
@@ -641,8 +659,8 @@ class ChatView extends GetView<ChatController> {
         ],
         if (hasText && !isImageGen)
           Obx(() {
-            final inf = Get.find<InferenceService>();
-            if (inf.tokensPerSecond.value <= 0) {
+            final speed = controller.streamingTokensPerSecond.value;
+            if (speed <= 0) {
               return const SizedBox(height: 28);
             }
             return SizedBox(
@@ -650,7 +668,7 @@ class ChatView extends GetView<ChatController> {
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                    '${inf.tokensPerSecond.value.toStringAsFixed(1)} tok/s',
+                    '${speed.toStringAsFixed(1)} tok/s',
                     style: GoogleFonts.inter(
                         fontSize: 12,
                         color:
@@ -665,7 +683,9 @@ class ChatView extends GetView<ChatController> {
 
   Widget _typingHint(BuildContext context, bool isDark,
       {String? attachmentType}) {
-    final msg = attachmentType == 'image'
+    final msg = controller.isWaitingForModel.value
+        ? 'Waiting for the model…'
+        : attachmentType == 'image'
         ? 'Reading image…'
         : attachmentType == 'audio'
             ? 'Listening to audio…'
@@ -952,6 +972,10 @@ class ChatView extends GetView<ChatController> {
                 ),
                 child:
                     Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                  if (Platform.isLinux)
+                    ComputerButton(draft: controller.textController),
+                  if (Platform.isLinux || Platform.isMacOS)
+                    NocaButton(draft: controller.textController),
                   // Attach button (image + file) — shown for cloud & local vision
                   Obx(() {
                     final s = Get.find<SettingsController>();
@@ -1001,7 +1025,12 @@ class ChatView extends GetView<ChatController> {
                     return GestureDetector(
                         behavior: HitTestBehavior.opaque,
                         onTap: noModel && !loadingModel
-                            ? () => Get.find<HomeController>().changeTab(1)
+                            ? () {
+                                final models = Get.find<ModelController>();
+                                models.modelScope.value =
+                                    models.downloadedCount == 0 ? 'browse' : 'local';
+                                Get.find<HomeController>().changeTab(1);
+                              }
                             : null,
                         child: Container(
                           constraints: const BoxConstraints(minHeight: 40),
@@ -1160,30 +1189,52 @@ class ChatView extends GetView<ChatController> {
                       onTap = controller.toggleListening;
                     }
 
-                    return GestureDetector(
-                      onTap: onTap,
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 200),
-                        curve: Curves.easeInOut,
-                        margin: const EdgeInsets.symmetric(vertical: 3),
-                        width: 34,
-                        height: 34,
-                        decoration: BoxDecoration(
-                            color: bgColor, shape: BoxShape.circle),
-                        child: AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 180),
-                          transitionBuilder: (child, anim) =>
-                              ScaleTransition(scale: anim, child: child),
-                          child: Icon(iconData,
-                              key: ValueKey(iconData),
-                              color: loading
-                                  ? (isDark ? Colors.black : Colors.white)
-                                  : (listening || (hasContent && !noModel))
-                                      ? Colors.white
-                                      : Theme.of(context)
-                                          .hintColor
-                                          .withValues(alpha: noModel ? 0.4 : 1),
-                              size: 20),
+                    final label = loading
+                        ? 'Stop generating'
+                        : listening
+                            ? 'Stop dictation'
+                            : noModel
+                                ? 'Choose a model to start'
+                                : hasContent
+                                    ? 'Send message'
+                                    : 'Dictate message';
+                    return Semantics(
+                      container: true,
+                      button: true,
+                      enabled: onTap != null,
+                      label: label,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onTap,
+                        child: SizedBox.square(
+                          dimension: 48,
+                          child: Center(
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 200),
+                              curve: Curves.easeInOut,
+                              width: 34,
+                              height: 34,
+                              decoration: BoxDecoration(
+                                  color: bgColor, shape: BoxShape.circle),
+                              child: AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 180),
+                                transitionBuilder: (child, anim) =>
+                                    ScaleTransition(scale: anim, child: child),
+                                child: Icon(iconData,
+                                    key: ValueKey(iconData),
+                                    color: loading
+                                        ? (isDark ? Colors.black : Colors.white)
+                                        : (listening ||
+                                                (hasContent && !noModel))
+                                            ? Colors.white
+                                            : Theme.of(context)
+                                                .hintColor
+                                                .withValues(
+                                                    alpha: noModel ? 0.4 : 1),
+                                    size: 20),
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     );
@@ -1193,13 +1244,22 @@ class ChatView extends GetView<ChatController> {
     );
   }
 
-  /// Local mode with no text or image model loaded (cloud never counts).
+  /// The device that answers local-mode chats while no model is loaded here
+  /// (same rule as ChatController).
+  MeshNodeInfo? _meshChatHost() {
+    if (!Get.isRegistered<MeshClusterService>()) return null;
+    return Get.find<MeshClusterService>().chatHost;
+  }
+
+  /// Local mode with nothing to chat with: no text or image model loaded here
+  /// and none offered by another device (cloud never counts).
   bool _localModelMissing() {
     if (Get.find<SettingsController>().inferenceMode.value != 'local') {
       return false;
     }
     return !Get.find<InferenceService>().isModelLoaded.value &&
-        !Get.find<LocalImageService>().isModelLoaded.value;
+        !Get.find<LocalImageService>().isModelLoaded.value &&
+        _meshChatHost() == null;
   }
 
   // ── Markdown styles ──

@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.os.Bundle
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import android.util.Log
@@ -45,22 +44,36 @@ class MainActivity : FlutterActivity() {
     private var tarkhEngineChannel: TarkhEngineChannel? = null
     private val localNetworkRequestCode = 4209
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        requestLocalNetworkPermission()
+    private var pendingNetworkAccess: MethodChannel.Result? = null
+
+    private fun localNetworkAccess(prompt: Boolean, result: MethodChannel.Result) {
+        val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+        if (Build.VERSION.SDK_INT < 37 ||
+            checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            result.success(true)
+        } else if (!prompt || pendingNetworkAccess != null) {
+            result.success(false)
+        } else {
+            pendingNetworkAccess = result
+            try {
+                requestPermissions(arrayOf(permission), localNetworkRequestCode)
+            } catch (e: RuntimeException) {
+                pendingNetworkAccess = null
+                result.success(false)
+            }
+        }
     }
 
-    /**
-     * Android 17 (API 37) gates all LAN traffic behind a runtime permission.
-     * Without it, NsdManager registration and multicast in the cluster worker
-     * process die with "Missing local network permission".
-     */
-    private fun requestLocalNetworkPermission() {
-        if (Build.VERSION.SDK_INT < 37) return
-        val permission = "android.permission.ACCESS_LOCAL_NETWORK"
-        if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(permission), localNetworkRequestCode)
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        if (requestCode == localNetworkRequestCode) {
+            val result = pendingNetworkAccess
+            pendingNetworkAccess = null
+            result?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            return
         }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -78,11 +91,14 @@ class MainActivity : FlutterActivity() {
         }
         importChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, importChannelName)
         systemAiChannel = SystemAiChannel(flutterEngine.dartExecutor.binaryMessenger)
-        shizukuChannel = ShizukuChannel(this, flutterEngine.dartExecutor.binaryMessenger)
+        if (BuildConfig.DIRECT_APK) {
+            shizukuChannel = ShizukuChannel(this, flutterEngine.dartExecutor.binaryMessenger)
+        }
         tarkhEngineChannel =
             TarkhEngineChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         importChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
+                "localNetworkAccess" -> localNetworkAccess(call.argument<Boolean>("prompt") == true, result)
                 "pickAndImportModel" -> {
                     if (pendingImportResult != null) {
                         result.error("IMPORT_BUSY", "Another model import is already running.", null)
@@ -226,6 +242,10 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "downloadUpdate" -> {
+                    if (!BuildConfig.DIRECT_APK) {
+                        result.notImplemented()
+                        return@setMethodCallHandler
+                    }
                     val url = call.argument<String>("url")
                     val filename = call.argument<String>("filename")
                     if (url.isNullOrBlank() || filename.isNullOrBlank()) {
@@ -247,15 +267,41 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "installApk" -> {
+                    if (!BuildConfig.DIRECT_APK) {
+                        result.notImplemented()
+                        return@setMethodCallHandler
+                    }
                     val path = call.argument<String>("path")
                     if (path.isNullOrBlank() || !File(path).exists()) {
                         result.error("BAD_ARGS", "APK not found", null)
                         return@setMethodCallHandler
                     }
-                    try {
-                        result.success(installApk(File(path)))
-                    } catch (e: Exception) {
-                        result.error("INSTALL_FAILED", e.message ?: e.toString(), null)
+                    val version = call.argument<String>("version")
+                    val requestPermission = call.argument<Boolean>("requestPermission") == true
+                    thread(name = "update-validate") {
+                        val file = File(path)
+                        val valid = runCatching {
+                            require(file.canonicalFile.parentFile == updatesDir().canonicalFile)
+                            @Suppress("DEPRECATION")
+                            val archive = requireNotNull(packageManager.getPackageArchiveInfo(
+                                path, PackageManager.GET_SIGNING_CERTIFICATES))
+                            @Suppress("DEPRECATION")
+                            val current = packageManager.getPackageInfo(
+                                packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                            val signers = requireNotNull(current.signingInfo).apkContentsSigners.toSet()
+                            archive.packageName == packageName &&
+                                archive.longVersionCode > current.longVersionCode &&
+                                version != null && archive.versionName == version &&
+                                signers.isNotEmpty() &&
+                                requireNotNull(archive.signingInfo).apkContentsSigners.toSet() == signers
+                        }.getOrDefault(false)
+                        mainHandler.post {
+                            try {
+                                result.success(if (valid) installApk(file, requestPermission) else "rejected")
+                            } catch (e: Exception) {
+                                result.error("INSTALL_FAILED", e.message ?: e.toString(), null)
+                            }
+                        }
                     }
                 }
                 "restartApp" -> {
@@ -269,6 +315,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pendingNetworkAccess?.success(false)
+        pendingNetworkAccess = null
         systemAiChannel?.dispose()
         systemAiChannel = null
         shizukuChannel?.dispose()
@@ -353,10 +401,11 @@ class MainActivity : FlutterActivity() {
 
     /** Hands an APK to the system installer. Returns "needs_permission" when
      *  the user still has to allow installs from this app. */
-    private fun installApk(file: File): String {
+    private fun installApk(file: File, requestPermission: Boolean): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !packageManager.canRequestPackageInstalls()
         ) {
+            if (!requestPermission) return "needs_permission"
             val intent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:$packageName")
@@ -733,10 +782,10 @@ class MainActivity : FlutterActivity() {
 
         val filename = displayNameFor(uri)
         val lower = filename.lowercase()
-        if (!lower.endsWith(".gguf") && !lower.endsWith(".litertlm") && !lower.endsWith(".safetensors")) {
+        if (!isModelFile(lower)) {
             finishImportError(
                 "UNSUPPORTED_MODEL",
-                "Only .gguf, .litertlm, and .safetensors files can be imported."
+                "Choose a .gguf, .litertlm, .safetensors, .tarkh or .pack file."
             )
             return
         }
@@ -799,7 +848,10 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /** Model files (.gguf, .litertlm, .safetensors) in a picked folder and
+    private fun isModelFile(lower: String): Boolean =
+        listOf(".gguf", ".litertlm", ".safetensors", ".tarkh", ".pack").any { lower.endsWith(it) }
+
+    /** Model files and Tarkh companions in a picked folder and
      *  up to three levels of subfolders. */
     private fun scanModelTree(treeUri: Uri): List<Map<String, Any>> {
         val found = mutableListOf<Map<String, Any>>()
@@ -821,9 +873,7 @@ class MainActivity : FlutterActivity() {
                         continue
                     }
                     val lower = name.lowercase()
-                    if (!lower.endsWith(".gguf") && !lower.endsWith(".litertlm") &&
-                        !lower.endsWith(".safetensors")
-                    ) continue
+                    if (!isModelFile(lower)) continue
                     val size = if (c.isNull(3)) 0L else c.getLong(3)
                     if (size <= 0L) continue
                     found.add(

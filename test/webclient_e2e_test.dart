@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:llama_flutter_android/llama_flutter_android.dart' show ChatMessage;
 import 'package:privatelm/services/inference_linux_engine.dart';
+import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/inference_service.dart';
 import 'package:privatelm/services/openai_server_service_io.dart';
 
@@ -105,6 +106,8 @@ class BridgeInference extends GetxService implements InferenceService {
     int? maxTokens,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
+    String? conversationId,
+    GenerationHandle? handle,
   }) async {
     isGenerating.value = true;
     generationSource.value = source;
@@ -129,7 +132,7 @@ class BridgeInference extends GetxService implements InferenceService {
         minP: 0.05,
         repeatPenalty: 1.1,
         repeatLastN: 64,
-      )) {
+      ).stream) {
         out.write(token);
         onToken?.call(token);
       }
@@ -143,7 +146,7 @@ class BridgeInference extends GetxService implements InferenceService {
   @override
   Future<void> stopGeneration() async {
     _stops++;
-    await engine.stop();
+    PlmBridge.stop();
     isGenerating.value = false;
     if (_stop != null && !_stop!.isCompleted) _stop!.complete();
   }

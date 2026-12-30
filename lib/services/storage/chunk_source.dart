@@ -21,42 +21,8 @@ abstract class ChunkSource {
   Future<int> size();
 }
 
-/// A local file (`file://`). Only reads; safe for the "local copy + NAS"
-/// parallel case (independent storage).
-class LocalFileChunkSource implements ChunkSource {
-  @override
-  final String id;
-  final File file;
-  @override
-  final int maxConcurrency;
-  @override
-  final double? speedGbps;
-
-  LocalFileChunkSource(this.file, {String? id, this.maxConcurrency = 2, this.speedGbps})
-      : id = id ?? 'file://${file.path}';
-
-  @override
-  Future<int> size() => file.length();
-
-  @override
-  Future<Uint8List> read(int offset, int length) async {
-    final raf = await file.open(mode: FileMode.read);
-    try {
-      await raf.setPosition(offset);
-      final bytes = await raf.read(length);
-      if (bytes.length != length) {
-        throw StateError(
-            'short read at $offset: got ${bytes.length}, want $length');
-      }
-      return bytes;
-    } finally {
-      await raf.close();
-    }
-  }
-}
-
-/// An HTTP source that must honour `Range`. Used for peers running
-/// SharedStorageService and for Nextcloud-style servers.
+/// An HTTP source that must honour `Range`. Used for LAN
+/// devices sharing models and for web servers.
 class HttpRangeChunkSource implements ChunkSource {
   @override
   final String id;

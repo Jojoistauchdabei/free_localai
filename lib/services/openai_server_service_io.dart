@@ -10,6 +10,8 @@ import 'package:flutter/services.dart' show rootBundle;
 
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
+import 'generation_handle.dart';
+import 'local_image_service.dart';
 import 'inference_service.dart';
 import 'mesh/mesh_logic.dart';
 import 'mesh_service.dart';
@@ -159,6 +161,10 @@ class OpenAiServerService {
         await _handleCapabilities(request);
         return;
       }
+      if (request.method == 'POST' && path == '/v1/images/generations') {
+        await _handleImageGeneration(request);
+        return;
+      }
       if (request.method == 'POST' && path == '/v1/chat/completions') {
         await _handleChatCompletions(request);
         return;
@@ -219,6 +225,60 @@ class OpenAiServerService {
     return diff == 0;
   }
 
+  LocalImageService? get _imageModel {
+    if (!Get.isRegistered<LocalImageService>()) return null;
+    final service = Get.find<LocalImageService>();
+    return service.isModelLoaded.value ? service : null;
+  }
+
+  Future<void> _handleImageGeneration(HttpRequest request) async {
+    final body = await _readJson(request);
+    final prompt = body['prompt'];
+    if (prompt is! String ||
+        prompt.trim().isEmpty ||
+        prompt.contains('\x00') ||
+        prompt.length > 4096) {
+      throw const _ApiRequestError(400, 'Expected a prompt of 1–4096 characters');
+    }
+    const fields = {'prompt', 'model', 'n', 'size', 'response_format', 'user'};
+    if (body.keys.any((key) => !fields.contains(key)) ||
+        (body['n'] ?? 1) != 1 ||
+        (body['response_format'] ?? 'b64_json') != 'b64_json' ||
+        (body['model'] != null && body['model'] is! String)) {
+      throw const _ApiRequestError(400, 'Only single b64_json images are supported');
+    }
+    final size = body['size'] ?? 'auto';
+    final sizes = Platform.isIOS ? [512] : [256, 320, 384, 448, 512];
+    final pixels = sizes.where((n) => size == '${n}x$n').firstOrNull;
+    if (size != 'auto' && pixels == null) {
+      throw const _ApiRequestError(400, 'Unsupported image size');
+    }
+    final image = _imageModel;
+    if (image == null) {
+      throw const _ApiRequestError(503, 'No local image model loaded');
+    }
+    if (body['model'] != null && body['model'] != image.loadedModelName.value) {
+      throw const _ApiRequestError(404, 'Image model not loaded');
+    }
+    if (_busy != null || image.isBusy) {
+      throw const _ApiRequestError(429, 'Model is busy');
+    }
+    final lease = _busy = Object();
+    try {
+      final bytes = await image.generateImage(prompt: prompt.trim(), size: pixels);
+      if (bytes == null || bytes.isEmpty) {
+        throw const _ApiRequestError(500, 'Image generation failed');
+      }
+      request.response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+      await _json(request, {
+        'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        'data': [{'b64_json': base64Encode(bytes)}],
+      });
+    } finally {
+      _release(lease);
+    }
+  }
+
   Future<void> _handleModels(HttpRequest request) async {
     final inference = Get.find<InferenceService>();
     final hasModel = inference.isModelLoaded.value;
@@ -242,6 +302,14 @@ class OpenAiServerService {
             'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
             'owned_by': 'system',
           },
+        if (_imageModel case final image?)
+          {
+            'id': image.loadedModelName.value,
+            'object': 'model',
+            'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            'owned_by': 'local',
+            'type': 'image_generation',
+          },
         for (final m in meshModels)
           {
             'id': _meshModelId(m),
@@ -262,7 +330,7 @@ class OpenAiServerService {
 
   /// Models other mesh devices currently offer, so clients of this server
   /// (OpenCode, the web client, SDKs) can use them too. Image models are
-  /// excluded: the OpenAI endpoints here only serve text/chat.
+  /// excluded here because image generation runs locally.
   List<MeshHostedModel> get _meshModels {
     final mesh = _mesh;
     if (mesh == null || !mesh.clusterEnabled.value) {
@@ -353,6 +421,7 @@ class OpenAiServerService {
       'requires_litert': false,
       'capabilities': {
         'text': textReady,
+        'image_generation': _imageModel != null,
         'image': isLiteRt && inference.isVisionLoaded.value,
         'audio': isLiteRt,
         'streaming': textReady,
@@ -601,11 +670,8 @@ class OpenAiServerService {
     int? maxTokens,
     List<String> stop,
   ) async {
-    final sse = await _openStream(request, onDisconnect: () {
-      if (system.isGenerating.value) {
-        unawaited(system.cancel().catchError((_) {}));
-      }
-    });
+    final handle = GenerationHandle();
+    final sse = await _openStream(request, onDisconnect: handle.cancel);
     final writer = _CompletionStreamWriter(
       sse, id: 'chatcmpl-${_id()}', model: _systemModelId, chat: true, stops: stop,
     );
@@ -616,6 +682,7 @@ class OpenAiServerService {
         conversationHistory: parsed.history,
         maxTokens: maxTokens,
         onToken: writer.token,
+        handle: handle,
       );
       writer.finish(result, errorType: 'system_ai');
     } catch (e) {
@@ -957,11 +1024,9 @@ class OpenAiServerService {
     int? maxTokens,
     List<String> stop,
   ) async {
-    final sse = await _openStream(request, onDisconnect: () {
-      if (inference.generationSource.value == 'server') {
-        unawaited(inference.stopGeneration().catchError((_) {}));
-      }
-    });
+    // Only this answer: the app may be chatting with the model as well.
+    final handle = GenerationHandle();
+    final sse = await _openStream(request, onDisconnect: handle.cancel);
     final model = inference.loadedModelName.value;
     final writer = _CompletionStreamWriter(
       sse, id: 'chatcmpl-${_id()}', model: model, chat: true,
@@ -978,8 +1043,9 @@ class OpenAiServerService {
         maxTokens: maxTokens,
         stopSequences: stop,
         onToken: writer.token,
+        handle: handle,
       );
-      if (inference.stopCount != stopsBefore) {
+      if (handle.isCancelled || inference.stopCount != stopsBefore) {
         writer.error('Generation was interrupted', 'interrupted');
       } else {
         writer.finish(result);
@@ -999,11 +1065,9 @@ class OpenAiServerService {
     int? maxTokens,
     List<String> stop,
   ) async {
-    final sse = await _openStream(request, onDisconnect: () {
-      if (inference.generationSource.value == 'server') {
-        unawaited(inference.stopGeneration().catchError((_) {}));
-      }
-    });
+    // Only this answer: the app may be chatting with the model as well.
+    final handle = GenerationHandle();
+    final sse = await _openStream(request, onDisconnect: handle.cancel);
     final model = inference.loadedModelName.value;
     final writer = _CompletionStreamWriter(
       sse, id: 'cmpl-${_id()}', model: model, chat: false,
@@ -1017,8 +1081,9 @@ class OpenAiServerService {
         maxTokens: maxTokens,
         stopSequences: stop,
         onToken: writer.token,
+        handle: handle,
       );
-      if (inference.stopCount != stopsBefore) {
+      if (handle.isCancelled || inference.stopCount != stopsBefore) {
         writer.error('Generation was interrupted', 'interrupted');
       } else {
         writer.finish(result);

@@ -451,6 +451,47 @@ class MeshLogic {
     return out;
   }
 
+  /// Control endpoint of a device that just contacted us from [remoteHost]:
+  /// that address with the advertised port. Falls back to the advertised
+  /// endpoint when the socket address is unknown.
+  static String? reachableEndpoint({
+    required String? remoteHost,
+    required String? advertised,
+    required int defaultPort,
+  }) {
+    final host = (remoteHost ?? '').trim();
+    if (host.isEmpty) return advertised;
+    final port = int.tryParse((advertised ?? '').split(':').last);
+    return '$host:${port ?? defaultPort}';
+  }
+
+  /// How busy a device would be with one more chat; below or at 1 it can
+  /// answer right away.
+  static double chatScore({required int chats, required int slots}) =>
+      (chats + 1) / (slots < 1 ? 1 : slots);
+
+  /// Spreads chats over every device that serves the same model as the first
+  /// target: the least occupied one goes first, ties keep their order. Hosts
+  /// of other models stay behind as failover.
+  static List<MeshChatTarget> balance(List<MeshChatTarget> targets,
+      double Function(MeshChatTarget target) score) {
+    if (targets.length < 2) return targets;
+    final first = targets.first;
+    bool same(MeshChatTarget t) =>
+        t.systemMode == first.systemMode && t.modelName == first.modelName;
+    final group = [
+      for (final (i, t) in targets.where(same).indexed)
+        (index: i, score: score(t), target: t),
+    ]..sort((a, b) {
+        final byScore = a.score.compareTo(b.score);
+        return byScore != 0 ? byScore : a.index.compareTo(b.index);
+      });
+    return [
+      for (final e in group) e.target,
+      ...targets.where((t) => !same(t)),
+    ];
+  }
+
   /// Automatic chat fallback: best loaded model first, another device with
   /// the same model, other loaded models and then platform system models.
   /// Deduplication is by endpoint AND model kind, not endpoint alone.

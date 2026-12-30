@@ -6,9 +6,11 @@ import 'package:uuid/uuid.dart';
 
 import '../controllers/settings_controller.dart';
 import '../models/chat_message.dart';
+import '../services/generation_handle.dart';
 import '../services/agent_webview_service.dart';
 import '../services/apps_service.dart';
 import '../services/cloud_service.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 import '../services/execution_service.dart';
 import '../services/inference_service.dart';
 import '../services/system_ai_service.dart';
@@ -74,28 +76,36 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   // Generation bookkeeping — same pattern as ChatController.
   int _generationSerial = 0;
   bool _stopRequested = false;
+
+  /// The answer being generated; cancelled without touching open chats.
+  GenerationHandle? _answer;
   bool _followStreaming = true;
 
   @override
   void onInit() {
     super.onInit();
+  }
+
+  /// Initializes the WebView only when a URL or WEB tool actually needs it.
+  /// This keeps a text-only on-device Agent request out of the platform-view
+  /// startup path on Android.
+  AgentWebviewService _webview() {
+    final service = AgentWebviewService.ensure();
     // The WebView service does not depend on the io-only AppsService itself;
-    // the agent supplies the `app:<name>` resolver.
-    AgentWebviewService.ensure().appPathResolver = (name) async {
+    // the agent supplies the `app:<name>` resolver when it is first needed.
+    service.appPathResolver ??= (name) async {
       final apps = AppsService.ensure();
       if (apps.apps.isEmpty) await apps.load();
       return apps.entryPath(name);
     };
+    return service;
   }
 
   @override
   void onClose() {
     _stopRequested = true;
+    _answer?.cancel();
     _generationSerial++;
-    unawaited(Get.find<InferenceService>().stopGeneration());
-    if (Get.isRegistered<SystemAiService>()) {
-      unawaited(Get.find<SystemAiService>().cancel());
-    }
     super.onClose();
   }
 
@@ -160,11 +170,19 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   void stop() {
     if (!isRunning.value) return;
     _stopRequested = true;
+    _answer?.cancel();
     _generationSerial++;
-    unawaited(Get.find<InferenceService>().stopGeneration());
-    if (Get.isRegistered<SystemAiService>()) {
-      unawaited(Get.find<SystemAiService>().cancel());
+    final partial = streamingResponse.value.trim();
+    if (partial.isNotEmpty) {
+      messages.add(ChatMessage(
+        id: _uuid.v4(),
+        chatId: '',
+        role: 'assistant',
+        content: partial,
+      ));
     }
+    streamingResponse.value = '';
+    isRunning.value = false;
   }
 
   /// Dragging the message list up while streaming pauses auto-follow.
@@ -187,32 +205,35 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     streamingResponse.value = '';
     _scrollToBottom(force: true);
 
-    final execution = Get.find<ExecutionService>();
-    execution.setCommandRunner(_runShellCommand);
-    final webview = AgentWebviewService.ensure();
-
-    // A URL in the prompt is opened before the first model turn, so the
-    // agent starts on the page the user is talking about.
-    final urlContext = await _openPromptUrls(input, webview);
-    final userTurn =
-        urlContext.isEmpty ? input : '$input\n\n$urlContext';
-
-    final turns = <Map<String, String>>[
-      {'role': 'system', 'content': agentSystemPrompt},
-      {'role': 'user', 'content': userTurn},
-    ];
-
-    messages.add(ChatMessage(
-      id: _uuid.v4(),
-      chatId: '',
-      role: 'user',
-      content: input,
-    ));
-
     var executedSteps = 0;
     var committedAssistant = false;
 
     try {
+      final execution = ExecutionService.ensure();
+      execution.setCommandRunner(_runShellCommand);
+      // Commit the user's turn before any asynchronous WebView work. On
+      // Android, opening a URL can take a while while the native WebView
+      // starts; the Agent tab should still show what it is working on.
+      messages.add(ChatMessage(
+        id: _uuid.v4(),
+        chatId: '',
+        role: 'user',
+        content: input,
+      ));
+
+      // Text-only turns must not initialize a platform WebView. On Android
+      // that platform view can take time to start and is unrelated to chat.
+      // A URL in the prompt is still opened before the first model turn.
+      final urlContext = ExecutionService.extractUrls(input).isEmpty
+          ? ''
+          : await _openPromptUrls(input, _webview());
+      final userTurn = urlContext.isEmpty ? input : '$input\n\n$urlContext';
+
+      final turns = <Map<String, String>>[
+        {'role': 'system', 'content': agentSystemPrompt},
+        {'role': 'user', 'content': userTurn},
+      ];
+
       while (true) {
         if (_stopRequested || generationId != _generationSerial) break;
         if (executedSteps >= maxAgentSteps) break;
@@ -262,7 +283,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
           id: _uuid.v4(),
           chatId: '',
           role: 'assistant',
-          content: '❌ Agent error: $e',
+          content: _formatAgentError(e),
         ));
       }
     } finally {
@@ -358,7 +379,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   }
 
   Future<String> _executeWebStep(String action, String argument) async {
-    final webview = AgentWebviewService.ensure();
+    final webview = _webview();
     switch (action) {
       case 'open':
         if (argument.isEmpty) {
@@ -384,6 +405,27 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     return '${firstLine.substring(0, max)}…';
   }
 
+  /// The final user turn includes the previous tool result on later steps.
+  Future<String> askTarkh(
+    List<Map<String, String>> conversation, {
+    required int maxTokens,
+    required void Function(String) onToken,
+    GenerationHandle? handle,
+  }) {
+    if (conversation.isEmpty || conversation.last['role'] != 'user') {
+      throw StateError('Missing agent input.');
+    }
+    return TarkhEngine.shared.chat(
+      prompt: conversation.last['content']!,
+      systemPrompt: agentSystemPrompt,
+      history: conversation.sublist(0, conversation.length - 1),
+      maxTokens: maxTokens,
+      temperature: 0,
+      onToken: onToken,
+      handle: handle,
+    );
+  }
+
   Future<String> _askAgent(
       int generationId, List<Map<String, String>> turns) async {
     final settings = Get.find<SettingsController>();
@@ -398,14 +440,27 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
         .toList();
     final lastUser = turns.lastWhere((m) => m['role'] == 'user');
 
+    final handle = _answer = GenerationHandle();
     String reply;
-    if (settings.inferenceMode.value == 'local') {
+    if (settings.inferenceMode.value == 'tarkh') {
+      return askTarkh(
+        conversation,
+        maxTokens: maxTokens,
+        handle: handle,
+        onToken: (token) {
+          if (generationId != _generationSerial || _stopRequested) return;
+          streamingResponse.value += token;
+          _scrollToBottom();
+        },
+      );
+    } else if (settings.inferenceMode.value == 'local') {
       reply = await inference.generate(
         prompt: lastUser['content'] ?? '',
         systemPrompt: agentSystemPrompt,
         conversationHistory: conversation,
         source: 'agent',
         maxTokens: maxTokens,
+        handle: handle,
         stopSequences: stopSequences,
         onToken: (token) {
           if (generationId != _generationSerial || _stopRequested) return;
@@ -420,6 +475,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
         systemPrompt: agentSystemPrompt,
         conversationHistory: conversation,
         maxTokens: maxTokens,
+        handle: handle,
         onToken: (token) {
           if (generationId != _generationSerial || _stopRequested) return;
           streamingResponse.value += token;
@@ -434,6 +490,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
           ...conversation,
         ],
         maxTokens: maxTokens,
+        handle: handle,
         onToken: (token) {
           if (generationId != _generationSerial || _stopRequested) return;
           streamingResponse.value += token;
@@ -453,6 +510,24 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     final shell = _shell;
     if (shell == null) return 'Shell is not running.';
     return shell.execute(command);
+  }
+
+  String _formatAgentError(Object error) {
+    final raw = error.toString().trim();
+    if (raw.isEmpty) return '❌ Agent error\n\nAn unexpected error occurred.';
+
+    // Dart exceptions commonly stringify as "Exception: message". Separate
+    // that prefix so the user sees the useful detail first and can still
+    // identify more specific failures such as SocketException or FormatException.
+    final match =
+        RegExp(r'^([A-Za-z_$][\w$]*):\s*(.*)$', dotAll: true).firstMatch(raw);
+    final type = match?.group(1);
+    final detail = (match?.group(2) ?? raw).trim();
+    final heading = type == null || type == 'Exception'
+        ? '❌ Agent error'
+        : '❌ Agent error · $type';
+
+    return detail.isEmpty ? heading : '$heading\n\n$detail';
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────────

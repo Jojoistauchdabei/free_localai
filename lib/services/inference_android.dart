@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 import 'package:llama_flutter_android/llama_flutter_android.dart';
 
 import 'cluster_service.dart';
+import 'generation_handle.dart';
 import 'hive_service.dart';
 import 'inference_linux_engine.dart';
 import 'tps_optimizer_service.dart';
@@ -64,12 +65,27 @@ class InferenceEngine {
   bool _ggufVisionLoaded = false;
   bool get ggufVisionLoaded => isDesktopBridge ? false : _ggufVisionLoaded;
   bool _disposed = false;
+
+  /// Answers this engine can generate at once. The phone runtimes hold one
+  /// native context with one token stream, so chats take turns there.
+  int get maxParallel => _linux?.parallel ?? 1;
+
+  /// Pending native stop of the previous answer.
+  Future<void>? _stopping;
+
+  /// Waits until the native side is ready for the next answer.
+  Future<void> settle() async {
+    await _stopping;
+    _stopping = null;
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+  }
+
   bool _hasLoadedModel = false;
   String? _liteConversationSystemPrompt;
   double? _liteConversationTemperature;
   bool _liteConversationHasMessages = false;
-  // Which caller (chat/server/task) the native LiteRT conversation belongs to.
-  // A different caller must never continue another's conversation.
+  // Which chat or caller the native LiteRT conversation belongs to.
+  // A different one must never continue another's conversation.
   String? _liteConversationOwner;
 
   Future<LoadResult> loadModel({
@@ -340,6 +356,9 @@ class InferenceEngine {
       useMmap: settingInt('tps_use_mmap', -1),
       useMlock: settingInt('tps_use_mlock', 0),
       prefixReuse: settingInt('tps_prefix_reuse', 1),
+      parallel:
+          settingInt('tps_parallel', LinuxLlamaEngine.defaultParallel)
+              .clamp(1, 16),
       contextSize: contextSize,
       gpuLayers: 0,
     );
@@ -347,16 +366,27 @@ class InferenceEngine {
       return LoadResult(success: false, message: error);
     }
 
+    // The bridge offloads every layer to the selected GPUs.
+    var gpus = '';
+    try {
+      gpus = Get.find<ClusterService>()
+          .selectedLocalGpus
+          .map((d) => d.name)
+          .join(' + ');
+    } catch (_) {}
+    final accel = gpus.isEmpty ? 'CPU' : 'GPU $gpus';
     print(
-        '[Inference] âœ“ Model loaded: CPU ($threads threads, ubatch $nUbatch, '
+        '[Inference] âœ“ Model loaded: $accel ($threads threads, ubatch $nUbatch, '
         'flash_attn $flashAttn, kv $kvType), ctx=$contextSize');
     return LoadResult(
       success: true,
-      message: 'Model loaded (CPU, $threads threads).',
-      gpuName: '',
+      message: gpus.isEmpty
+          ? 'Model loaded (CPU, $threads threads).'
+          : 'Model loaded ($accel).',
+      gpuName: gpus,
       gpuLayers: 0,
       runtime: 'llama',
-      backend: 'cpu',
+      backend: gpus.isEmpty ? 'cpu' : 'gpu',
     );
   }
 
@@ -498,21 +528,58 @@ class InferenceEngine {
     required double temperature,
     String? imagePath,
     String? audioPath,
-    String source = 'chat',
+    String conversationKey = 'chat:',
+    GenerationHandle? handle,
     void Function(String token)? onToken,
   }) async {
-    if (isDesktopBridge) {
-      return _generateLinux(
-        prompt: prompt,
-        conversationHistory: conversationHistory,
-        systemPrompt: systemPrompt,
-        maxTokens: maxTokens,
-        temperature: temperature,
-        imagePath: imagePath,
-        source: source,
-        onToken: onToken,
-      );
+    if (!isDesktopBridge) {
+      await _stopping;
+      _stopping = null;
+      if (handle?.isCancelled ?? false) return '';
+      final unregister = handle?.onCancel(() => unawaited(stop()));
+      try {
+        return await _generateMobile(
+          prompt: prompt,
+          conversationHistory: conversationHistory,
+          systemPrompt: systemPrompt,
+          modelName: modelName,
+          maxTokens: maxTokens,
+          temperature: temperature,
+          imagePath: imagePath,
+          audioPath: audioPath,
+          conversationKey: conversationKey,
+          handle: handle,
+          onToken: onToken,
+        );
+      } finally {
+        unregister?.call();
+      }
     }
+    return _generateLinux(
+      prompt: prompt,
+      conversationHistory: conversationHistory,
+      systemPrompt: systemPrompt,
+      maxTokens: maxTokens,
+      temperature: temperature,
+      imagePath: imagePath,
+      handle: handle,
+      onToken: onToken,
+    );
+  }
+
+  Future<String> _generateMobile({
+    required String prompt,
+    required List<Map<String, String>>? conversationHistory,
+    required String systemPrompt,
+    required String modelName,
+    required int maxTokens,
+    required double temperature,
+    required String? imagePath,
+    required String? audioPath,
+    required String conversationKey,
+    required GenerationHandle? handle,
+    required void Function(String token)? onToken,
+  }) async {
     if (_isLiteRt) {
       return _generateLiteRt(
         prompt: prompt,
@@ -522,7 +589,8 @@ class InferenceEngine {
         temperature: temperature,
         imagePath: imagePath,
         audioPath: audioPath,
-        source: source,
+        conversationKey: conversationKey,
+        handle: handle,
         onToken: onToken,
       );
     }
@@ -550,7 +618,7 @@ class InferenceEngine {
         _subscription?.cancel();
         _onStop = null;
         if (stopNative) {
-          unawaited(controller
+          _stopping = (controller
                   ?.stop()
                   .timeout(const Duration(seconds: 1))
                   .catchError((_) {}) ??
@@ -664,7 +732,7 @@ class InferenceEngine {
     required int maxTokens,
     required double temperature,
     String? imagePath,
-    required String source,
+    GenerationHandle? handle,
     void Function(String token)? onToken,
   }) async {
     final engine = _linux;
@@ -674,33 +742,12 @@ class InferenceEngine {
     if (imagePath != null && imagePath.isNotEmpty) {
       return 'Vision is not available on Linux desktop yet. Use a text-only prompt.';
     }
+    if (handle?.isCancelled ?? false) return '';
 
-    final completer = Completer<String>();
-    final buffer = StringBuffer();
-    bool completed = false;
-
-    void finish(String result, {bool stopNative = true}) {
-      if (!completed && !_disposed) {
-        completed = true;
-        _idleTimer?.cancel();
-        _subscription?.cancel();
-        _onStop = null;
-        if (stopNative) {
-          unawaited(engine.stop().catchError((_) {}));
-        }
-        if (!completer.isCompleted) completer.complete(result);
-      }
-    }
-
-    _onStop = () {
-      finish(buffer.toString());
-    };
-
-    final messages = _buildChatMessages(
-        prompt, conversationHistory, systemPrompt,
-        imagePath: null);
-    final stream = engine.generateChat(
-      messages: messages,
+    // Everything below is local to this answer: several run side by side.
+    final generation = engine.generateChat(
+      messages: _buildChatMessages(prompt, conversationHistory, systemPrompt,
+          imagePath: null),
       template: null,
       maxTokens: maxTokens,
       temperature: temperature,
@@ -711,50 +758,76 @@ class InferenceEngine {
       repeatLastN: 64,
     );
 
-    int tokenCount = 0;
-    _subscription = stream.listen(
+    final completer = Completer<String>();
+    final buffer = StringBuffer();
+    var tokenCount = 0;
+    StreamSubscription<String>? subscription;
+    Timer? watchdog;
+    var lastProgress = 0;
+    var lastActivity = DateTime.now();
+    var worked = Duration.zero;
+    final hardLimit =
+        _hardTimeout(maxTokens, minSeconds: 180) * engine.parallel;
+
+    // Cancelling the subscription stops the native job, too.
+    void finish(String result) {
+      if (completer.isCompleted) return;
+      watchdog?.cancel();
+      unawaited(subscription?.cancel() ?? Future<void>.value());
+      completer.complete(result);
+    }
+
+    subscription = generation.stream.listen(
       (token) {
-        if (tokenCount == 0) {
-          print('[Inference] âœ“ FIRST TOKEN received! Prefill done.');
-        }
-        _idleTimer?.cancel();
-        _idleTimer = Timer(_tokenStallTimeout, () {
-          print('[Inference] Idle timeout â€” $tokenCount tokens');
-          finish(buffer.toString());
-        });
         final clean = _sanitizeGemmaGarbage(token);
         if (clean.isEmpty) return;
         buffer.write(clean);
         tokenCount++;
         onToken?.call(clean);
       },
-      onDone: () {
-        print('[Inference] Stream onDone â€” $tokenCount tokens total');
-        finish(buffer.toString(), stopNative: false);
-      },
+      onDone: () => finish(buffer.toString()),
       onError: (error) {
         print('[Inference] Stream error: $error');
         finish('ERROR: Generation failed â€” $error');
       },
     );
 
-    _idleTimer = Timer(const Duration(seconds: 60), () {
-      if (tokenCount == 0) {
+    // Other chats slow this one down, so judge it by the engine's progress on
+    // it (prompt tokens included) and never while it waits for its turn.
+    const step = Duration(seconds: 1);
+    watchdog = Timer.periodic(step, (_) {
+      final now = DateTime.now();
+      final progress = generation.progress;
+      if (generation.waiting) {
+        lastActivity = now;
+        return;
+      }
+      worked += step;
+      if (progress != lastProgress) {
+        lastProgress = progress;
+        lastActivity = now;
+      }
+      final partial = buffer.toString();
+      if (tokenCount == 0 &&
+          now.difference(lastActivity) > const Duration(seconds: 60)) {
         finish(
             'ERROR: Model did not respond. Try a smaller model or shorter conversation.');
-      }
-    });
-
-    Future.delayed(_hardTimeout(maxTokens, minSeconds: 180), () {
-      if (!completed) {
-        final partial = buffer.toString();
+      } else if (tokenCount > 0 &&
+          now.difference(lastActivity) > _tokenStallTimeout) {
+        finish(partial);
+      } else if (worked > hardLimit) {
         finish(partial.isEmpty
             ? 'ERROR: Generation timed out.'
             : '$partial$_timeLimitNote');
       }
     });
 
-    return await completer.future;
+    final unregister = handle?.onCancel(() => finish(buffer.toString()));
+    try {
+      return await completer.future;
+    } finally {
+      unregister?.call();
+    }
   }
 
   Future<String> _generateLiteRt({
@@ -765,7 +838,8 @@ class InferenceEngine {
     required double temperature,
     String? imagePath,
     String? audioPath,
-    required String source,
+    required String conversationKey,
+    GenerationHandle? handle,
     void Function(String token)? onToken,
   }) async {
     if (_liteEngine == null) throw Exception('No LiteRT-LM model loaded');
@@ -776,8 +850,10 @@ class InferenceEngine {
       conversationHistory: conversationHistory,
       systemPrompt: systemPrompt,
       temperature: temperature,
-      source: source,
+      owner: conversationKey,
     );
+    // Stopped while the conversation was being created.
+    if (handle?.isCancelled ?? false) return '';
 
     final completer = Completer<String>();
     final buffer = StringBuffer();
@@ -796,8 +872,7 @@ class InferenceEngine {
         _subscription?.cancel();
         _onStop = null;
         if (cancelNative) {
-          unawaited(conversation?.cancel().catchError((_) {}) ??
-              Future<void>.value());
+          _stopping = conversation?.cancel().catchError((_) {});
         }
         if (!completer.isCompleted) completer.complete(result);
       }
@@ -939,15 +1014,15 @@ class InferenceEngine {
     required List<Map<String, String>>? conversationHistory,
     required String systemPrompt,
     required double temperature,
-    required String source,
+    required String owner,
   }) async {
     final hasIncomingHistory = conversationHistory != null &&
         conversationHistory.any((msg) => (msg['content'] ?? '').isNotEmpty);
     // Server requests are stateless: each one carries its own history, so it
     // always gets a fresh conversation and never sees chat context.
     final shouldReset = _liteConversation == null ||
-        source == 'server' ||
-        _liteConversationOwner != source ||
+        owner.startsWith('server:') ||
+        _liteConversationOwner != owner ||
         _liteConversationSystemPrompt != systemPrompt ||
         _liteConversationTemperature != temperature ||
         (_liteConversationHasMessages && !hasIncomingHistory);
@@ -973,7 +1048,7 @@ class InferenceEngine {
     _liteConversationSystemPrompt = systemPrompt;
     _liteConversationTemperature = temperature;
     _liteConversationHasMessages = hasIncomingHistory;
-    _liteConversationOwner = source;
+    _liteConversationOwner = owner;
   }
 
   Future<void> stop() async {
@@ -983,12 +1058,7 @@ class InferenceEngine {
     _onStop = null;
     stopCallback?.call();
     unawaited(_subscription?.cancel() ?? Future<void>.value());
-    if (_linux != null) {
-      try {
-        await _linux.stop();
-      } catch (_) {}
-      return;
-    }
+    if (_linux != null) return; // each answer is stopped by its handle
     if (_isLiteRt) {
       _liteConversationHasMessages = true;
       try {
@@ -1002,8 +1072,9 @@ class InferenceEngine {
   }
 
   /// Reset any persistent conversation state so the next generation
-  /// starts with a clean context. Essential when switching chat sessions.
+  /// starts with a clean context.
   Future<void> resetConversation() async {
+    if (_linux != null) return _linux.resetConversation();
     if (_isLiteRt) {
       try {
         await _liteConversation?.dispose();

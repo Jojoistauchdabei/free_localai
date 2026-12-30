@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
+import '../core/distribution.dart';
+
 import 'app_log_service.dart';
 import 'hive_service.dart';
 
@@ -113,7 +115,8 @@ class ShizukuService extends GetxService {
   bool _initialized = false;
   String? _packageName;
 
-  static bool get isSupported => !kIsWeb && Platform.isAndroid;
+  static bool get isSupported =>
+      directDistribution && !kIsWeb && Platform.isAndroid;
 
   bool get isAvailable => isRunning.value && hasPermission.value;
 

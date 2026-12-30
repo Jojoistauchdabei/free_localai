@@ -5,7 +5,8 @@
 //
 //   LD_LIBRARY_PATH=<libdir> dart run flint_server.dart
 //
-// Env (all optional):
+// Run with --help for CLI flags. Set FLINT_MODEL or --model.
+// Environment:
 //   FLINT_MODEL, FLINT_MODEL_ID, FLINT_BRIDGE
 //   FLINT_HOST (default 127.0.0.1; 0.0.0.0 for LAN), FLINT_PORT (8081)
 //   FLINT_N_THREADS (9; 0=auto), FLINT_N_CTX (8192), FLINT_N_GPU_LAYERS (0; <=0 => -1 when GPU present)
@@ -17,12 +18,24 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'tool/flint_cli.dart';
+
 typedef NativeProgress = NativeFunction<Void Function(Float)>;
-typedef GenStartC = Int32 Function(Pointer<Pointer<Utf8>>, Pointer<Pointer<Utf8>>,
-    Int32, Double, Double, Int32, Double, Double, Int32, Int32);
+typedef GenStartC = Int32 Function(
+    Pointer<Pointer<Utf8>>,
+    Pointer<Pointer<Utf8>>,
+    Int32,
+    Double,
+    Double,
+    Int32,
+    Double,
+    Double,
+    Int32,
+    Int32);
 typedef GenStartD = int Function(Pointer<Pointer<Utf8>>, Pointer<Pointer<Utf8>>,
     int, double, double, int, double, double, int, int);
 typedef GenTakeC = Int32 Function(Pointer<Utf8>, Int32);
@@ -30,20 +43,11 @@ typedef GenTakeD = int Function(Pointer<Utf8>, int);
 
 String s(Pointer<Utf8> p) => p.toDartString();
 
-String _env(String k, String d) => Platform.environment[k] ?? d;
-int _envInt(String k, int d) => int.tryParse(Platform.environment[k] ?? '') ?? d;
-double _envDouble(String k, double d) =>
-    double.tryParse(Platform.environment[k] ?? '') ?? d;
-bool _envBool(String k, bool d) {
-  final v = Platform.environment[k];
-  if (v == null) return d;
-  return v == '1' || v.toLowerCase() == 'true' || v.toLowerCase() == 'yes';
-}
-
 class Bridge {
   final DynamicLibrary dylib;
-  final int Function(Pointer<Utf8>, Pointer<Utf8>, int, int, int,
-      Pointer<NativeProgress>) loadStart;
+  final int Function(
+          Pointer<Utf8>, Pointer<Utf8>, int, int, int, Pointer<NativeProgress>)
+      loadStart;
   final int Function() loadState;
   final Pointer<Utf8> Function() loadError;
   final int Function() contextSize;
@@ -68,61 +72,39 @@ class Bridge {
                 Pointer<NativeProgress>)>('plm_load_start'),
         loadState = dylib
             .lookupFunction<Int32 Function(), int Function()>('plm_load_state'),
-        loadError = dylib
-            .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
-                'plm_load_error'),
-        contextSize = dylib
-            .lookupFunction<Int32 Function(), int Function()>('plm_context_size'),
-        genStart = dylib.lookupFunction<GenStartC, GenStartD>(
-            'plm_generate_chat_start'),
-        genState = dylib
-            .lookupFunction<Int32 Function(), int Function()>('plm_generate_state'),
+        loadError = dylib.lookupFunction<Pointer<Utf8> Function(),
+            Pointer<Utf8> Function()>('plm_load_error'),
+        contextSize = dylib.lookupFunction<Int32 Function(), int Function()>(
+            'plm_context_size'),
+        genStart = dylib
+            .lookupFunction<GenStartC, GenStartD>('plm_generate_chat_start'),
+        genState = dylib.lookupFunction<Int32 Function(), int Function()>(
+            'plm_generate_state'),
         genTake = dylib.lookupFunction<GenTakeC, GenTakeD>('plm_generate_take'),
-        genTokens = dylib
-            .lookupFunction<Int32 Function(), int Function()>('plm_generate_tokens'),
-        genError = dylib
-            .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
-                'plm_generate_error'),
-        setQuiet = dylib
-            .lookupFunction<Void Function(Int32), void Function(int)>('plm_set_quiet'),
+        genTokens = dylib.lookupFunction<Int32 Function(), int Function()>(
+            'plm_generate_tokens'),
+        genError = dylib.lookupFunction<Pointer<Utf8> Function(),
+            Pointer<Utf8> Function()>('plm_generate_error'),
+        setQuiet =
+            dylib.lookupFunction<Void Function(Int32), void Function(int)>(
+                'plm_set_quiet'),
         setCluster = dylib.lookupFunction<
             Void Function(Pointer<Pointer<Utf8>>, Pointer<Float>, Int32, Float),
             void Function(Pointer<Pointer<Utf8>>, Pointer<Float>, int,
                 double)>('plm_set_cluster'),
-        plmStop = dylib.lookupFunction<Void Function(), void Function()>('plm_stop'),
-        plmFree = dylib.lookupFunction<Void Function(), void Function()>('plm_free'),
-        tokensUsed = dylib
-            .lookupFunction<Int32 Function(), int Function()>('plm_tokens_used'),
+        plmStop =
+            dylib.lookupFunction<Void Function(), void Function()>('plm_stop'),
+        plmFree =
+            dylib.lookupFunction<Void Function(), void Function()>('plm_free'),
+        tokensUsed = dylib.lookupFunction<Int32 Function(), int Function()>(
+            'plm_tokens_used'),
         bridgeVersion = dylib
             .lookupFunction<Int32 Function(), int Function()>('plm_version');
 }
 
 // ── configuration ──────────────────────────────────────────────────────────
-final bridgePath = _env('FLINT_BRIDGE',
-    'build/linux/x64/debug/bundle/lib/libplm_bridge.so');
-final modelPath = _env('FLINT_MODEL',
-    '/home/jonas/Documents/models/Flint-40B-A2.5B-8GB-REAP50-UD-IQ2_XXS.gguf');
-final modelId = _env('FLINT_MODEL_ID',
-    File(modelPath).uri.pathSegments.last.replaceAll('.gguf', ''));
-final nThreads = _envInt('FLINT_N_THREADS', 9); // 0=auto; 9 best on 12c/24t
-final nCtx = _envInt('FLINT_N_CTX', 8192);
-final nGpuLayers = _envInt('FLINT_N_GPU_LAYERS', 0); // <=0 => -1 when GPU present
-final host = _env('FLINT_HOST', '127.0.0.1');
-final port = _envInt('FLINT_PORT', 8081);
-final localWeight = _envDouble('FLINT_LOCAL_WEIGHT', 1.0);
-final requireCluster = _envBool('FLINT_REQUIRE_CLUSTER', false);
-
-final clusterEndpoints = _env('FLINT_CLUSTER', '')
-    .split(',')
-    .map((e) => e.trim())
-    .where((e) => e.isNotEmpty)
-    .toList();
-final clusterWeights = _env('FLINT_CLUSTER_WEIGHTS', '')
-    .split(',')
-    .where((e) => e.trim().isNotEmpty)
-    .map((e) => double.tryParse(e.trim()) ?? 1.0)
-    .toList();
-
+late final FlintConfig config;
+bool generating = false;
 late final Bridge bridge;
 bool loaded = false;
 bool recovering = false;
@@ -148,10 +130,11 @@ Future<bool> reachable(String endpoint,
 Future<List<String>> applyCluster() async {
   final reachableWorkers = <String>[];
   final weights = <double>[];
-  for (var i = 0; i < clusterEndpoints.length; i++) {
-    if (await reachable(clusterEndpoints[i])) {
-      reachableWorkers.add(clusterEndpoints[i]);
-      weights.add(i < clusterWeights.length ? clusterWeights[i] : 1.0);
+  for (var i = 0; i < config.clusterEndpoints.length; i++) {
+    if (await reachable(config.clusterEndpoints[i])) {
+      reachableWorkers.add(config.clusterEndpoints[i]);
+      weights.add(
+          i < config.clusterWeights.length ? config.clusterWeights[i] : 1.0);
     }
   }
   final n = reachableWorkers.length;
@@ -168,7 +151,7 @@ Future<List<String>> applyCluster() async {
       wPtr[i] = weights[i];
     }
   }
-  bridge.setCluster(epPtr, wPtr, n, localWeight);
+  bridge.setCluster(epPtr, wPtr, n, config.localWeight);
   for (final p in native) {
     calloc.free(p);
   }
@@ -180,13 +163,16 @@ Future<List<String>> applyCluster() async {
 
 Future<bool> loadModel() async {
   final ok = await applyCluster();
-  if (requireCluster && clusterEndpoints.isNotEmpty && ok.isEmpty) {
+  if (config.requireCluster &&
+      config.clusterEndpoints.isNotEmpty &&
+      ok.isEmpty) {
     // "works only decentralized": no reachable worker -> don't claim loaded
     loaded = false;
     return false;
   }
-  final pathPtr = modelPath.toNativeUtf8();
-  final rc = bridge.loadStart(pathPtr, nullptr, nCtx, nThreads, nGpuLayers, nullptr);
+  final pathPtr = config.modelPath.toNativeUtf8();
+  final rc = bridge.loadStart(pathPtr, nullptr, config.nCtx, config.nThreads,
+      config.nGpuLayers, nullptr);
   calloc.free(pathPtr);
   if (rc != 0) {
     loaded = false;
@@ -200,7 +186,8 @@ Future<bool> loadModel() async {
   }
   loaded = st == 2;
   if (!loaded) {
-    stderr.writeln('[flint-server] load failed state=$st: ${s(bridge.loadError())}');
+    stderr.writeln(
+        '[flint-server] load failed state=$st: ${s(bridge.loadError())}');
   }
   return loaded;
 }
@@ -232,8 +219,8 @@ class GenResult {
   final int promptTokens;
   final int completionTokens;
   final String error;
-  GenResult(this.ok, this.text, this.promptTokens, this.completionTokens,
-      this.error);
+  GenResult(
+      this.ok, this.text, this.promptTokens, this.completionTokens, this.error);
 }
 
 Future<GenResult> generate(List<Map<String, String>> msgs, int maxTokens,
@@ -311,7 +298,8 @@ Future<GenResult> generateWithRecovery(
       minP: minP,
       repeatPenalty: repeatPenalty);
   if (!r.ok) {
-    stderr.writeln('[flint-server] generation failed (${r.error}); recovering…');
+    stderr
+        .writeln('[flint-server] generation failed (${r.error}); recovering…');
     final ok = await recover();
     if (ok) {
       r = await generate(msgs, maxTokens,
@@ -326,46 +314,90 @@ Future<GenResult> generateWithRecovery(
 }
 
 // ── HTTP ────────────────────────────────────────────────────────────────────
-Future<void> main() async {
-  bridge = Bridge(DynamicLibrary.open(bridgePath));
+Future<void> main(List<String> arguments) async {
+  try {
+    config = FlintConfig.parse(arguments, Platform.environment);
+    if (config.command == 'help') {
+      stdout.writeln(usage);
+      return;
+    }
+    if (config.command == 'status') {
+      if (!await config.status()) exitCode = 1;
+      return;
+    }
+    config.checkModel();
+    await _start();
+  } on FormatException catch (error) {
+    stderr.writeln('flint-server: ${error.message}. See --help');
+    exitCode = 64;
+  } catch (error) {
+    stderr.writeln('flint-server: $error');
+    exitCode = 1;
+  }
+}
+
+Future<void> _start() async {
+  bridge = Bridge(DynamicLibrary.open(config.bridgePath));
   bridge.setQuiet(1);
   stdout.writeln('[flint-server] bridge version: ${bridge.bridgeVersion()}');
-  stdout.writeln('[flint-server] model=$modelPath');
-  stdout.writeln('[flint-server] cluster=${clusterEndpoints.isEmpty ? "off" : clusterEndpoints} '
-      'requireCluster=$requireCluster localWeight=$localWeight');
+  if (config.command == 'check') {
+    stdout.writeln('Configuration, GGUF header and bridge symbols OK');
+    return;
+  }
+  stdout.writeln('[flint-server] model=${config.modelPath}');
+  stdout.writeln(
+      '[flint-server] cluster=${config.clusterEndpoints.isEmpty ? "off" : config.clusterEndpoints} '
+      'requireCluster=${config.requireCluster} localWeight=${config.localWeight}');
   await recover(); // initial load (+cluster), through same recover path
 
-  final server = await HttpServer.bind(host, port);
-  stdout.writeln('[flint-server] listening on http://$host:$port/v1 '
+  final server = await HttpServer.bind(config.host, config.port);
+  stdout.writeln(
+      '[flint-server] listening on ${Uri(scheme: 'http', host: config.host, port: config.port, path: '/v1')} '
       'loaded=$loaded workers=$activeWorkers');
   await for (final req in server) {
-    _handle(req); // concurrent; native bridge serializes generation; /health never blocked
+    unawaited(_handle(req).catchError((Object error) {
+      // A client may close while a response is still being flushed.
+      stderr.writeln('[flint-server] request closed: ${error.runtimeType}');
+    }));
   }
 }
 
 Future<void> _handle(HttpRequest req) async {
   final path = req.uri.path;
   try {
-    // health (always available, even if model temporarily down)
+    final credentials = req.headers[HttpHeaders.authorizationHeader];
+    final authorized = config.apiKey.isEmpty ||
+        (credentials?.length == 1 &&
+            credentials!.single == 'Bearer ${config.apiKey}');
+    if (!authorized) {
+      if (path == '/health') {
+        await _json(req, 200,
+            {'status': loaded ? 'ok' : 'recovering', 'loaded': loaded});
+      } else {
+        req.response.headers.set(HttpHeaders.wwwAuthenticateHeader, 'Bearer');
+        await _json(req, 401, {'error': 'Unauthorized'});
+      }
+      return;
+    }
     if (path == '/health') {
       await _json(req, 200, {
         'status': loaded ? 'ok' : 'recovering',
-        'model': modelId,
+        'model': config.modelId,
         'loaded': loaded,
-        'cluster': clusterEndpoints,
+        'cluster': config.clusterEndpoints,
         'active_workers': activeWorkers,
-        'require_cluster': requireCluster,
+        'require_cluster': config.requireCluster,
         'recoveries': recoveries,
       });
       return;
     }
     if (path == '/v1/cluster') {
       await _json(req, 200, {
-        'cluster': clusterEndpoints,
+        'cluster': config.clusterEndpoints,
         'active_workers': activeWorkers,
-        'require_cluster': requireCluster,
-        'local_weight': localWeight,
-        'weights': clusterWeights,
+        'require_cluster': config.requireCluster,
+        'local_weight': config.localWeight,
+        'weights': config.clusterWeights,
         'loaded': loaded,
         'recoveries': recoveries,
         'n_ctx': bridge.contextSize(),
@@ -374,9 +406,17 @@ Future<void> _handle(HttpRequest req) async {
     }
     // explicit recover trigger (recover function over HTTP)
     if ((path == '/v1/recover' || path == '/recover') && req.method == 'POST') {
+      if (generating || recovering || bridge.genState() == 1) {
+        await _json(req, 503, {'error': 'busy'});
+        return;
+      }
       final ok = await recover();
-      await _json(req, ok ? 200 : 503, {'recovered': ok, 'loaded': loaded,
-          'active_workers': activeWorkers, 'recoveries': recoveries});
+      await _json(req, ok ? 200 : 503, {
+        'recovered': ok,
+        'loaded': loaded,
+        'active_workers': activeWorkers,
+        'recoveries': recoveries
+      });
       return;
     }
     if (path == '/v1/models') {
@@ -384,11 +424,11 @@ Future<void> _handle(HttpRequest req) async {
         'object': 'list',
         'data': [
           {
-            'id': modelId,
+            'id': config.modelId,
             'object': 'model',
             'owned_by': 'flint',
             'created': 0,
-            'context_window': nCtx,
+            'context_window': config.nCtx,
             'max_completion_tokens': 2048,
           }
         ],
@@ -396,8 +436,18 @@ Future<void> _handle(HttpRequest req) async {
       return;
     }
     if (path == '/v1/chat/completions' && req.method == 'POST') {
-      final body = jsonDecode(await utf8.decoder.bind(req).join())
-          as Map<String, dynamic>;
+      const limit = 8 * 1024 * 1024;
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in req.timeout(const Duration(seconds: 30))) {
+        if (bytes.length + chunk.length > limit) {
+          req.response.persistentConnection = false;
+          await _json(req, 413, {'error': 'Request too large'});
+          return;
+        }
+        bytes.add(chunk);
+      }
+      final body =
+          jsonDecode(utf8.decode(bytes.takeBytes())) as Map<String, dynamic>;
       final rawMsgs = (body['messages'] as List? ?? []);
       final msgs = rawMsgs
           .map((m) => {
@@ -405,24 +455,41 @@ Future<void> _handle(HttpRequest req) async {
                 'content': '${m['content'] ?? ''}',
               })
           .toList();
-      final maxTokens = ((body['max_tokens'] as num?)?.toInt()) ?? 512;
-      final stream = body['stream'] == true;
+      final maxTokens = (body['max_tokens'] as int?) ?? 512;
+      final stream = (body['stream'] as bool?) ?? false;
       final temperature = ((body['temperature'] as num?)?.toDouble()) ?? 0.7;
       final topP = ((body['top_p'] as num?)?.toDouble()) ?? 0.95;
-      final topK = ((body['top_k'] as num?)?.toInt()) ?? 40;
+      final topK = (body['top_k'] as int?) ?? 40;
 
       if (msgs.isEmpty) {
         await _json(req, 400, {'error': 'messages must not be empty'});
         return;
       }
       // concurrency guard: bridge serializes generation; don't recover into a live run
-      if (bridge.genState() == 1) {
+      if (generating || recovering || bridge.genState() == 1) {
         await _json(req, 503, {'error': 'busy: another generation is running'});
         return;
       }
 
-      final r = await generateWithRecovery(msgs, maxTokens,
-          temperature: temperature, topP: topP, topK: topK);
+      if (maxTokens < 1 ||
+          maxTokens > 2048 ||
+          temperature < 0 ||
+          temperature > 2 ||
+          topP < 0 ||
+          topP > 1 ||
+          topK < 0 ||
+          topK > 2147483647) {
+        await _json(req, 400, {'error': 'Invalid generation parameters'});
+        return;
+      }
+      generating = true;
+      final GenResult r;
+      try {
+        r = await generateWithRecovery(msgs, maxTokens,
+            temperature: temperature, topP: topP, topK: topK);
+      } finally {
+        generating = false;
+      }
 
       if (!r.ok) {
         await _json(req, 503, {'error': 'generation failed: ${r.error}'});
@@ -440,15 +507,19 @@ Future<void> _handle(HttpRequest req) async {
         req.response.write('data: ${jsonEncode({
               'id': 'chatcmpl-flint',
               'object': 'chat.completion.chunk',
-              'model': modelId,
+              'model': config.modelId,
               'choices': [
-                {'index': 0, 'delta': {'content': r.text}, 'finish_reason': null}
+                {
+                  'index': 0,
+                  'delta': {'content': r.text},
+                  'finish_reason': null
+                }
               ],
             })}\n\n');
         req.response.write('data: ${jsonEncode({
               'id': 'chatcmpl-flint',
               'object': 'chat.completion.chunk',
-              'model': modelId,
+              'model': config.modelId,
               'choices': [
                 {'index': 0, 'delta': {}, 'finish_reason': 'stop'}
               ],
@@ -460,7 +531,7 @@ Future<void> _handle(HttpRequest req) async {
         await _json(req, 200, {
           'id': 'chatcmpl-flint',
           'object': 'chat.completion',
-          'model': modelId,
+          'model': config.modelId,
           'choices': [
             {
               'index': 0,
@@ -474,12 +545,20 @@ Future<void> _handle(HttpRequest req) async {
       return;
     }
     await _json(req, 404, {'error': 'not found'});
+  } on TimeoutException {
+    await _json(req, 408, {'error': 'Request timed out'});
+  } on FormatException {
+    await _json(req, 400, {'error': 'Invalid JSON'});
+  } on TypeError {
+    await _json(req, 400, {'error': 'Invalid request fields'});
   } catch (e) {
-    await _json(req, 500, {'error': '$e'});
+    stderr.writeln('[flint-server] request failed: ${e.runtimeType}');
+    await _json(req, 500, {'error': 'Internal server error'});
   }
 }
 
-Future<void> _json(HttpRequest req, int status, Map<String, dynamic> body) async {
+Future<void> _json(
+    HttpRequest req, int status, Map<String, dynamic> body) async {
   req.response.statusCode = status;
   req.response.headers.contentType = ContentType.json;
   req.response.write(jsonEncode(body));

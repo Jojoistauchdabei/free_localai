@@ -11,8 +11,9 @@ class SdCppEngine extends RuntimeEngine {
 
   static const String _benchmarkPrompt = 'A cute cartoon bear holding a flower';
 
-  LocalImageService? get _image =>
-      Get.isRegistered<LocalImageService>() ? Get.find<LocalImageService>() : null;
+  LocalImageService? get _image => Get.isRegistered<LocalImageService>()
+      ? Get.find<LocalImageService>()
+      : null;
 
   @override
   String get id => 'sd_cpp';
@@ -21,7 +22,8 @@ class SdCppEngine extends RuntimeEngine {
   String get name => 'Stable Diffusion.cpp';
 
   @override
-  List<String> get platforms => const ['android', 'ios'];
+  List<String> get platforms =>
+      const ['android', 'ios', 'linux', 'macos', 'windows'];
 
   @override
   RuntimeType get type => RuntimeType.image;
@@ -40,15 +42,19 @@ class SdCppEngine extends RuntimeEngine {
   @override
   Future<RuntimeAvailability> checkAvailability() async {
     if (kIsWeb) {
-      return RuntimeAvailability.unavailable(
+      return const RuntimeAvailability.unavailable(
           'Lokale Image-Generierung ist in der Web-Version nicht verfügbar.');
+    }
+    if (!LocalImageService.canHostImage) {
+      return const RuntimeAvailability.unavailable(
+          'sd-cli fehlt. PRIVATELM_SD_CLI auf den absoluten Programmpfad setzen.');
     }
     final image = _image;
     if (image == null) {
       return const RuntimeAvailability.unavailable(
           'LocalImageService ist nicht geladen.');
     }
-    if (!image.isModelLoaded.value && image.lastModelPath == null) {
+    if (!image.isModelLoaded.value && (image.lastModelPath ?? '').isEmpty) {
       return const RuntimeAvailability.unavailable(
           'Kein Stable-Diffusion-Modell geladen oder heruntergeladen.');
     }
@@ -73,7 +79,8 @@ class SdCppEngine extends RuntimeEngine {
       }
     }
     if (!image.isModelLoaded.value) {
-      return BenchmarkResult(success: false, error: 'SD-Modell ist nicht geladen.');
+      return BenchmarkResult(
+          success: false, error: 'SD-Modell ist nicht geladen.');
     }
     final stopwatch = Stopwatch()..start();
     final bytes = await image.generateImage(prompt: _benchmarkPrompt);

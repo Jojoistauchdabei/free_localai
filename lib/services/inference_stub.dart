@@ -2,6 +2,8 @@
 /// (Web). All methods are no-ops that return appropriate errors.
 library;
 
+import 'generation_handle.dart';
+
 bool get supportsLocalInference => false;
 
 bool get isRunning32Bit => false;
@@ -27,6 +29,7 @@ class LoadResult {
 
 class InferenceEngine {
   bool get ggufVisionLoaded => false;
+  int get maxParallel => 1;
 
   Future<LoadResult> loadModel({
     required String modelPath,
@@ -56,13 +59,15 @@ class InferenceEngine {
     required double temperature,
     String? imagePath,
     String? audioPath,
-    String source = 'chat',
+    String conversationKey = 'chat:',
+    GenerationHandle? handle,
     void Function(String token)? onToken,
   }) async {
     return 'ERROR: Local inference is not available on this platform. Use Cloud mode.';
   }
 
-  Future<void> stop() async {}
+  Future<void> settle() async {}
+  Future<void> resetConversation() async {}
   Future<dynamic> getContextInfo() async => null;
   Future<void> dispose() async {}
 }

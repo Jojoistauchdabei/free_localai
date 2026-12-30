@@ -198,3 +198,22 @@ if(GGML_VULKAN)
     LIBRARY DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+# Ship the engine alongside the executable, independent of the desktop PATH.
+find_program(TARKH_CORE NAMES quanta_core HINTS "$ENV{HOME}/.local/bin")
+if(TARKH_CORE)
+  install(PROGRAMS "${TARKH_CORE}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
+          RENAME quanta_core COMPONENT Runtime)
+endif()
+
+# sd-cli has its own pinned ggml. Keep its CMake build separate from llama.cpp.
+set(SD_CLI "${CMAKE_CURRENT_SOURCE_DIR}/../build/sd-desktop/bin/sd-cli")
+if(EXISTS "${SD_CLI}")
+  set(SD_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../local_plugins/sd_flutter_android/android/src/main/cpp/stable-diffusion.cpp")
+  install(PROGRAMS "${SD_CLI}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
+          COMPONENT Runtime)
+  install(FILES "${SD_SOURCE}/LICENSE" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses"
+          RENAME stable-diffusion.cpp.txt COMPONENT Runtime)
+  install(FILES "${SD_SOURCE}/ggml/LICENSE" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses"
+          RENAME sd-ggml.txt COMPONENT Runtime)
+endif()

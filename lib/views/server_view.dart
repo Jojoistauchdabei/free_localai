@@ -6,6 +6,8 @@ import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 
 import '../controllers/server_controller.dart';
+import '../controllers/home_controller.dart';
+import '../controllers/model_controller.dart';
 import '../core/ui.dart';
 import '../core/haptics.dart';
 
@@ -44,8 +46,10 @@ class ServerView extends GetView<ServerController> {
                 title: controller.modelName,
                 subtitle: controller.hasLocalModel
                     ? 'Loaded on this device'
-                    : 'Load a GGUF or LiteRT-LM model to serve it',
-                trailing: controller.hasLocalModel
+                    : controller.hasSystemModel ? 'System AI on this device'
+                    : controller.hasImageModel ? 'Local image generation'
+                    : 'Choose a local model or prepare System AI',
+                trailing: controller.canServe
                     ? AppTag('Ready', color: t.green)
                     : AppTag('Not loaded', color: t.orange),
               ),
@@ -57,6 +61,7 @@ class ServerView extends GetView<ServerController> {
               AppRow(
                 icon: Icons.lan_outlined,
                 title: 'Allow network access',
+                onTap: isStarting ? null : () => controller.setAllowNetwork(!allowNetwork),
                 subtitle: allowNetwork
                     ? 'Reachable from other devices on your network'
                     : 'Only apps on this device can connect',
@@ -69,6 +74,7 @@ class ServerView extends GetView<ServerController> {
               AppRow(
                 icon: Icons.key_outlined,
                 title: 'Require API key',
+                onTap: allowNetwork ? null : () => controller.setUseApiKey(!controller.useApiKey.value),
                 subtitle: allowNetwork
                     ? 'Always on while network access is enabled'
                     : 'Clients send Authorization: Bearer <key>',
@@ -126,7 +132,7 @@ class ServerView extends GetView<ServerController> {
                     url: controller.localUrl.value == null
                         ? null
                         : controller.openAiBaseUrl),
-                _UrlRow(
+                if (controller.canChat) _UrlRow(
                     label: 'Web chat client (open in a browser)',
                     url: controller.localUrl.value),
               ]),
@@ -140,27 +146,39 @@ class ServerView extends GetView<ServerController> {
                 lang: 'curl',
                 code: 'curl ${controller.baseUrl}/v1/models${_authHeader()}',
               ),
-              const SizedBox(height: 12),
-              _CodeBlock(
-                title: 'Chat completion',
-                lang: 'curl',
-                code:
-                    'curl ${controller.baseUrl}/v1/chat/completions \\\n  -H "Content-Type: application/json"${_authHeader()} \\\n  -d \'{"model":"${controller.inference.loadedModelName.value}","messages":[{"role":"user","content":"Hello"}]}\'',
-              ),
-              const SizedBox(height: 12),
-              _CodeBlock(
-                title: 'OpenAI SDK',
-                lang: 'python',
-                code:
-                    'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${controller.baseUrl}/v1",\n    api_key="${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}"\n)\n\nresponse = client.chat.completions.create(\n    model="${controller.inference.loadedModelName.value}",\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(response.choices[0].message.content)',
-              ),
-              const SizedBox(height: 12),
-              _CodeBlock(
-                title: 'PrivateLM Dart SDK (sdk/privatelm_sdk)',
-                lang: 'dart',
-                code:
-                    'import \'package:privatelm_sdk/privatelm_sdk.dart\';\n\nfinal client = PrivateLmClient(\n  config: PrivateLmConfig(\n    baseUrl: "${controller.baseUrl}",\n    apiKey: "${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}",\n  ),\n);\n\nawait for (final text in client.chatTextStream([\n  ChatMessage.user("Hello"),\n])) {\n  stdout.write(text);\n}',
-              ),
+              if (controller.hasImageModel) ...[
+                const SizedBox(height: 12),
+                _CodeBlock(
+                  title: 'Generate an image',
+                  lang: 'curl',
+                  code: 'curl ${controller.baseUrl}/v1/images/generations '
+                      '-H "Content-Type: application/json"${_authHeader()} '
+                      '-d \'{"prompt":"A lake at sunrise"}\'',
+                ),
+              ],
+              if (controller.canChat) ...[
+                const SizedBox(height: 12),
+                _CodeBlock(
+                  title: 'Chat completion',
+                  lang: 'curl',
+                  code:
+                      'curl ${controller.baseUrl}/v1/chat/completions \\\n  -H "Content-Type: application/json"${_authHeader()} \\\n  -d \'{"model":"${controller.apiModelId}","messages":[{"role":"user","content":"Hello"}]}\'',
+                ),
+                const SizedBox(height: 12),
+                _CodeBlock(
+                  title: 'OpenAI SDK',
+                  lang: 'python',
+                  code:
+                      'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${controller.baseUrl}/v1",\n    api_key="${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}"\n)\n\nresponse = client.chat.completions.create(\n    model="${controller.apiModelId}",\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(response.choices[0].message.content)',
+                ),
+                const SizedBox(height: 12),
+                _CodeBlock(
+                  title: 'PrivateLM Dart SDK (sdk/privatelm_sdk)',
+                  lang: 'dart',
+                  code:
+                      'import \'package:privatelm_sdk/privatelm_sdk.dart\';\n\nfinal client = PrivateLmClient(\n  config: PrivateLmConfig(\n    baseUrl: "${controller.baseUrl}",\n    apiKey: "${controller.requiresApiKey ? controller.apiKey.value : "not-needed"}",\n  ),\n);\n\nawait for (final text in client.chatTextStream([\n  ChatMessage.user("Hello"),\n])) {\n  stdout.write(text);\n}',
+                ),
+              ],
             ],
           ],
         );
@@ -204,7 +222,7 @@ class _StatusHero extends StatelessWidget {
     } else {
       dot = t.faint;
       title = 'Stopped';
-      meta = controller.hasLocalModel
+      meta = controller.canServe
           ? 'Expose ${controller.modelName} as an OpenAI-compatible API'
           : 'Expose a local model as an OpenAI-compatible API';
     }
@@ -231,6 +249,16 @@ class _StatusHero extends StatelessWidget {
               Haptics.mediumImpact();
               controller.toggleServer(false);
             }),
+          )
+        else if (!controller.canServe && !isStarting)
+          PrimaryButton(
+            label: 'Choose a model',
+            icon: Icons.layers_outlined,
+            onPressed: () {
+              final models = Get.find<ModelController>();
+              models.modelScope.value = models.downloadedCount == 0 ? 'browse' : 'local';
+              Get.find<HomeController>().changeTab(1);
+            },
           )
         else
           PrimaryButton(

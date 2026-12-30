@@ -2,7 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:privatelm/controllers/chat_controller.dart';
+import 'package:privatelm/controllers/server_controller.dart';
+import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/services/local_network_access.dart';
+import 'package:privatelm/services/system_ai_service.dart';
 import 'package:get/get.dart';
 import 'package:hive/hive.dart';
 import 'package:privatelm/controllers/cloud_model_controller.dart';
@@ -41,6 +48,87 @@ void main() {
     Get.reset();
     await Hive.close();
     await dir.delete(recursive: true);
+  });
+
+  test('chat requests speech access only after tapping the microphone',
+      () async {
+    const channel = MethodChannel('plugin.csdcorp.com/speech_to_text');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+    final permission = Completer<bool>();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'initialize') return permission.future;
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final chat = Get.put(ChatController());
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, isEmpty);
+    final first = chat.toggleListening();
+    await chat.toggleListening();
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, ['initialize']);
+    chat.cancelDictation();
+    permission.complete(true);
+    await first;
+    expect(calls, isNot(contains('listen')));
+    expect(chat.isListening.value, isFalse);
+  });
+
+  test('saved provider is selectable again after switching to local', () async {
+    await cloud.selectModel('google', 'models/test', showSnackbar: false);
+    expect(cloud.isActiveProvider('google'), isTrue);
+    expect(cloud.activeModelFor('google'), 'test');
+    await settings.setInferenceMode('local');
+    expect(cloud.isActiveProvider('google'), isFalse);
+    expect(cloud.activeProvider, 'google');
+    await cloud.selectModel('google', 'test', showSnackbar: false);
+    expect(cloud.isActiveProvider('google'), isTrue);
+  });
+
+  test('denied network permission leaves server access local', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    const channel = MethodChannel('com.aichat.ai_chat/model_import');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final prompts = <bool>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'localNetworkAccess');
+      prompts.add(call.arguments['prompt'] as bool);
+      return false;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    Get.put(InferenceService());
+    final server = Get.put(ServerController());
+    expect(await LocalNetworkAccess.ensure(prompt: false), isFalse);
+    await server.setAllowNetwork(true);
+    expect(prompts, [false, true]);
+    expect(server.allowNetwork.value, isFalse);
+    expect(server.lastError.value, LocalNetworkAccess.denied);
+    expect(
+        hive.getSetting<bool>(AppConstants.keyServerAllowNetwork), isNot(true));
+  });
+
+  test('server examples use the available model, including system AI',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final inference = Get.put(InferenceService());
+    final system = Get.put(SystemAiService());
+    final server = Get.put(ServerController());
+    await Future<void>.delayed(Duration.zero);
+    system.availability.value = const SystemAiAvailability(
+        available: true, engineName: 'Apple Intelligence');
+    expect(server.canServe, isTrue);
+    expect(server.modelName, 'Apple Intelligence');
+    expect(server.apiModelId, 'system-ai');
+    inference.loadedModelName.value = 'local.gguf';
+    inference.isModelLoaded.value = true;
+    expect(server.apiModelId, 'local.gguf');
+    expect(server.modelName, 'local.gguf');
   });
 
   test('unsaved API key remains only with the same canonical draft base', () {

@@ -11,7 +11,9 @@ Environment=LD_LIBRARY_PATH=/home/jonas/flint-runtime/lib
 # replace with your layout; model + bridge paths
 Environment=FLINT_MODEL=/home/jonas/Documents/models/Flint-40B-A2.5B-8GB-REAP50-UD-IQ2_XXS.gguf
 Environment=FLINT_BRIDGE=/home/jonas/flint-runtime/lib/libplm_bridge.so
-Environment=FLINT_HOST=0.0.0.0
+Environment=FLINT_HOST=127.0.0.1
+# For a LAN listener, change the host and supply a token file readable by the service user.
+# Environment=FLINT_API_KEY_FILE=/etc/flint/api-key
 Environment=FLINT_PORT=8081
 Environment=FLINT_N_THREADS=9
 # Environment=FLINT_CLUSTER=192.168.1.109:50052,192.168.1.93:50052

@@ -7,11 +7,48 @@ OpenAI-kompatiblen HTTP-API. PrivateLM bindet sie auf zwei Wegen ein:
 | Weg | Wo | Was |
 | --- | --- | --- |
 | **Netzwerk** | Android, iPad, iPhone, Linux, macOS, Windows | Die App verbindet sich mit einem Tarkh-Server. Das Modell liegt nur auf dem Host-Gerät. |
-| **Lokal** | Android | `quanta_core` wird mit der App ausgeliefert und als lokaler Server gestartet (Foreground-Service). |
+| **Lokal** | Android und Linux | `quanta_core` wird mit der App ausgeliefert und von der App auf Loopback gestartet (Android mit Foreground-Service). |
 
 Damit gilt: Ein Modell wird **einmal** heruntergeladen. iPad und Android
 greifen über dieselbe Server-Adresse darauf zu, statt es auf jedem Gerät
 erneut zu laden. Paralleles Laden auf mehreren Geräten ist nicht nötig.
+
+## Qwen4 35B direkt in PrivateLM starten
+
+1. **Modelle → Import** öffnen. Unter Android per Ordnerimport die Dateien
+   `Qwen4-35B-A3B-Tarkh-v2-M.tarkh` und `qwen4_ple.tarkh` auswählen.
+   Im Tarkh-Ordner liegen sie unter `Android/media/dev.quanta.quanta_app/models`.
+   Der Import kopiert beide Dateien in den App-Speicher (rund 13 GiB).
+   Linux erkennt die Dateien im Unterordner `models` des Dokumentenordners.
+2. **Qwen4 35B-A3B (Tarkh M) → Load** wählen und auf „Loaded · Tarkh engine“ warten.
+3. **Chat** oder **Agent → Agent** öffnen. Der Agent verwendet denselben
+   lokalen Endpunkt. Die Modellansicht beendet die Engine beim Entladen.
+   Ein separat gestarteter Server ist für diesen Ablauf unnötig.
+
+Das CPU-Profil verwendet auf Android 2048 und unter Linux 4096 Kontexttokens.
+Für Qwen4 ist spekulatives Decoding in diesen Profilen deaktiviert.
+Die beiden Geräte rechnen unabhängig voneinander.
+Der Linux-App-Service verwendet standardmäßig einen Worker je physischem
+CPU-Kern, höchstens 12; Android bleibt bei 4 Workern.
+
+Der Menüeintrag „PrivateLM – Qwen4 Tarkh“ startet die App mit
+`PRIVATELM_TARKH_AUTOLOAD` für das installierte Qwen4-Modell. Die App lädt es
+nach dem ersten UI-Frame über den normalen Model-Controller, sodass Chat und
+Agent denselben eingebetteten Loopback-Server verwenden. Für eine andere Datei
+kann die Umgebungsvariable beim Start der App auf deren Modell-Dateinamen
+gesetzt werden.
+
+Linux-Builds finden `quanta_core` beim CMake-Aufruf über PATH oder
+`~/.local/bin` und kopieren die Datei ins Bundle. Ohne diese Datei bleibt
+der Servermodus verfügbar. Für Android vor dem APK-Build Abschnitt 4 beachten.
+Auf einem Entwicklungssystem mit SDK 37 kann der Android-Build mit
+`ORG_GRADLE_PROJECT_privatelmSdk=37` gestartet werden.
+
+## Optionaler Netzwerkbetrieb
+
+Für eine Installation des Qwen4-Tarkh-Servers samt Modell auf einem anderen
+Linux-Rechner oder einem bereits eingerichteten Proxmox-LXC siehe
+[SSH-Deployment](DEPLOY_TARKH_SSH.md).
 
 ## 1. Server starten (Host-Gerät)
 
@@ -34,7 +71,7 @@ Auf Android kann der Server direkt in der App gestartet werden
 Es gibt keine manuelle Server-Konfiguration mehr. Beim Laden eines
 Tarkh-Modells startet die App die Engine selbst:
 
-1. Läuft Tarkh auf dem Gerät (Android/iPad), wird die Modelldatei lokal über
+1. Läuft Tarkh auf dem Gerät (Android/Linux/iPad), wird die Modelldatei lokal über
    `quanta_core` geladen.
 2. Sonst sucht die App automatisch im lokalen Netz nach einem Tarkh-Server
    (Port `8080`, `/health`) und merkt sich die Adresse.
@@ -52,7 +89,7 @@ Laden: **llama.cpp** oder **Tarkh**. `.tarkh`-Dateien laufen ausschließlich
 geladen. Beim Laden fragt die App, welche Engine laufen soll:
 
 - **llama.cpp** – GGUF on-device
-- **Tarkh (dieses Gerät)** – quanta_core lokal (Android/iPad)
+- **Tarkh (dieses Gerät)** – quanta_core lokal (Android/Linux/iPad)
 - **Tarkh (Server)** – quanta_core auf einem anderen Gerät im LAN
 
 Nach der Wahl schaltet der Chat automatisch auf Tarkh um; das aktive

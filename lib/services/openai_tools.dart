@@ -10,6 +10,18 @@ String _name(dynamic value) =>
         ? value
         : _invalid();
 
+// Simple limits, with the types they apply to. OpenCode's tools use them.
+const _limits = {
+  'minimum': {'number', 'integer'},
+  'maximum': {'number', 'integer'},
+  'exclusiveMinimum': {'number', 'integer'},
+  'exclusiveMaximum': {'number', 'integer'},
+  'minLength': {'string'},
+  'maxLength': {'string'},
+  'minItems': {'array'},
+  'maxItems': {'array'},
+};
+
 // Only accept schema constraints that we can enforce on both sides of the bridge.
 void _schema(JsonObject s, {int depth = 0}) {
   if (depth > 16 ||
@@ -22,7 +34,8 @@ void _schema(JsonObject s, {int depth = 0}) {
             'description',
             'enum',
             'title'
-          }.contains(k))) {
+          }.contains(k) &&
+          !_limits.containsKey(k))) {
     _invalid();
   }
   final type = s['type'];
@@ -40,6 +53,16 @@ void _schema(JsonObject s, {int depth = 0}) {
   }
   for (final key in ['description', 'title']) {
     if (s.containsKey(key) && s[key] is! String) _invalid();
+  }
+  for (final limit in _limits.entries.where((e) => s.containsKey(e.key))) {
+    final value = s[limit.key];
+    if (!limit.value.contains(type) ||
+        value is! num ||
+        !value.isFinite ||
+        (type == 'string' || type == 'array') &&
+            (value is! int || value < 0)) {
+      _invalid();
+    }
   }
   if (s.containsKey('items') && type != 'array') _invalid();
   if (type == 'array') _schema(_map(s['items']), depth: depth + 1);
@@ -93,15 +116,20 @@ void _check(JsonObject s, dynamic v) {
       }
     case 'array':
       if (v is! List) _invalid();
+      _checkSize(v.length, s['minItems'], s['maxItems']);
       for (final item in v) {
         _check(s['items'], item);
       }
     case 'number':
       if (v is! num || !v.isFinite) _invalid();
+      _checkRange(s, v);
     case 'integer':
       if (v is! int) _invalid();
+      _checkRange(s, v);
     case 'string':
       if (v is! String) _invalid();
+      // JSON Schema counts characters, not UTF-16 units.
+      _checkSize(v.runes.length, s['minLength'], s['maxLength']);
     case 'boolean':
       if (v is! bool) _invalid();
     case 'null':
@@ -109,6 +137,19 @@ void _check(JsonObject s, dynamic v) {
     default:
       _invalid();
   }
+}
+
+void _checkRange(JsonObject s, num v) {
+  if (s['minimum'] != null && v < s['minimum'] ||
+      s['maximum'] != null && v > s['maximum'] ||
+      s['exclusiveMinimum'] != null && v <= s['exclusiveMinimum'] ||
+      s['exclusiveMaximum'] != null && v >= s['exclusiveMaximum']) {
+    _invalid();
+  }
+}
+
+void _checkSize(int size, int? min, int? max) {
+  if (min != null && size < min || max != null && size > max) _invalid();
 }
 
 class ToolRequest {
@@ -119,6 +160,11 @@ class ToolRequest {
   late final String choice;
   String? _forced;
   late final bool _parallel;
+
+  /// As asked by the client. Without a wish the model always picks its most
+  /// likely answer, which is the most reliable for a single call but can make
+  /// an agent repeat the same step forever.
+  late final double temperature;
 
   static bool applies(JsonObject body) {
     final msgs = body['messages'];
@@ -143,6 +189,9 @@ class ToolRequest {
       _invalid();
     }
     _parallel = body['parallel_tool_calls'] ?? true;
+    final heat = body['temperature'] ?? 0;
+    if (heat is! num || !heat.isFinite || heat < 0 || heat > 2) _invalid();
+    temperature = heat.toDouble();
     final specs = body.containsKey('tools') ? body['tools'] : [];
     if (specs is! List || specs.length > 128) _invalid();
     for (final raw in specs) {

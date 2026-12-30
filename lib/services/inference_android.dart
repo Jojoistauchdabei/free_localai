@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io' show Platform, Directory, File;
 import 'package:path_provider/path_provider.dart';
@@ -10,6 +11,9 @@ import 'cluster_service.dart';
 import 'generation_handle.dart';
 import 'hive_service.dart';
 import 'inference_linux_engine.dart';
+import 'local_tools.dart';
+import 'localmaxxer_engine.dart';
+import 'openai_tools.dart';
 import 'tps_optimizer_service.dart';
 
 /// Whether the current platform supports local inference.
@@ -50,6 +54,32 @@ class LoadResult {
 
 /// Android & iOS inference engine â€” wraps llama_flutter_android.
 class InferenceEngine {
+  LocalMaxxerEngine? _lmx;
+  Future<LocalMaxxerEngine?> Function()? _openLmx;
+  Future<void>? _reviving;
+
+  /// Replaces an engine that crashed or was given up after a stall.
+  Future<LocalMaxxerEngine> _liveLmx(LocalMaxxerEngine current) async {
+    if (!current.isDead) return current;
+    await (_reviving ??= () async {
+      try {
+        print('[LocalMaxxer] engine is gone, starting it again');
+        await current.close();
+        final fresh = await _openLmx?.call();
+        if (fresh == null) throw StateError('LocalMaxxer unavailable');
+        if (_disposed || !identical(_lmx, current)) {
+          await fresh.close();
+        } else {
+          _lmx = fresh;
+        }
+      } finally {
+        _reviving = null;
+      }
+    }());
+    final engine = _lmx;
+    if (engine == null || engine.isDead) throw StateError('LocalMaxxer unavailable');
+    return engine;
+  }
   LlamaController? _controller;
   // Linux & Windows desktop: local GGUF via the plm_bridge library instead
   // of the llama_flutter_android method channel.
@@ -68,13 +98,14 @@ class InferenceEngine {
 
   /// Answers this engine can generate at once. The phone runtimes hold one
   /// native context with one token stream, so chats take turns there.
-  int get maxParallel => _linux?.parallel ?? 1;
+  int get maxParallel => _lmx != null ? 1 : _linux?.parallel ?? 1;
 
   /// Pending native stop of the previous answer.
   Future<void>? _stopping;
 
   /// Waits until the native side is ready for the next answer.
   Future<void> settle() async {
+    if (_lmx != null) return; // waits for a cancelled turn by itself
     await _stopping;
     _stopping = null;
     await Future<void>.delayed(const Duration(milliseconds: 300));
@@ -100,6 +131,7 @@ class InferenceEngine {
     bool enableLiteRtVision = false,
     bool allowGgufGpu = true,
     String? mmprojPath,
+    String? extraShardPath,
     void Function(double)? onProgress,
   }) async {
     _disposed = false;
@@ -128,7 +160,16 @@ class InferenceEngine {
         modelPath,
         contextSize: contextSize,
         mmprojPath: mmprojPath,
+        extraShardPath: extraShardPath,
         onProgress: onProgress,
+      );
+    }
+
+    if (extraShardPath != null && extraShardPath.isNotEmpty) {
+      return LoadResult(
+        success: false,
+        message:
+            'This model needs an extra GGUF shard; companion-shard loading is currently supported by the Linux desktop bridge only.',
       );
     }
 
@@ -288,6 +329,7 @@ class InferenceEngine {
     String modelPath, {
     required int contextSize,
     String? mmprojPath,
+    String? extraShardPath,
     void Function(double)? onProgress,
   }) async {
     final engine = _linux!;
@@ -301,6 +343,22 @@ class InferenceEngine {
         await engine.dispose();
       }
     } catch (_) {}
+
+    await _lmx?.close();
+    _lmx = null;
+    _openLmx = () => LocalMaxxerEngine.open(modelPath, extraShardPath, contextSize);
+    final turbo = await _openLmx!();
+    if (turbo != null) {
+      _lmx = turbo;
+      onProgress?.call(1);
+      return LoadResult(
+        success: true,
+        message: 'LocalMaxxer Turbo (experimental, text only)',
+        runtime: 'localmaxxer',
+        backend: 'gpu',
+        gpuName: 'LocalMaxxer Turbo · Vulkan',
+      );
+    }
 
     // Respect the core count configured in the cluster view (0 = auto).
     // The old default was every logical CPU; on the i5-8350U that measured
@@ -346,6 +404,7 @@ class InferenceEngine {
     final error = await engine.loadModel(
       modelPath: modelPath,
       mmprojPath: null,
+      extraShardPath: extraShardPath,
       threads: threads,
       threadsBatch: settingInt('tps_threads_batch', 0),
       nBatch: settingInt('tps_n_batch', 0),
@@ -555,6 +614,37 @@ class InferenceEngine {
         unregister?.call();
       }
     }
+    final turbo = _lmx;
+    if (turbo != null) {
+      if ((imagePath ?? '').isNotEmpty || (audioPath ?? '').isNotEmpty) {
+        throw UnsupportedError('LocalMaxxer supports text only');
+      }
+      final history = [...?conversationHistory];
+      // The UI can include the current prompt. Server history excludes it.
+      final fromServer = conversationKey.startsWith('server:');
+      if (!fromServer && history.isNotEmpty &&
+          history.last['role'] == 'user' && history.last['content'] == prompt) {
+        history.removeLast();
+      }
+      final engine = await _liveLmx(turbo);
+      if (handle?.isCancelled ?? false) return '';
+      final unregister = handle
+          ?.onCancel(() => unawaited(engine.stop().catchError((_) {})));
+      try {
+        // API clients keep every streamed character, so they get the text
+        // once the engine is done revising it.
+        final reply = await engine.generate([
+          {'role': 'system', 'content': systemPrompt},
+          for (final m in history)
+            {'role': m['role'] ?? 'user', 'content': m['content'] ?? ''},
+          {'role': 'user', 'content': prompt},
+        ], maxTokens, fromServer ? null : onToken);
+        if (fromServer && reply.isNotEmpty) onToken?.call(reply);
+        return reply;
+      } finally {
+        unregister?.call();
+      }
+    }
     return _generateLinux(
       prompt: prompt,
       conversationHistory: conversationHistory,
@@ -723,6 +813,122 @@ class InferenceEngine {
     return await completer.future;
   }
 
+  /// One turn for an API client, which runs the returned tool calls itself.
+  Future<ToolTurn> generateToolTurn(ToolRequest request, int maxTokens,
+      {GenerationHandle? handle}) async {
+    final engine = _toolEngine();
+    final generation = engine.generateChatJson(
+      messages: request.messages,
+      tools: request.choice == 'none' ? null : request.tools,
+      toolChoice: request.choice,
+      maxTokens: maxTokens, temperature: 0.0, topP: 1.0, topK: 40,
+      minP: 0.05, repeatPenalty: 1.1, repeatLastN: 64,
+    );
+    final answer = await _follow(generation,
+        maxTokens: maxTokens, parallel: engine.parallel, handle: handle);
+    final error = answer.error;
+    if (error != null) {
+      throw error.startsWith('TOOLS_UNSUPPORTED')
+          ? const ToolsUnsupportedException()
+          : StateError(error);
+    }
+    // The bridge can return partial calls when the token budget runs out.
+    if (!answer.complete || generation.tokens >= maxTokens) {
+      throw StateError('Incomplete tool turn');
+    }
+    final calls = jsonDecode(generation.toolCallsJson) as List;
+    return (content: answer.text, calls: calls.cast<JsonObject>().toList());
+  }
+
+  LinuxLlamaEngine _toolEngine() {
+    final engine = _linux;
+    if (_lmx != null || engine == null || !PlmBridge.supportsTools ||
+        !engine.isModelLoaded) {
+      throw const ToolsUnsupportedException();
+    }
+    return engine;
+  }
+
+  /// Runs a native tool-calling round trip (Linux/Windows bridge only):
+  /// offers [LocalToolRegistry.specs] to the model, streams only parsed
+  /// content, dispatches structured tool calls through the strictly
+  /// validated registry and feeds the results back — up to [maxRounds]
+  /// rounds, then returns the model's final text.
+  ///
+  /// Throws [ToolsUnsupportedException] when the loaded bridge, platform or
+  /// chat template has no native tool support, so callers can fall back to
+  /// plain text generation instead of faking tool calls.
+  Future<String> generateWithTools({
+    required String prompt,
+    List<Map<String, String>>? conversationHistory,
+    required String systemPrompt,
+    required int maxTokens,
+    required double temperature,
+    GenerationHandle? handle,
+    void Function(String token)? onToken,
+    int maxRounds = 4,
+  }) async {
+    final engine = _toolEngine();
+    final messages = <Map<String, dynamic>>[
+      for (final m
+          in _buildChatMessages(prompt, conversationHistory, systemPrompt))
+        {'role': m.role, 'content': m.content},
+    ];
+
+    var reply = '';
+    for (var round = 0; round < maxRounds; round++) {
+      if (handle?.isCancelled ?? false) break;
+      final generation = engine.generateChatJson(
+        messages: messages,
+        tools: LocalToolRegistry.specs,
+        maxTokens: maxTokens,
+        temperature: temperature,
+        topP: 1.0,
+        topK: 40,
+        minP: 0.05,
+        repeatPenalty: 1.1,
+        repeatLastN: 64,
+      );
+      final answer = await _follow(generation,
+          maxTokens: maxTokens,
+          parallel: engine.parallel,
+          handle: handle,
+          onToken: onToken);
+      final error = answer.error;
+      if (error != null) {
+        if (error.startsWith('TOOLS_UNSUPPORTED')) {
+          throw const ToolsUnsupportedException();
+        }
+        return 'ERROR: Generation failed — $error';
+      }
+      reply = answer.text;
+      if (!answer.complete) break;
+
+      final calls = jsonDecode(generation.toolCallsJson) as List<dynamic>;
+      if (calls.isEmpty) break;
+
+      // Assistant turn with the structured calls, then one tool message
+      // per call — the format the template expects on the next round.
+      messages.add({
+        'role': 'assistant',
+        'content': reply,
+        'tool_calls': calls,
+      });
+      for (final call in calls) {
+        final map = call as Map<String, dynamic>;
+        final fn = (map['function'] ?? const <String, dynamic>{})
+            as Map<String, dynamic>;
+        final result = LocalToolRegistry.dispatch(
+          id: (map['id'] ?? '') as String,
+          name: (fn['name'] ?? '') as String,
+          argumentsJson: (fn['arguments'] ?? '') as String,
+        );
+        messages.add(result.toMessage());
+      }
+    }
+    return reply;
+  }
+
   /// Linux desktop generation: full history through the bridge's chat
   /// template, streamed token pieces, same timeouts as the phone builds.
   Future<String> _generateLinux({
@@ -757,8 +963,27 @@ class InferenceEngine {
       repeatPenalty: 1.1,
       repeatLastN: 64,
     );
+    final answer = await _follow(generation,
+        maxTokens: maxTokens,
+        parallel: engine.parallel,
+        handle: handle,
+        onToken: onToken);
+    return answer.error == null
+        ? answer.text
+        : 'ERROR: Generation failed — ${answer.error}';
+  }
 
-    final completer = Completer<String>();
+  /// Collects one answer of the bridge and watches over it. `complete` is
+  /// true only when the engine itself finished the answer.
+  Future<({String text, String? error, bool complete})> _follow(
+    LinuxGeneration generation, {
+    required int maxTokens,
+    required int parallel,
+    GenerationHandle? handle,
+    void Function(String token)? onToken,
+  }) async {
+    final completer =
+        Completer<({String text, String? error, bool complete})>();
     final buffer = StringBuffer();
     var tokenCount = 0;
     StreamSubscription<String>? subscription;
@@ -767,14 +992,14 @@ class InferenceEngine {
     var lastActivity = DateTime.now();
     var worked = Duration.zero;
     final hardLimit =
-        _hardTimeout(maxTokens, minSeconds: 180) * engine.parallel;
+        _hardTimeout(maxTokens, minSeconds: 180) * parallel;
 
     // Cancelling the subscription stops the native job, too.
-    void finish(String result) {
+    void finish(String result, {String? error, bool complete = false}) {
       if (completer.isCompleted) return;
       watchdog?.cancel();
       unawaited(subscription?.cancel() ?? Future<void>.value());
-      completer.complete(result);
+      completer.complete((text: result, error: error, complete: complete));
     }
 
     subscription = generation.stream.listen(
@@ -785,10 +1010,10 @@ class InferenceEngine {
         tokenCount++;
         onToken?.call(clean);
       },
-      onDone: () => finish(buffer.toString()),
+      onDone: () => finish(buffer.toString(), complete: true),
       onError: (error) {
         print('[Inference] Stream error: $error');
-        finish('ERROR: Generation failed â€” $error');
+        finish(buffer.toString(), error: '$error');
       },
     );
 
@@ -1053,6 +1278,7 @@ class InferenceEngine {
 
   Future<void> stop() async {
     if (_disposed) return;
+    if (_lmx != null) return _lmx!.stop();
     _idleTimer?.cancel();
     final stopCallback = _onStop;
     _onStop = null;
@@ -1090,6 +1316,14 @@ class InferenceEngine {
   }
 
   Future<ContextInfo?> getContextInfo() async {
+    final turbo = _lmx;
+    if (turbo != null) {
+      return ContextInfo(
+        tokensUsed: turbo.used,
+        contextSize: turbo.context,
+        usagePercentage: turbo.used * 100.0 / turbo.context,
+      );
+    }
     if (_linux != null) {
       return _linux.getContextInfo();
     }
@@ -1105,6 +1339,11 @@ class InferenceEngine {
     if (_disposed) return;
     await stop();
     _disposed = true;
+    if (_lmx != null) {
+      await _lmx!.close();
+      _lmx = null;
+      return;
+    }
     if (_linux != null) {
       try {
         await _linux.dispose();

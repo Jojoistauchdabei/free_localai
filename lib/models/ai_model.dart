@@ -28,6 +28,10 @@ class AiModel {
   final String mmprojFilename;
   final String mmprojUrl;
 
+  /// Optional GGUF sidecar that must be loaded with the primary model (for
+  /// example DeepSeek-V4.1's standalone per-layer token embedding table).
+  final String extraShardFilename;
+
   bool get hasVisionProjector => mmprojFilename.isNotEmpty;
 
   /// Model-list filters ('general', 'vision', 'image', 'uncensored') in
@@ -47,6 +51,7 @@ class AiModel {
     this.isCustom = false,
     this.mmprojFilename = '',
     this.mmprojUrl = '',
+    this.extraShardFilename = '',
     this.recommendedFor = const {},
   }) : runtime = runtime ?? runtimeFromFilename(filename, template: template);
 
@@ -63,6 +68,7 @@ class AiModel {
         isCustom: map['custom'] == 'true',
         mmprojFilename: map['mmproj_filename'] ?? '',
         mmprojUrl: map['mmproj_url'] ?? '',
+        extraShardFilename: map['extra_shard_filename'] ?? '',
         recommendedFor: (map['recommended'] ?? '')
             .split(',')
             .map((e) => e.trim())
@@ -83,6 +89,8 @@ class AiModel {
         if (isCustom) 'custom': 'true',
         if (mmprojFilename.isNotEmpty) 'mmproj_filename': mmprojFilename,
         if (mmprojUrl.isNotEmpty) 'mmproj_url': mmprojUrl,
+        if (extraShardFilename.isNotEmpty)
+          'extra_shard_filename': extraShardFilename,
         if (recommendedFor.isNotEmpty) 'recommended': recommendedFor.join(','),
       };
 
@@ -109,6 +117,7 @@ class AiModel {
     bool? isCustom,
     String? mmprojFilename,
     String? mmprojUrl,
+    String? extraShardFilename,
     Set<String>? recommendedFor,
   }) {
     return AiModel(
@@ -124,6 +133,7 @@ class AiModel {
       isCustom: isCustom ?? this.isCustom,
       mmprojFilename: mmprojFilename ?? this.mmprojFilename,
       mmprojUrl: mmprojUrl ?? this.mmprojUrl,
+      extraShardFilename: extraShardFilename ?? this.extraShardFilename,
       recommendedFor: recommendedFor ?? this.recommendedFor,
     );
   }

@@ -97,6 +97,14 @@ void main() {
             return HiveService();
           },
         ));
+    final turboProfile = !kIsWeb && Platform.isLinux &&
+        Platform.environment['PLM_LMX_ISOLATED'] == '1';
+    if (turboProfile) {
+      final hive = Get.find<HiveService>();
+      if (hive.getSetting<int>(AppConstants.keyContextSize) == null) {
+        await hive.setSetting(AppConstants.keyContextSize, 262144);
+      }
+    }
     Get.put(WorkspaceService(), permanent: true);
     Get.put(T3AgentService());
     Get.put(AgentMeshService());
@@ -116,11 +124,11 @@ void main() {
     Get.put(InferenceService());
     // Live TPS optimizer: re-tunes threads/context when RAM or cluster
     // membership changes. Runs after the services it observes.
-    await Get.putAsync(() => TpsOptimizerService().init().timeout(
+    await Get.putAsync(() => TpsOptimizerService(manageContext: !turboProfile).init().timeout(
           const Duration(seconds: 5),
           onTimeout: () {
             appLog.error('TpsOptimizerService.init timed out');
-            return TpsOptimizerService();
+            return TpsOptimizerService(manageContext: !turboProfile);
           },
         ));
     if (MeshClusterService.isSupported) {
@@ -243,6 +251,26 @@ void main() {
     }
 
     runApp(const PrivateLMApp());
+    if (turboProfile && Platform.environment['PLM_LMX_RESUME_API'] == '1') {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        const name = 'DeepSeek-V4.1-Flash-1214-Cloudroom-128G-IQ1_S.gguf';
+        final downloads = Get.find<DownloadService>();
+        final inference = Get.find<InferenceService>();
+        final result = await inference.loadModel(
+            await downloads.modelPath(name),
+            modelName: name,
+            extraShardPath: await downloads.modelPath(
+                'engram-DeepSeek-V4.1-Flash-1214-IQ4_NL.gguf'));
+        if (!inference.isModelLoaded.value) {
+          Get.find<ModelController>().showLoadFailedSheet(name, result);
+          return;
+        }
+        final server = Get.find<ServerController>();
+        if (!server.allowNetwork.value) {
+          await server.startServer();
+        }
+      });
+    }
     unawaited(_debugAutoScreenshot());
 
     final startupTarkhModel =
@@ -392,13 +420,17 @@ void _autoConfigureForDevice() {
       hive.getSetting<bool>('device_auto_configured') ?? false;
   if (hasConfigured) return;
 
-  hive.setSetting(AppConstants.keyContextSize, device.recommendedContextSize);
+  // Keep the profile default or a context already chosen by the user.
+  final context = hive.getSetting<int>(AppConstants.keyContextSize);
+  if (context == null) {
+    hive.setSetting(AppConstants.keyContextSize, device.recommendedContextSize);
+  }
   hive.setSetting(AppConstants.keyMaxTokens, device.recommendedMaxTokens);
   hive.setSetting(AppConstants.keyTemperature, 0.3);
   hive.setSetting('device_auto_configured', true);
 
   Get.find<AppLogService>().info(
-      '[AutoConfig] Set context=${device.recommendedContextSize}, '
+      '[AutoConfig] Set context=${context ?? device.recommendedContextSize}, '
       'maxTokens=${device.recommendedMaxTokens} for ${device.totalRamGB.value.toStringAsFixed(1)}GB RAM');
 }
 

@@ -60,6 +60,10 @@ typedef _LoadStartExC = Int32 Function(
     Int32, // use mmap (-1 auto, 0 no, 1 yes)
     Int32, // use mlock
     Pointer<NativeFunction<_ProgressNative>>);
+typedef _LoadStartWithShardC = Int32 Function(
+    Pointer<ffi.Utf8>, Pointer<ffi.Utf8>, Int32, Int32, Int32, Int32, Int32,
+    Int32, Int32, Int32, Int32, Int32, Int32,
+    Pointer<NativeFunction<_ProgressNative>>);
 typedef _KvTypeFromNameC = Int32 Function(Pointer<ffi.Utf8>);
 typedef _SetPrefixReuseC = Void Function(Int32);
 typedef _LoadStateC = Int32 Function();
@@ -78,6 +82,8 @@ typedef _GenStartC = Int32 Function(
     Double,
     Int32,
     Int32);
+typedef _GenJsonStartC = Int32 Function(Pointer<ffi.Utf8>, Double, Double,
+    Int32, Double, Double, Int32, Int32, Int32);
 typedef _GenQueryC = Int32 Function(Int32);
 typedef _GenReadC = Int32 Function(Int32, Pointer<ffi.Utf8>, Int32);
 typedef _GenEndC = Void Function(Int32);
@@ -86,6 +92,8 @@ typedef _SetCountC = Void Function(Int32);
 typedef _TokensUsedC = Int32 Function();
 typedef _ContextSizeC = Int32 Function();
 typedef _TemplateSourceC = Pointer<ffi.Utf8> Function();
+typedef _MetricIntC = Int32 Function();
+typedef _MetricDoubleC = Double Function();
 typedef _FreeC = Void Function();
 
 // Dart side
@@ -121,6 +129,9 @@ typedef _LoadStartExD = int Function(
     int,
     int,
     Pointer<NativeFunction<_ProgressNative>>);
+typedef _LoadStartWithShardD = int Function(
+    Pointer<ffi.Utf8>, Pointer<ffi.Utf8>, int, int, int, int, int, int, int,
+    int, int, int, int, Pointer<NativeFunction<_ProgressNative>>);
 typedef _KvTypeFromNameD = int Function(Pointer<ffi.Utf8>);
 typedef _SetPrefixReuseD = void Function(int);
 typedef _LoadStateD = int Function();
@@ -139,6 +150,8 @@ typedef _GenStartD = int Function(
     double,
     int,
     int);
+typedef _GenJsonStartD = int Function(Pointer<ffi.Utf8>, double, double, int,
+    double, double, int, int, int);
 typedef _GenQueryD = int Function(int);
 typedef _GenReadD = int Function(int, Pointer<ffi.Utf8>, int);
 typedef _GenEndD = void Function(int);
@@ -147,6 +160,8 @@ typedef _SetCountD = void Function(int);
 typedef _TokensUsedD = int Function();
 typedef _ContextSizeD = int Function();
 typedef _TemplateSourceD = Pointer<ffi.Utf8> Function();
+typedef _MetricIntD = int Function();
+typedef _MetricDoubleD = double Function();
 typedef _FreeD = void Function();
 
 // ── Bridge wrapper ──────────────────────────────────────────────────────────
@@ -193,6 +208,8 @@ class PlmBridge {
   /// Optional newer ABI: full context tuning. Missing on old bundled
   /// libraries, in which case the plain load call is used.
   static final _LoadStartExD? loadStartEx = _lookupLoadStartEx();
+  static final _LoadStartWithShardD? loadStartWithShard =
+      _lookupLoadStartWithShard();
   static final _KvTypeFromNameD? kvTypeFromName = _lookupKvTypeFromName();
   static final _SetPrefixReuseD? setPrefixReuse =
       _lookupPrefixReuse();
@@ -221,6 +238,15 @@ class PlmBridge {
     try {
       return _dylib.lookupFunction<_LoadStartExC, _LoadStartExD>(
           'plm_load_start_ex');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _LoadStartWithShardD? _lookupLoadStartWithShard() {
+    try {
+      return _dylib.lookupFunction<_LoadStartWithShardC,
+          _LoadStartWithShardD>('plm_load_start_ex_with_shard');
     } catch (_) {
       return null;
     }
@@ -263,6 +289,11 @@ class PlmBridge {
       _dylib.lookupFunction<_CountC, _CountD>('plm_parallel');
   static _GenStartD genStart =
       _dylib.lookupFunction<_GenStartC, _GenStartD>('plm_gen_start');
+  // Tool-capable entry points are looked up gracefully: with an older bridge
+  // callers fall back to plain text instead of faking tool support.
+  static final _GenJsonStartD? genJsonStart = _lookupGenJsonStart();
+  static final _GenReadD? _genToolCalls = _lookupGenToolCalls();
+  static final _GenQueryD? _genTokens = _lookupGenTokens();
   static _GenQueryD genState =
       _dylib.lookupFunction<_GenQueryC, _GenQueryD>('plm_gen_state');
   static _GenQueryD genWaiting =
@@ -282,7 +313,76 @@ class PlmBridge {
   static _TemplateSourceD templateSource =
       _dylib.lookupFunction<_TemplateSourceC, _TemplateSourceD>(
           'plm_chat_template_source');
+  static final _MetricIntD? promptEvalTokens =
+      _lookupMetricInt('plm_prompt_eval_tokens');
+  static final _MetricDoubleD? promptEvalMs =
+      _lookupMetricDouble('plm_prompt_eval_ms');
+  static final _MetricIntD? decodeEvalTokens =
+      _lookupMetricInt('plm_decode_eval_tokens');
+  static final _MetricDoubleD? decodeEvalMs =
+      _lookupMetricDouble('plm_decode_eval_ms');
+  static final _MetricIntD? generatedTokens =
+      _lookupMetricInt('plm_generate_tokens');
   static _FreeD free = _dylib.lookupFunction<_FreeC, _FreeD>('plm_free');
+
+  static _MetricIntD? _lookupMetricInt(String symbol) {
+    try {
+      return _dylib.lookupFunction<_MetricIntC, _MetricIntD>(symbol);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _MetricDoubleD? _lookupMetricDouble(String symbol) {
+    try {
+      return _dylib.lookupFunction<_MetricDoubleC, _MetricDoubleD>(symbol);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _GenJsonStartD? _lookupGenJsonStart() {
+    try {
+      return _dylib.lookupFunction<_GenJsonStartC, _GenJsonStartD>(
+          'plm_gen_json_start');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _GenReadD? _lookupGenToolCalls() {
+    try {
+      return _dylib
+          .lookupFunction<_GenReadC, _GenReadD>('plm_gen_tool_calls');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _GenQueryD? _lookupGenTokens() {
+    try {
+      return _dylib.lookupFunction<_GenQueryC, _GenQueryD>('plm_gen_tokens');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static bool get supportsTools =>
+      genJsonStart != null && _genToolCalls != null && _genTokens != null;
+
+  /// OpenAI-format JSON array of the tool calls of a finished generation.
+  static String toolCallsJson(int id) {
+    final read = _genToolCalls;
+    final length = read?.call(id, nullptr, 0) ?? 0;
+    if (length <= 0) return '[]';
+    final buffer = ffi.calloc<Uint8>(length + 1);
+    try {
+      read!(id, buffer.cast<ffi.Utf8>(), length + 1);
+      return utf8.decode(buffer.asTypedList(length));
+    } finally {
+      ffi.calloc.free(buffer);
+    }
+  }
 
   static String _read(Pointer<ffi.Utf8> ptr) {
     if (ptr == nullptr) return '';
@@ -305,17 +405,22 @@ class LinuxLoadResult {
 /// One running answer. Cancelling the [stream] subscription stops it and
 /// frees its slot without touching other generations.
 class LinuxGeneration {
-  LinuxGeneration._(this._id) {
+  LinuxGeneration._(this._id, {bool tools = false}) : _tools = tools {
     _bytes = StreamController<List<int>>(onListen: _listen, onCancel: _close);
   }
 
   static const _bufferSize = 8192;
 
   final int _id;
+  final bool _tools;
   late final StreamController<List<int>> _bytes;
   Timer? _timer;
   Pointer<Uint8> _buffer = nullptr;
   bool _closed = false;
+
+  /// Tool calls and token count, set when the engine finished this answer.
+  String toolCallsJson = '[]';
+  int tokens = 0;
 
   /// Decoded as one stream: a character can be split across two tokens.
   late final Stream<String> stream =
@@ -345,6 +450,9 @@ class LinuxGeneration {
             PlmBridge.genError(_id, _buffer.cast<ffi.Utf8>(), _bufferSize);
         _bytes.addError(utf8.decode(_buffer.asTypedList(length),
             allowMalformed: true));
+      } else if (_tools) {
+        toolCallsJson = PlmBridge.toolCallsJson(_id);
+        tokens = PlmBridge._genTokens!(_id);
       }
       _close();
       unawaited(_bytes.close());
@@ -359,6 +467,28 @@ class LinuxGeneration {
     if (_buffer != nullptr) ffi.calloc.free(_buffer);
     _buffer = nullptr;
   }
+}
+
+class LinuxInferenceMetrics {
+  final int promptTokens;
+  final double promptMs;
+  final int decodeTokens;
+  final double decodeMs;
+  final int generatedTokens;
+
+  const LinuxInferenceMetrics({
+    required this.promptTokens,
+    required this.promptMs,
+    required this.decodeTokens,
+    required this.decodeMs,
+    required this.generatedTokens,
+  });
+
+  double get prefillTokensPerSecond =>
+      promptMs > 0 ? promptTokens * 1000 / promptMs : 0;
+
+  double get decodeTokensPerSecond =>
+      decodeMs > 0 ? decodeTokens * 1000 / decodeMs : 0;
 }
 
 /// Linux GGUF engine backed by libplm_bridge.so.
@@ -379,6 +509,28 @@ class LinuxLlamaEngine {
   Stream<double> get loadProgress => _progressController.stream;
 
   bool get isModelLoaded => PlmBridge.isLoaded() == 1;
+
+  LinuxInferenceMetrics? get inferenceMetrics {
+    final promptTokens = PlmBridge.promptEvalTokens;
+    final promptMs = PlmBridge.promptEvalMs;
+    final decodeTokens = PlmBridge.decodeEvalTokens;
+    final decodeMs = PlmBridge.decodeEvalMs;
+    final generatedTokens = PlmBridge.generatedTokens;
+    if (promptTokens == null ||
+        promptMs == null ||
+        decodeTokens == null ||
+        decodeMs == null ||
+        generatedTokens == null) {
+      return null;
+    }
+    return LinuxInferenceMetrics(
+      promptTokens: promptTokens(),
+      promptMs: promptMs(),
+      decodeTokens: decodeTokens(),
+      decodeMs: decodeMs(),
+      generatedTokens: generatedTokens(),
+    );
+  }
 
   String get chatTemplateSource {
     try {
@@ -521,6 +673,7 @@ class LinuxLlamaEngine {
   Future<String?> loadModel({
     required String modelPath,
     String? mmprojPath,
+    String? extraShardPath,
     required int threads,
     required int contextSize,
     int gpuLayers = 0,
@@ -546,9 +699,36 @@ class LinuxLlamaEngine {
     final mmprojPtr = hasMmproj
         ? mmprojPath!.toNativeUtf8()
         : Pointer<ffi.Utf8>.fromAddress(0);
+    final hasExtraShard = (extraShardPath ?? '').isNotEmpty;
+    final extraShardPtr = hasExtraShard
+        ? extraShardPath!.toNativeUtf8()
+        : Pointer<ffi.Utf8>.fromAddress(0);
     int rc;
     final ex = PlmBridge.loadStartEx;
-    if (ex != null) {
+    final withShard = PlmBridge.loadStartWithShard;
+    if (hasExtraShard && withShard == null) {
+      ffi.calloc.free(pathPtr);
+      if (hasMmproj) ffi.calloc.free(mmprojPtr);
+      ffi.calloc.free(extraShardPtr);
+      return 'This llama.cpp bridge does not support extra GGUF shards. Rebuild the app and try again.';
+    } else if (hasExtraShard) {
+      rc = withShard!(
+        pathPtr,
+        extraShardPtr,
+        contextSize,
+        threads,
+        threadsBatch,
+        gpuLayers,
+        nBatch,
+        nUbatch,
+        flashAttn,
+        PlmBridge.kvType(kvTypeK),
+        PlmBridge.kvType(kvTypeV),
+        useMmap,
+        useMlock,
+        nullptr,
+      );
+    } else if (ex != null) {
       rc = ex(
         pathPtr,
         contextSize,
@@ -570,6 +750,7 @@ class LinuxLlamaEngine {
     }
     ffi.calloc.free(pathPtr);
     if (hasMmproj) ffi.calloc.free(mmprojPtr);
+    if (hasExtraShard) ffi.calloc.free(extraShardPtr);
     if (rc != 0) return PlmBridge.lastErrorString();
 
     final completer = Completer<String?>();
@@ -651,6 +832,41 @@ class LinuxLlamaEngine {
 
     if (id <= 0) throw StateError(PlmBridge.lastErrorString());
     return LinuxGeneration._(id);
+  }
+
+  /// Starts a tool-capable generation from a full OpenAI-format message list
+  /// (including assistant tool_calls and tool results). [tools] is the OpenAI
+  /// tools array; when null or empty no schema is offered.
+  ///
+  /// Only parsed message content is streamed, never tool-call syntax. The
+  /// calls are in [LinuxGeneration.toolCallsJson] once the stream closed.
+  LinuxGeneration generateChatJson({
+    required List<Map<String, dynamic>> messages,
+    List<Map<String, dynamic>>? tools,
+    String toolChoice = 'auto',
+    required int maxTokens,
+    required double temperature,
+    required double topP,
+    required int topK,
+    required double minP,
+    required double repeatPenalty,
+    required int repeatLastN,
+    int seed = -1,
+  }) {
+    final request = jsonEncode({
+      'messages': messages,
+      'tools': tools,
+      'tool_choice': toolChoice,
+    }).toNativeUtf8();
+    final int id;
+    try {
+      id = PlmBridge.genJsonStart!(request, temperature, topP, topK, minP,
+          repeatPenalty, repeatLastN, maxTokens, seed);
+    } finally {
+      ffi.calloc.free(request);
+    }
+    if (id <= 0) throw StateError(PlmBridge.lastErrorString());
+    return LinuxGeneration._(id, tools: true);
   }
 
   Future<void> resetConversation() async {

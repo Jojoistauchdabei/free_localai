@@ -16,6 +16,7 @@ import '../core/constants.dart';
 import '../core/platform_caps.dart';
 import '../core/ui.dart';
 import '../services/cluster_service.dart';
+import '../services/localmaxxer_engine.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
 import '../services/tarkh_apple_engine_service.dart';
 import '../services/tarkh_local_engine_service.dart';
@@ -339,6 +340,9 @@ class ModelController extends GetxController {
 
   bool _isAuxiliaryImageFile(String filename) {
     final lower = filename.toLowerCase();
+    // The DeepSeek V4.1 Engram tensor is a GGUF sidecar loaded together with
+    // the primary model, never a standalone chat model.
+    if (lower == 'engram-deepseek-v4.1-flash-1214-iq4_nl.gguf') return true;
     // GGUF vision projectors ride along with their model; never list or
     // load them as models of their own.
     if (lower.endsWith('.gguf') && lower.contains('mmproj')) return true;
@@ -506,6 +510,9 @@ class ModelController extends GetxController {
       model.filename,
       if (model.hasVisionProjector && isVisionFileReady(model))
         model.mmprojFilename,
+      if (model.extraShardFilename.isNotEmpty &&
+          await _download.isModelDownloaded(model.extraShardFilename))
+        model.extraShardFilename,
     ];
     final saved = <String>[];
     for (final name in files) {
@@ -527,7 +534,7 @@ class ModelController extends GetxController {
         'Saved to Downloads',
         saved.length == 1
             ? '${saved.first} is in your Downloads folder.'
-            : '${saved.length} files (model + vision file) are in your Downloads folder.',
+            : '${saved.length} files (model and companion) are in your Downloads folder.',
         tone: ToastTone.success,
       );
     }
@@ -720,6 +727,19 @@ class ModelController extends GetxController {
       );
       return;
     }
+    String? extraShardPath;
+    if (model != null && model.extraShardFilename.isNotEmpty) {
+      if (!await _download.isModelDownloaded(model.extraShardFilename)) {
+        showToast(
+          'Required model file missing',
+          'Import ${model.extraShardFilename} into the model folder, then load DeepSeek again.',
+          tone: ToastTone.error,
+          duration: const Duration(seconds: 7),
+        );
+        return;
+      }
+      extraShardPath = await _download.modelPath(model.extraShardFilename);
+    }
     final engineChoice =
         imageModel ? 'sd' : await _chooseEngineFor(filename);
     if (engineChoice == 'cancel') return;
@@ -893,6 +913,7 @@ class ModelController extends GetxController {
         modelRuntime: model?.runtime,
         enableLiteRtVision: model != null && isLiteRt && isVisionModel(model),
         mmprojPath: mmprojPath,
+        extraShardPath: extraShardPath,
       );
       if (_inference.isModelLoaded.value) {
         final fallbackToText = result.toLowerCase().contains('text-only');
@@ -908,7 +929,7 @@ class ModelController extends GetxController {
         await _settings.setInferenceMode('local');
         showToast('Model Loaded', result, tone: ToastTone.success);
       } else {
-        _showLoadFailedSheet(filename, result);
+        showLoadFailedSheet(filename, result);
       }
     }
   }
@@ -2025,6 +2046,8 @@ class ModelController extends GetxController {
 
   String _getFriendlyErrorMessage(String rawError) {
     final lower = rawError.toLowerCase();
+    final vramAt = rawError.indexOf(LocalMaxxerEngine.vramErrorPrefix);
+    if (vramAt >= 0) return rawError.substring(vramAt);
     if (_isClusterError(rawError)) {
       // "ERROR: Failed to load model — Exception: <message>"
       final at = rawError.lastIndexOf('Exception: ');
@@ -2063,7 +2086,7 @@ class ModelController extends GetxController {
     return 'The native AI engine encountered an unexpected error while loading the model. Please check the technical details below for more information.';
   }
 
-  void _showLoadFailedSheet(String filename, String result) {
+  void showLoadFailedSheet(String filename, String result) {
     final friendlyMsg = _getFriendlyErrorMessage(result);
     final context = Get.context;
     if (context == null) {
@@ -2074,6 +2097,7 @@ class ModelController extends GetxController {
     final showLiteRtTip = result.toLowerCase().contains('litert') ||
         filename.toLowerCase().endsWith('.litertlm');
     final isCluster = _isClusterError(result);
+    final isVram = result.contains(LocalMaxxerEngine.vramErrorPrefix);
     bool showDetails = false;
     showAppSheet<void>(
       context,
@@ -2092,6 +2116,9 @@ class ModelController extends GetxController {
                     'On each worker, open PrivateLM > Phone cluster and check that Worker is on and shows its QR code.'),
                 _buildTipRow(ctx, Icons.wifi_rounded,
                     'Keep every device on the same Wi-Fi. iPads must keep PrivateLM open.'),
+              ] else if (isVram) ...[
+                _buildTipRow(ctx, Icons.memory_rounded,
+                    'The model files are fine. You do not need to download them again.'),
               ] else ...[
                 _buildTipRow(ctx, Icons.delete_outline_rounded,
                     'Delete the model and try redownloading it completely.'),

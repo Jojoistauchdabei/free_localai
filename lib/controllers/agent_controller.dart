@@ -454,7 +454,9 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
         },
       );
     } else if (settings.inferenceMode.value == 'local') {
-      reply = await inference.generate(
+      // Native tool calling when the loaded bridge supports it; falls back
+      // to plain text generation (no faking) when it doesn't.
+      reply = await inference.generateWithTools(
         prompt: lastUser['content'] ?? '',
         systemPrompt: agentSystemPrompt,
         conversationHistory: conversation,

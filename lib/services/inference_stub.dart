@@ -4,6 +4,9 @@ library;
 
 import 'generation_handle.dart';
 
+import 'local_tools.dart';
+import 'openai_tools.dart';
+
 bool get supportsLocalInference => false;
 
 bool get isRunning32Bit => false;
@@ -42,6 +45,7 @@ class InferenceEngine {
     bool enableLiteRtVision = false,
     bool allowGgufGpu = false,
     String? mmprojPath,
+    String? extraShardPath,
     void Function(double)? onProgress,
   }) async {
     return LoadResult(
@@ -68,6 +72,24 @@ class InferenceEngine {
 
   Future<void> settle() async {}
   Future<void> resetConversation() async {}
+  Future<ToolTurn> generateToolTurn(ToolRequest request, int maxTokens,
+          {GenerationHandle? handle}) =>
+      throw const ToolsUnsupportedException();
+
+  Future<String> generateWithTools({
+    required String prompt,
+    List<Map<String, String>>? conversationHistory,
+    required String systemPrompt,
+    required int maxTokens,
+    required double temperature,
+    GenerationHandle? handle,
+    void Function(String token)? onToken,
+    int maxRounds = 4,
+  }) async {
+    // Web has no local engine at all: report honestly, never fake calls.
+    throw const ToolsUnsupportedException();
+  }
+
   Future<dynamic> getContextInfo() async => null;
   Future<void> dispose() async {}
 }

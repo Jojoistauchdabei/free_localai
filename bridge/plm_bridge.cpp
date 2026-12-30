@@ -27,11 +27,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -95,8 +97,10 @@ struct GenJob {
     int id = 0;
 
     // Request, consumed by the scheduler when the job is first admitted.
-    std::vector<std::string> roles;
-    std::vector<std::string> contents;
+    std::vector<common_chat_msg> messages;
+    std::string tools_json;  // OpenAI tools array; empty = no tools offered
+    std::string tool_choice; // "auto" | "none" | "required"; empty = auto
+    int seed = -1;           // -1 = llama.cpp default
     double temperature = 0.7, top_p = 0.9, min_p = 0.05, repeat_penalty = 1.1;
     int top_k = 40, repeat_last_n = 64, max_tokens = 512;
 
@@ -108,6 +112,11 @@ struct GenJob {
     int produced = 0;
     int slot = -1;
     llama_sampler *smpl = nullptr;
+    // Set when tools are offered: separates tool-call syntax from the text,
+    // so only parsed message content is streamed.
+    std::unique_ptr<common_chat_session> session;
+    std::string sent_content;
+    std::string raw_output;
 
     std::atomic<bool> stop{false};
     std::atomic<bool> waiting{true};
@@ -118,6 +127,7 @@ struct GenJob {
     std::mutex out_mutex;
     std::deque<std::string> out;
     std::string error;
+    std::string tool_calls = "[]"; // complete once state left GEN_RUNNING
 
     ~GenJob() {
         if (smpl) llama_sampler_free(smpl);
@@ -354,8 +364,10 @@ static bool load_progress_cb(float progress, void * /*user*/) {
     return !g_stop; // returning true continues the load
 }
 
-static void background_load(std::string model_path, int n_ctx, int n_threads,
-                            int n_gpu_layers, PlmLoadConfig cfg) {
+static void background_load(std::string model_path,
+                            std::string extra_shard_path, int n_ctx,
+                            int n_threads, int n_gpu_layers,
+                            PlmLoadConfig cfg) {
     g_load_state = 1;
     g_load_progress = 0.0f;
 
@@ -374,7 +386,9 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
     std::vector<float> tensor_split;
     // A mesh instance must expose only its selected local device; otherwise
     // every instance on one host adds all GPUs to the model split.
-    const auto local_gpus = gpu_devices(/* respect_selection */ true);
+    const auto local_gpus = n_gpu_layers == 0
+        ? std::vector<ggml_backend_dev_t>{}
+        : gpu_devices(/* respect_selection */ true);
     {
         std::lock_guard<std::mutex> lock(g_cluster_mutex);
         if (!g_cluster_endpoints.empty()) {
@@ -424,7 +438,7 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
             cluster_devices = local_gpus;
             cluster_devices.push_back(nullptr);
             params.devices = cluster_devices.data();
-            params.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : -1;
+            params.n_gpu_layers = n_gpu_layers < 0 ? -1 : n_gpu_layers;
             if (local_gpus.size() > 1) {
                 // Multi-GPU local load (e.g. integrated GPU + discrete GPU):
                 // split layers and the KV cache across the selected devices by
@@ -453,7 +467,37 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
         }
     }
 
-    llama_model *model = llama_model_load_from_file(model_path.c_str(), params);
+    // A null device pointer lets llama.cpp schedule individual operations
+    // on Vulkan even with zero GPU layers. Keep the CPU shard path on CPU.
+    ggml_backend_dev_t cpu_only[] = {nullptr};
+    if (!extra_shard_path.empty() && n_gpu_layers == 0 && !params.devices) {
+        params.devices = cpu_only;
+    }
+    // Keep routed experts mapped on the host. A bounded GPU cache can
+    // service the active subset without uploading entire expert layers.
+    const char * cache_setting = std::getenv("PLM_DEEPSEEK_MOE_CACHE");
+    const bool cache_experts = cache_setting && std::strcmp(cache_setting, "1") == 0 &&
+        !extra_shard_path.empty() && n_gpu_layers > 0;
+    if (cache_experts && (local_gpus.size() != 1 || cluster_devices.size() != 2)) {
+        set_load_error("DeepSeek expert cache requires one selected local GPU");
+        g_load_state = 3;
+        return;
+    }
+    static const llama_model_tensor_buft_override expert_overrides[] = {
+        llm_ffn_exps_cpu_override(), {nullptr, nullptr}
+    };
+    if (cache_experts) {
+        params.tensor_buft_overrides = expert_overrides;
+    }
+    llama_model *model = nullptr;
+    if (extra_shard_path.empty()) {
+        model = llama_model_load_from_file(model_path.c_str(), params);
+    } else {
+        params.load_mode = LLAMA_LOAD_MODE_MMAP;
+        params.lazy_mode = LLAMA_LAZY_MODE_ON;
+        const char *paths[] = {model_path.c_str(), extra_shard_path.c_str()};
+        model = llama_model_load_from_splits(paths, 2, params);
+    }
     if (!model) {
         set_load_error("Model load failed: could not read GGUF file");
         g_load_state = 3;
@@ -461,6 +505,16 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
     }
 
     auto cparams = llama_context_default_params();
+    if (cache_experts) {
+        cparams.moe_cache_size = 512ULL * 1024 * 1024;
+        const char * share = std::getenv("PLM_DEEPSEEK_CPU_PERCENT");
+        if (share && *share && std::strspn(share, "0123456789") == std::strlen(share)) {
+            const long percent = std::strtol(share, nullptr, 10);
+            if (percent <= 100) {
+                cparams.moe_cache_cpu_share = static_cast<float>(percent) / 100.0f;
+            }
+        }
+    }
     cparams.n_ctx = n_ctx > 0 ? (uint32_t)n_ctx : 4096;
     cparams.n_batch = cfg.n_batch > 0
         ? (uint32_t)cfg.n_batch
@@ -516,9 +570,11 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
     g_load_state = 2;
 }
 
-static void load_launch(std::string model_path, int n_ctx, int n_threads,
-                        int n_gpu_layers, PlmLoadConfig cfg) {
-    background_load(std::move(model_path), n_ctx, n_threads, n_gpu_layers, cfg);
+static void load_launch(std::string model_path, std::string extra_shard_path,
+                        int n_ctx, int n_threads, int n_gpu_layers,
+                        PlmLoadConfig cfg) {
+    background_load(std::move(model_path), std::move(extra_shard_path), n_ctx,
+                    n_threads, n_gpu_layers, cfg);
 }
 
 // ── Generation scheduler ────────────────────────────────────────────────────
@@ -527,8 +583,47 @@ static void load_launch(std::string model_path, int n_ctx, int n_threads,
 // their tokens keep flowing.
 static constexpr int kSharedPrefillChunk = 64;
 
+// Final parse: complete tool calls land here even when the generation was cut
+// short by a stop, cancellation or the token budget.
+static void collect_tool_calls(const GenJobPtr &job) {
+    if (!job->session) return;
+    common_chat_msg msg = job->session->finish();
+    job->session.reset();
+    if (msg.tool_calls.empty()) return;
+    std::vector<std::string> ids_cache;
+    static std::atomic<uint64_t> s_call_seq{0};
+    msg.set_tool_call_ids(ids_cache, []() {
+        return "call_" + std::to_string(++s_call_seq) + "_" +
+               std::to_string((uint64_t)std::chrono::steady_clock::now()
+                                  .time_since_epoch()
+                                  .count());
+    });
+    common_json calls = common_json::array();
+    for (const auto &tc : msg.tool_calls) {
+        common_json fn = common_json::object();
+        fn["name"] = tc.name;
+        fn["arguments"] = tc.arguments;
+        common_json call = common_json::object();
+        call["id"] = tc.id;
+        call["type"] = "function";
+        call["function"] = fn;
+        calls.push_back(call);
+    }
+    std::lock_guard<std::mutex> lock(job->out_mutex);
+    job->tool_calls = calls.dump();
+}
+
 static void finish_job(const GenJobPtr &job, GenState state,
-                       const std::string &error = "") {
+                       std::string error = "") {
+    try {
+        collect_tool_calls(job);
+    } catch (const std::exception &e) {
+        job->session.reset();
+        if (state == GEN_DONE) {
+            state = GEN_FAILED;
+            error = std::string("Tool call parsing failed: ") + e.what();
+        }
+    }
     if (!error.empty()) {
         std::lock_guard<std::mutex> lock(job->out_mutex);
         job->error = error;
@@ -554,15 +649,54 @@ static bool prepare_job(const GenJobPtr &job, std::string &error) {
     common_chat_templates_inputs inputs;
     inputs.add_generation_prompt = true;
     inputs.use_jinja = true;
-    for (size_t i = 0; i < job->roles.size(); i++) {
-        common_chat_msg msg;
-        msg.role = job->roles[i];
-        msg.content = job->contents[i];
-        inputs.messages.push_back(msg);
+    inputs.messages = std::move(job->messages);
+    job->messages.clear();
+    // Let the model's own template select direct replies for plain chat.
+    const char *direct = std::getenv("PLM_DEEPSEEK_DIRECT");
+    if (job->tools_json.empty() && direct && std::strcmp(direct, "1") == 0) {
+        char arch[64] = {};
+        if (llama_model_meta_val_str(g_model, "general.architecture", arch,
+                                     sizeof(arch)) > 0 &&
+            std::strcmp(arch, "deepseek41") == 0) {
+            inputs.enable_thinking = false;
+        }
+    }
+    // Offered tools go through llama.cpp's OpenAI-compatible parser so the
+    // schema reaches the Jinja template exactly like llama-server does.
+    if (!job->tools_json.empty()) {
+        try {
+            inputs.tools = common_chat_tools_parse_oaicompat(
+                common_json::parse(job->tools_json));
+            inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(
+                job->tool_choice.empty() ? "auto" : job->tool_choice);
+        } catch (const std::exception &e) {
+            error = std::string("Invalid tools: ") + e.what();
+            return false;
+        }
     }
     std::string prompt;
     try {
-        prompt = common_chat_templates_apply(g_tmpls.get(), inputs).prompt.str();
+        if (inputs.tools.empty()) {
+            prompt =
+                common_chat_templates_apply(g_tmpls.get(), inputs).prompt.str();
+        } else {
+            // The session renders the prompt and parses the generated text.
+            job->session = std::make_unique<common_chat_session>(
+                g_tmpls.get(), llama_model_get_vocab(g_model), inputs);
+            prompt = job->session->prompt().str();
+            // A template that silently drops the schema would leave the
+            // model guessing. Refuse instead of faking tool support.
+            const bool rendered = std::any_of(
+                inputs.tools.begin(), inputs.tools.end(), [&](const auto &tool) {
+                    return prompt.find(tool.name) != std::string::npos;
+                });
+            if (!rendered) {
+                job->session.reset();
+                error = "TOOLS_UNSUPPORTED: chat template did not render the "
+                        "tool schema";
+                return false;
+            }
+        }
     } catch (const std::exception &e) {
         error = std::string("Chat template failed: ") + e.what();
         return false;
@@ -577,8 +711,6 @@ static bool prepare_job(const GenJobPtr &job, std::string &error) {
         error = "Prompt produced no tokens";
         return false;
     }
-    job->roles.clear();
-    job->contents.clear();
 
     llama_sampler *smpl =
         llama_sampler_chain_init(llama_sampler_chain_default_params());
@@ -593,7 +725,9 @@ static bool prepare_job(const GenJobPtr &job, std::string &error) {
         smpl, llama_sampler_init_penalties(
                   llama_vocab_n_tokens(llama_model_get_vocab(g_model)),
                   job->repeat_last_n, (float)job->repeat_penalty, 0.0f, 0.0f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    llama_sampler_chain_add(
+        smpl, llama_sampler_init_dist(job->seed < 0 ? LLAMA_DEFAULT_SEED
+                                                    : (uint32_t)job->seed));
     job->smpl = smpl;
     return true;
 }
@@ -654,6 +788,10 @@ static bool admit_job(const GenJobPtr &job, uint64_t now) {
         return false;
     }
 
+    // The timing counters belong to the context; with parallel answers they
+    // cover everything since the engine was last idle.
+    if (!any_running) llama_perf_context_reset(g_ctx);
+
     // The last prompt token stays pending for the first sample.
     size_t keep = std::min(best_common, job->tokens.size() - 1);
     if (keep < 8) keep = 0;
@@ -683,12 +821,36 @@ static bool admit_job(const GenJobPtr &job, uint64_t now) {
     return true;
 }
 
-static void emit_token(const GenJobPtr &job, llama_token id) {
-    const std::string piece = common_token_to_piece(g_ctx, id, true);
-    if (piece.empty()) return;
+// Queues the text of one token. False when it completed a stop sequence of
+// the chat template, which ends the answer.
+static bool emit_token(const GenJobPtr &job, llama_token id) {
+    std::string piece = common_token_to_piece(g_ctx, id, true);
+    if (piece.empty()) return true;
     job->n_tokens++;
+    if (job->session) {
+        std::string &raw = job->raw_output;
+        raw += piece;
+        // The stop text itself is neither parsed nor streamed.
+        for (const auto &stop : job->session->additional_stops()) {
+            if (!stop.empty() && raw.size() >= stop.size() &&
+                raw.compare(raw.size() - stop.size(), stop.size(), stop) == 0) {
+                return false;
+            }
+        }
+        const std::string &content =
+            job->session->feed(common_chat_input(piece)).content;
+        // Content normally only grows: stream the new suffix. When a partial
+        // parse revised emitted text (rare), continue from the new prefix.
+        const bool grew =
+            content.size() > job->sent_content.size() &&
+            content.compare(0, job->sent_content.size(), job->sent_content) == 0;
+        piece = grew ? content.substr(job->sent_content.size()) : "";
+        job->sent_content = content;
+        if (piece.empty()) return true;
+    }
     std::lock_guard<std::mutex> lock(job->out_mutex);
-    job->out.push_back(piece);
+    job->out.push_back(std::move(piece));
+    return true;
 }
 
 static void scheduler_loop() {
@@ -867,8 +1029,17 @@ static void scheduler_loop() {
             }
             job->tokens.push_back(id);
             job->produced++;
-            emit_token(job, id);
-            if (job->produced >= job->max_tokens) finish_job(job, GEN_DONE);
+            bool more = true;
+            try {
+                more = emit_token(job, id);
+            } catch (const std::exception &e) {
+                finish_job(job, GEN_FAILED,
+                           std::string("Tool call parsing failed: ") + e.what());
+                continue;
+            }
+            if (!more || job->produced >= job->max_tokens) {
+                finish_job(job, GEN_DONE);
+            }
         }
     }
     llama_batch_free(batch);
@@ -897,33 +1068,13 @@ static int take_piece(const GenJobPtr &job, char *out, int cap) {
 }
 
 // Queues a generation. Null (with plm_last_error set) when it can't start.
-static GenJobPtr submit_job(const char **roles, const char **contents,
-                            int n_messages, double temperature, double top_p,
-                            int top_k, double min_p, double repeat_penalty,
-                            int repeat_last_n, int max_tokens) {
+static GenJobPtr submit_job(GenJobPtr job) {
     std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
     if (!g_model || !g_ctx) {
         set_error("No model loaded");
         return nullptr;
     }
-    if (n_messages <= 0) {
-        set_error("Invalid generation arguments");
-        return nullptr;
-    }
-    auto job = std::make_shared<GenJob>();
     job->id = g_next_job_id++;
-    for (int i = 0; i < n_messages; i++) {
-        job->roles.emplace_back(roles[i] ? roles[i] : "user");
-        job->contents.emplace_back(contents[i] ? contents[i] : "");
-    }
-    job->temperature = temperature;
-    job->top_p = top_p;
-    job->top_k = top_k;
-    job->min_p = min_p;
-    job->repeat_penalty = repeat_penalty;
-    job->repeat_last_n = repeat_last_n;
-    job->max_tokens = max_tokens;
-
     if (!g_scheduler.joinable()) {
         g_scheduler_exit = false;
         g_scheduler = std::thread(scheduler_loop);
@@ -934,6 +1085,31 @@ static GenJobPtr submit_job(const char **roles, const char **contents,
     }
     g_jobs_cv.notify_all();
     return job;
+}
+
+static GenJobPtr submit_job(const char **roles, const char **contents,
+                            int n_messages, double temperature, double top_p,
+                            int top_k, double min_p, double repeat_penalty,
+                            int repeat_last_n, int max_tokens) {
+    if (n_messages <= 0) {
+        set_error("Invalid generation arguments");
+        return nullptr;
+    }
+    auto job = std::make_shared<GenJob>();
+    for (int i = 0; i < n_messages; i++) {
+        common_chat_msg msg;
+        msg.role = roles[i] ? roles[i] : "user";
+        msg.content = contents[i] ? contents[i] : "";
+        job->messages.push_back(std::move(msg));
+    }
+    job->temperature = temperature;
+    job->top_p = top_p;
+    job->top_k = top_k;
+    job->min_p = min_p;
+    job->repeat_penalty = repeat_penalty;
+    job->repeat_last_n = repeat_last_n;
+    job->max_tokens = max_tokens;
+    return submit_job(std::move(job));
 }
 
 // ── C ABI ───────────────────────────────────────────────────────────────────
@@ -1127,7 +1303,8 @@ int plm_kv_type_from_name(const char *name) {
 
 static int load_start_impl(const char *model_path, int n_ctx, int n_threads,
                            int n_gpu_layers, PlmLoadConfig cfg,
-                           void (*progress_cb)(float)) {
+                           void (*progress_cb)(float),
+                           const char *extra_shard_path = nullptr) {
     std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
     if (g_model) {
         set_error("A model is already loaded");
@@ -1150,8 +1327,10 @@ static int load_start_impl(const char *model_path, int n_ctx, int n_threads,
         std::lock_guard<std::mutex> lock(g_load_error_mutex);
         g_load_error.clear();
     }
-    std::thread(load_launch, std::string(model_path), n_ctx, n_threads,
-                n_gpu_layers, cfg)
+    std::thread(load_launch, std::string(model_path),
+                extra_shard_path && *extra_shard_path
+                    ? std::string(extra_shard_path) : std::string(),
+                n_ctx, n_threads, n_gpu_layers, cfg)
         .detach();
     return 0;
 }
@@ -1181,6 +1360,26 @@ int plm_load_start_ex(const char *model_path, int n_ctx, int n_threads,
     cfg.use_mlock = use_mlock;
     return load_start_impl(model_path, n_ctx, n_threads, n_gpu_layers, cfg,
                            progress_cb);
+}
+
+// Extended load with one optional PLE/Engram sidecar. Keep the existing ABI
+// stable for older Dart clients and bridge consumers.
+int plm_load_start_ex_with_shard(
+        const char *model_path, const char *extra_shard_path,
+        int n_ctx, int n_threads, int n_threads_batch, int n_gpu_layers,
+        int n_batch, int n_ubatch, int flash_attn, int type_k, int type_v,
+        int use_mmap, int use_mlock, void (*progress_cb)(float)) {
+    PlmLoadConfig cfg;
+    cfg.n_batch = n_batch;
+    cfg.n_ubatch = n_ubatch;
+    cfg.n_threads_batch = n_threads_batch;
+    cfg.flash_attn = flash_attn;
+    cfg.type_k = type_k;
+    cfg.type_v = type_v;
+    cfg.use_mmap = use_mmap;
+    cfg.use_mlock = use_mlock;
+    return load_start_impl(model_path, n_ctx, n_threads, n_gpu_layers, cfg,
+                           progress_cb, extra_shard_path);
 }
 
 // 0 = idle, 1 = running, 2 = success, 3 = failed
@@ -1223,6 +1422,83 @@ int plm_gen_start(const char **roles, const char **contents, int n_messages,
 }
 
 // 0 = unknown id, 1 = running, 2 = success, 3 = failed
+// Tool-capable variant of plm_gen_start(). request_json:
+//   {"messages": [...OpenAI format incl. tool/tool_calls...],
+//    "tools": [...]|null, "tool_choice": "auto"|"none"|"required"|null}
+// Messages and tools are validated here, so malformed input fails at once.
+// [seed] -1 keeps the default. Read plm_gen_tool_calls() when it is done.
+int plm_gen_json_start(const char *request_json, double temperature,
+                       double top_p, int top_k, double min_p,
+                       double repeat_penalty, int repeat_last_n, int max_tokens,
+                       int seed) {
+    if (!request_json || !*request_json) {
+        set_error("Invalid generation arguments");
+        return -1;
+    }
+    auto job = std::make_shared<GenJob>();
+    job->temperature = temperature;
+    job->top_p = top_p;
+    job->top_k = top_k;
+    job->min_p = min_p;
+    job->repeat_penalty = repeat_penalty;
+    job->repeat_last_n = repeat_last_n;
+    job->max_tokens = max_tokens;
+    job->seed = seed;
+    try {
+        const common_json root = common_json::parse(request_json);
+        const common_json &msgs = root.at("messages");
+        if (!msgs.is_array() || msgs.empty()) {
+            throw std::invalid_argument("messages must be a non-empty array");
+        }
+        job->messages = common_chat_msgs_parse_oaicompat(msgs);
+        if (job->messages.empty()) {
+            throw std::invalid_argument("no messages could be parsed");
+        }
+        if (root.contains("tools") && !root.at("tools").is_null() &&
+            !common_chat_tools_parse_oaicompat(root.at("tools")).empty()) {
+            job->tools_json = root.at("tools").dump();
+        }
+        if (root.contains("tool_choice") && !root.at("tool_choice").is_null()) {
+            if (!root.at("tool_choice").is_string()) {
+                throw std::invalid_argument("tool_choice must be a string");
+            }
+            job->tool_choice = root.at("tool_choice").get<std::string>();
+        }
+        if (!job->tools_json.empty()) {
+            common_chat_tool_choice_parse_oaicompat(
+                job->tool_choice.empty() ? "auto" : job->tool_choice);
+        }
+    } catch (const std::exception &e) {
+        set_error(std::string("Invalid request: ") + e.what());
+        return -1;
+    }
+    job = submit_job(std::move(job));
+    if (!job) return -1;
+    std::lock_guard<std::mutex> lock(g_jobs_mutex);
+    g_jobs[job->id] = job;
+    return job->id;
+}
+
+// JSON array of the tool calls of a finished generation, "[]" when it made
+// none. Returns the length in bytes; [out] is filled only when that and the
+// terminating zero fit into [cap]. -1 for an unknown id.
+int plm_gen_tool_calls(int id, char *out, int cap) {
+    auto job = find_job(id);
+    if (!job) return -1;
+    std::lock_guard<std::mutex> lock(job->out_mutex);
+    const int length = (int)job->tool_calls.size();
+    if (out && cap > length) {
+        memcpy(out, job->tool_calls.c_str(), (size_t)length + 1);
+    }
+    return length;
+}
+
+// Tokens generated so far, including tool-call syntax. -1 for an unknown id.
+int plm_gen_tokens(int id) {
+    auto job = find_job(id);
+    return job ? job->n_tokens.load() : -1;
+}
+
 int plm_gen_state(int id) {
     auto job = find_job(id);
     return job ? job->state.load() : GEN_IDLE;
@@ -1308,6 +1584,22 @@ int plm_generate_state() {
 int plm_generate_tokens() {
     auto job = single_job();
     return job ? job->n_tokens.load() : 0;
+}
+
+int plm_prompt_eval_tokens() {
+    return g_ctx ? llama_perf_context(g_ctx).n_p_eval : 0;
+}
+
+double plm_prompt_eval_ms() {
+    return g_ctx ? llama_perf_context(g_ctx).t_p_eval_ms : 0.0;
+}
+
+int plm_decode_eval_tokens() {
+    return g_ctx ? llama_perf_context(g_ctx).n_eval : 0;
+}
+
+double plm_decode_eval_ms() {
+    return g_ctx ? llama_perf_context(g_ctx).t_eval_ms : 0.0;
 }
 
 // Drains one token piece into [out] (capacity [cap] bytes).

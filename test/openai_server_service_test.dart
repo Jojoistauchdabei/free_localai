@@ -24,7 +24,7 @@ void main() {
   });
   late OpenAiServerService server;
   late HttpClient client;
-  const port = 18765;
+  int port() => Uri.parse(server.localUrl!).port;
 
   setUp(() {
     server = OpenAiServerService();
@@ -43,7 +43,7 @@ void main() {
     String? body,
   }) async {
     final req = await client.openUrl(
-        method, Uri.parse('http://127.0.0.1:$port$path'));
+        method, Uri.parse('http://127.0.0.1:${port()}$path'));
     req.persistentConnection = false;
     headers.forEach(req.headers.set);
     if (body != null) req.write(body);
@@ -53,20 +53,20 @@ void main() {
   }
 
   test('binds to loopback only by default', () async {
-    await server.start(port: port);
-    expect(server.localUrl, 'http://127.0.0.1:$port');
+    await server.start(port: 0);
+    expect(server.localUrl, 'http://127.0.0.1:${port()}');
   });
 
   test('network mode refuses to start without an API key', () async {
     expect(
-      () => server.start(port: port, allowNetwork: true),
+      () => server.start(port: 0, allowNetwork: true),
       throwsArgumentError,
     );
     expect(server.isRunning, isFalse);
   });
 
   test('enforces the API key and applies key changes live', () async {
-    await server.start(port: port, apiKey: 'first');
+    await server.start(port: 0, apiKey: 'first');
 
     expect((await send('GET', '/v1/models')).statusCode, 401);
     expect(
@@ -86,19 +86,19 @@ void main() {
 
   test('LAN listener never becomes unauthenticated when clearing its key',
       () async {
-    await server.start(port: port, allowNetwork: true, apiKey: 'first');
+    await server.start(port: 0, allowNetwork: true, apiKey: 'first');
     server.updateApiKey(null);
     expect((await send('GET', '/v1/models')).statusCode, 401);
     server.updateApiKey('  ');
     expect((await send('GET', '/v1/models')).statusCode, 401);
     await server.stop();
-    await server.start(port: port); // loopback is allowed to be keyless
+    await server.start(port: 0); // loopback is allowed to be keyless
     final res = await send('GET', '/v1/unknown');
     expect(res.statusCode, 404);
   });
 
   test('malformed JSON and invalid API parameter types return 400', () async {
-    await server.start(port: port);
+    await server.start(port: 0);
     for (final body in ['{', '[]', '{"model":7}', '{"stream":"yes"}']) {
       final res = await send('POST', '/v1/chat/completions',
           headers: {'Content-Type': 'application/json'}, body: body);
@@ -107,8 +107,8 @@ void main() {
   });
 
   test('rejects oversized declared request bodies before reading them', () async {
-    await server.start(port: port);
-    final socket = await Socket.connect(InternetAddress.loopbackIPv4, port);
+    await server.start(port: 0);
+    final socket = await Socket.connect(InternetAddress.loopbackIPv4, port());
     try {
       socket.write('POST /v1/chat/completions HTTP/1.1\r\n'
           'Host: localhost\r\nContent-Type: application/json\r\n'
@@ -127,7 +127,7 @@ void main() {
   });
 
   test('rejects POST bodies that are not JSON', () async {
-    await server.start(port: port);
+    await server.start(port: 0);
     final res = await send('POST', '/v1/chat/completions',
         headers: {'Content-Type': 'text/plain'},
         body: jsonEncode({'messages': []}));
@@ -135,21 +135,21 @@ void main() {
   });
 
   test('only sends CORS headers when a key is required', () async {
-    await server.start(port: port);
+    await server.start(port: 0);
     var res = await send('GET', '/health');
     expect(res.headers.value('access-control-allow-origin'), isNull);
     await server.stop();
 
-    await server.start(port: port, apiKey: 'k');
+    await server.start(port: 0, apiKey: 'k');
     res = await send('GET', '/health');
     expect(res.headers.value('access-control-allow-origin'), '*');
   });
 
   test('serves the bundled web chat client at the root', () async {
-    await server.start(port: port);
+    await server.start(port: 0);
     for (final path in ['/', '/index.html', '/web']) {
       final req = await client
-          .openUrl('GET', Uri.parse('http://127.0.0.1:$port$path'));
+          .openUrl('GET', Uri.parse('http://127.0.0.1:${port()}$path'));
       final res = await req.close();
       final body = await res.transform(utf8.decoder).join();
       expect(res.statusCode, 200, reason: path);
@@ -160,9 +160,9 @@ void main() {
   });
 
   test('web client page stays public while the API keeps its key', () async {
-    await server.start(port: port, apiKey: 'k');
+    await server.start(port: 0, apiKey: 'k');
     final req =
-        await client.openUrl('GET', Uri.parse('http://127.0.0.1:$port/'));
+        await client.openUrl('GET', Uri.parse('http://127.0.0.1:${port()}/'));
     final res = await req.close();
     await res.drain<void>();
     expect(res.statusCode, 200, reason: 'the page is a client, not output');
@@ -183,14 +183,14 @@ void main() {
     setUp(() async {
       fake = FakeInference();
       Get.put<InferenceService>(fake);
-      await server.start(port: port);
+      await server.start(port: 0);
     });
 
     tearDown(Get.reset);
 
     Future<(int, String)> post(String path, Map<String, dynamic> body) async {
       final req = await client.openUrl(
-          'POST', Uri.parse('http://127.0.0.1:$port$path'));
+          'POST', Uri.parse('http://127.0.0.1:${port()}$path'));
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode(body));
       final res = await req.close();
@@ -512,7 +512,7 @@ void main() {
         () async {
       fake.tokensToEmit = 1000;
       final req = await client.openUrl(
-          'POST', Uri.parse('http://127.0.0.1:$port/v1/chat/completions'));
+          'POST', Uri.parse('http://127.0.0.1:${port()}/v1/chat/completions'));
       req.headers.contentType = ContentType.json;
       req.write(chatBody(stream: true));
       final res = await req.close();
@@ -535,6 +535,28 @@ void main() {
       final next = await send('POST', '/v1/chat/completions',
           headers: json, body: chatBody());
       expect(next.statusCode, 200, reason: 'server must not stay busy');
+    });
+
+    test('a plain JSON hangup stops the model and frees the server', () async {
+      fake.tokensToEmit = 1000;
+      final socket = await Socket.connect('127.0.0.1', port());
+      final body = chatBody();
+      socket.write('POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n'
+          'Content-Type: application/json\r\n'
+          'Content-Length: ${utf8.encode(body).length}\r\n\r\n$body');
+      await socket.flush();
+      await Future.delayed(const Duration(milliseconds: 200));
+      expect(fake.stops, 0);
+      socket.destroy();
+      for (var i = 0; i < 40 && fake.stops == 0; i++) {
+        await Future.delayed(const Duration(milliseconds: 50));
+      }
+      expect(fake.stops, 1);
+      await Future.delayed(const Duration(milliseconds: 100));
+      fake.tokensToEmit = 1;
+      final next = await send('POST', '/v1/chat/completions',
+          headers: json, body: chatBody());
+      expect(next.statusCode, 200);
     });
   });
 
@@ -563,7 +585,7 @@ void main() {
 
     Future<(int, String)> postChat(String body) async {
       final req = await client.openUrl(
-          'POST', Uri.parse('http://127.0.0.1:$port/v1/chat/completions'));
+          'POST', Uri.parse('http://127.0.0.1:${port()}/v1/chat/completions'));
       req.headers.contentType = ContentType.json;
       req.write(body);
       final res = await req.close();
@@ -573,7 +595,7 @@ void main() {
 
     Future<String> getBody(String path) async {
       final req =
-          await client.openUrl('GET', Uri.parse('http://127.0.0.1:$port$path'));
+          await client.openUrl('GET', Uri.parse('http://127.0.0.1:${port()}$path'));
       final res = await req.close();
       return res.transform(utf8.decoder).join();
     }
@@ -584,7 +606,7 @@ void main() {
       fake.isModelLoaded.value = false;
       Get.put<InferenceService>(fake);
       system = Get.put(SystemAiService());
-      await server.start(port: port);
+      await server.start(port: 0);
       // Let the fire-and-forget availability check finish.
       await Future.delayed(const Duration(milliseconds: 50));
     });
@@ -694,14 +716,14 @@ void main() {
         ),
       ]);
       Get.put<MeshClusterService>(mesh);
-      await server.start(port: port);
+      await server.start(port: 0);
     });
 
     tearDown(Get.reset);
 
     Future<Map> getJson(String path) async {
       final req =
-          await client.openUrl('GET', Uri.parse('http://127.0.0.1:$port$path'));
+          await client.openUrl('GET', Uri.parse('http://127.0.0.1:${port()}$path'));
       final res = await req.close();
       return jsonDecode(await res.transform(utf8.decoder).join()) as Map;
     }
@@ -714,7 +736,7 @@ void main() {
 
     test('mesh SSE emits final tail and honors stop sequences', () async {
       final req = await client.openUrl(
-          'POST', Uri.parse('http://127.0.0.1:$port/v1/chat/completions'));
+          'POST', Uri.parse('http://127.0.0.1:${port()}/v1/chat/completions'));
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode({
         'model': 'mesh:system:Gemini Nano',
@@ -774,14 +796,14 @@ void main() {
         ),
       ]);
       Get.put<MeshClusterService>(mesh);
-      await server.start(port: port);
+      await server.start(port: 0);
     });
 
     tearDown(Get.reset);
 
     Future<(int, String)> post(String path, Map<String, dynamic> body) async {
       final req = await client
-          .openUrl('POST', Uri.parse('http://127.0.0.1:$port$path'));
+          .openUrl('POST', Uri.parse('http://127.0.0.1:${port()}$path'));
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode(body));
       final res = await req.close();
@@ -790,7 +812,7 @@ void main() {
 
     test('does not advertise an image model as a chat model', () async {
       final req = await client.openUrl(
-          'GET', Uri.parse('http://127.0.0.1:$port/v1/models'));
+          'GET', Uri.parse('http://127.0.0.1:${port()}/v1/models'));
       final res = await req.close();
       final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
       final ids = [for (final m in body['data'] as List) (m as Map)['id']];

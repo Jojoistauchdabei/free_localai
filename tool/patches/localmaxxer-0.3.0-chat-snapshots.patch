@@ -1,0 +1,63 @@
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -2276,7 +2276,11 @@
+         params.effort = Effort::Off;
+     }
+     let base = if noted { plain_base(&engine, params.effort) } else { Vec::new() };
+-    let base_len = if ids.starts_with(&base) { base.len() } else { 0 };
++    // DeepSeek: keep a snapshot after the system prompt, so that a new or
++    // alternating chat with the same one does not read it again.
++    let base_len = if engine.deep.is_some() && messages.first().map(|m| m.role == "system").unwrap_or(false) {
++        engine.tok.special("<｜User｜>").and_then(|u| ids.iter().position(|t| *t == u)).filter(|n| *n >= 256).unwrap_or(0)
++    } else if ids.starts_with(&base) { base.len() } else { 0 };
+     if params.name && engine.deep.is_none() {
+         name_chat(&engine, &id, &messages, params.effort, None, base_len, stop_with(&cancel));
+     }
+--- a/src/deepseek/mod.rs
++++ b/src/deepseek/mod.rs
+@@ -34,6 +34,10 @@
+ const OPENING: &str = "opening.bin";
+ const STARTS: &str = "starts.bin";
+ const BASES: usize = 3;
++// Chats that take turns each keep their place, within this much RAM.
++const CHATS: usize = 8;
++const CHAT_RAM: usize = 2 << 30;
++const WORTH: usize = 1000;
+ const TAIL: usize = 12;
+ const MARK_AFTER: usize = 200;
+ const UNDO: usize = 240;
+@@ -187,6 +191,13 @@
+             v.back(v.pos - to);
+             return Ok(to);
+         }
++        // Another chat is about to take over. Keep the place of this one.
++        if v.pos >= to + WORTH && best.as_ref().map(|b| v.toks.len() >= b.toks.len() + WORTH || !v.toks.starts_with(&b.toks)).unwrap_or(true) {
++            if let Err(e) = self.mark(false) {
++                ipc::log("error", format!("DeepSeek: the chat was not kept: {e}"));
++            }
++        }
++        let v = &mut self.live;
+         if let Some(b) = best {
+             match v.load(&b) {
+                 Ok(()) => return Ok(v.pos),
+@@ -332,7 +343,19 @@
+             return Ok(());
+         }
+         let snap = Arc::new(self.live.save()?);
+-        let most = if base { BASES } else { 1 };
++        if !base {
++            // An older place in the same chat is only useful as one fallback.
++            let old: Vec<usize> = (0..self.marks.len()).filter(|&i| !self.marks[i].base && snap.toks.starts_with(&self.marks[i].snap.toks)).collect();
++            for &i in old.iter().rev().skip(1) {
++                self.marks.remove(i);
++            }
++            let mut held: usize = snap.data.len() + self.marks.iter().filter(|m| !m.base).map(|m| m.snap.data.len()).sum::<usize>();
++            while held > CHAT_RAM {
++                let Some(i) = self.marks.iter().position(|m| !m.base) else { break };
++                held -= self.marks.remove(i).snap.data.len();
++            }
++        }
++        let most = if base { BASES } else { CHATS };
+         while self.marks.iter().filter(|m| m.base == base).count() >= most {
+             let Some(i) = self.marks.iter().position(|m| m.base == base) else { break };
+             self.marks.remove(i);

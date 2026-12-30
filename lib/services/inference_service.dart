@@ -6,6 +6,8 @@ import 'device_info_service.dart';
 import 'app_log_service.dart';
 import 'cluster_service.dart';
 import 'generation_handle.dart';
+import 'local_tools.dart';
+import 'openai_tools.dart';
 import 'stop_sequence_filter.dart';
 
 // Conditionally import llama_flutter_android — only on Android
@@ -80,6 +82,7 @@ class InferenceService extends GetxService {
     String? modelRuntime,
     bool enableLiteRtVision = false,
     String? mmprojPath,
+    String? extraShardPath,
   }) async {
     if (!supportsLocalInference) {
       return 'ERROR: Local inference is not available on this platform. Use Cloud mode.';
@@ -179,6 +182,7 @@ class InferenceService extends GetxService {
         enableLiteRtVision: enableLiteRtVision,
         allowGgufGpu: allowGgufGpu && clusterWorkers == 0,
         mmprojPath: mmprojPath,
+        extraShardPath: extraShardPath,
       );
 
       if (!result.success) {
@@ -288,6 +292,103 @@ class InferenceService extends GetxService {
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     GenerationHandle? handle,
+  }) =>
+      _generate(
+        prompt: prompt,
+        systemPrompt: systemPrompt,
+        conversationHistory: conversationHistory,
+        source: source,
+        conversationId: conversationId,
+        imagePath: imagePath,
+        audioPath: audioPath,
+        maxTokens: maxTokens,
+        stopSequences: stopSequences,
+        onToken: onToken,
+        handle: handle,
+      );
+
+  /// Agent-mode generation with native tool calling: offers the strictly
+  /// validated local tools to the model, runs the dispatch/result loop in
+  /// the engine and returns the model's final text.
+  ///
+  /// Falls back to plain generation (no tools, honest text-only reply)
+  /// whenever the loaded model or platform can't do native tool calls —
+  /// tool-call syntax is never faked or surfaced as text.
+  Future<String> generateWithTools({
+    required String prompt,
+    String? systemPrompt,
+    List<Map<String, String>>? conversationHistory,
+    String source = 'agent',
+    int? maxTokens,
+    List<String> stopSequences = const [],
+    void Function(String token)? onToken,
+    GenerationHandle? handle,
+  }) =>
+      _generate(
+        prompt: prompt,
+        systemPrompt: systemPrompt,
+        conversationHistory: conversationHistory,
+        source: source,
+        maxTokens: maxTokens,
+        stopSequences: stopSequences,
+        onToken: onToken,
+        handle: handle,
+        tools: true,
+      );
+
+  /// One client-owned turn. The HTTP client supplies any tool results.
+  Future<ToolTurn> generateToolTurn(ToolRequest turn, int? maxTokens,
+      {GenerationHandle? handle}) async {
+    final engine = _engine;
+    if (engine == null || !isModelLoaded.value) {
+      throw const ToolsUnsupportedException();
+    }
+    final limit = _hive.getSetting<int>(AppConstants.keyMaxTokens,
+            defaultValue: AppConstants.defaultMaxTokens) ??
+        AppConstants.defaultMaxTokens;
+    final request = handle ?? GenerationHandle();
+    _requests.add(request);
+    isGenerating.value = true;
+    try {
+      final result = await _gate.run(request, () {
+        if (!identical(engine, _engine) || !isModelLoaded.value) {
+          throw StateError('The model was unloaded.');
+        }
+        generationSource.value = 'server';
+        return engine.generateToolTurn(
+            turn, maxTokens == null || maxTokens > limit ? limit : maxTokens,
+            handle: request);
+      });
+      if (result == null || request.isCancelled) {
+        throw StateError('Interrupted');
+      }
+      return result;
+    } finally {
+      _finished(request);
+    }
+  }
+
+  void _finished(GenerationHandle request) {
+    _requests.remove(request);
+    if (_requests.isEmpty) {
+      isGenerating.value = false;
+      generationSource.value = '';
+    }
+  }
+
+  Future<String> _generate({
+    required String prompt,
+    required String? systemPrompt,
+    required List<Map<String, String>>? conversationHistory,
+    required String source,
+    String? conversationId,
+    String? imagePath,
+    String? audioPath,
+    required int? maxTokens,
+    required List<String> stopSequences,
+    required void Function(String token)? onToken,
+    required GenerationHandle? handle,
+    bool tools = false,
   }) async {
     if (!supportsLocalInference || _engine == null || !isModelLoaded.value) {
       return 'ERROR: No model loaded. Go to Models tab to download and load one.';
@@ -316,6 +417,7 @@ class InferenceService extends GetxService {
           maxTokens: maxTokens,
           stopSequences: stopSequences,
           onToken: onToken,
+          tools: tools,
         );
         // Single-answer engines may still be winding down after a stop.
         if (gate.limit == 1 && gate.waiting > 0) await engine.settle();
@@ -323,11 +425,7 @@ class InferenceService extends GetxService {
       });
       return result ?? 'ERROR: Generation was stopped.';
     } finally {
-      _requests.remove(request);
-      if (_requests.isEmpty) {
-        isGenerating.value = false;
-        generationSource.value = '';
-      }
+      _finished(request);
     }
   }
 
@@ -344,6 +442,7 @@ class InferenceService extends GetxService {
     required int? maxTokens,
     required List<String> stopSequences,
     required void Function(String token)? onToken,
+    required bool tools,
   }) async {
     // Ends only this answer in the engine. A stop sequence uses it too: that
     // is a normal finish, so [request] must not count as cancelled then.
@@ -382,7 +481,48 @@ class InferenceService extends GetxService {
           ? (maxTokens < settingMaxTokens ? maxTokens : settingMaxTokens)
           : settingMaxTokens;
 
-      final result = await engine.generate(
+      void handleToken(String rawToken) {
+        if (request.isCancelled) return;
+        var token = rawToken;
+        if (stopFilter.isActive) {
+          token = stopFilter.add(rawToken);
+          if (stopFilter.stopped && !stopSequenceHit) {
+            stopSequenceHit = true;
+            run.cancel();
+          }
+          if (token.isEmpty) return;
+        }
+        request.countToken();
+        tokenCount.value = request.tokenCount;
+        tokensPerSecond.value = request.tokensPerSecond;
+        if (loadedModelRuntime.value == 'litert') {
+          tokenFlushBuffer.write(token);
+          tokenFlushTimer ??= Timer(const Duration(milliseconds: 60), () {
+            tokenFlushTimer = null;
+            flushTokenBuffer();
+          });
+        } else {
+          onToken?.call(token);
+        }
+      }
+
+      String? toolReply;
+      if (tools) {
+        try {
+          toolReply = await engine.generateWithTools(
+            prompt: prompt,
+            conversationHistory: conversationHistory,
+            systemPrompt: systemPrompt ?? AppConstants.systemPrompt,
+            maxTokens: effectiveMaxTokens,
+            temperature: temperature,
+            handle: run,
+            onToken: handleToken,
+          );
+        } on ToolsUnsupportedException {
+          // Nothing was generated yet: answer as plain text, no faking.
+        }
+      }
+      final result = toolReply ?? await engine.generate(
         prompt: prompt,
         conversationHistory: conversationHistory,
         systemPrompt: systemPrompt ?? AppConstants.systemPrompt,
@@ -393,30 +533,7 @@ class InferenceService extends GetxService {
         audioPath: audioPath,
         conversationKey: '$source:${conversationId ?? ''}',
         handle: run,
-        onToken: (rawToken) {
-          if (request.isCancelled) return;
-          var token = rawToken;
-          if (stopFilter.isActive) {
-            token = stopFilter.add(rawToken);
-            if (stopFilter.stopped && !stopSequenceHit) {
-              stopSequenceHit = true;
-              run.cancel();
-            }
-            if (token.isEmpty) return;
-          }
-          request.countToken();
-          tokenCount.value = request.tokenCount;
-          tokensPerSecond.value = request.tokensPerSecond;
-          if (loadedModelRuntime.value == 'litert') {
-            tokenFlushBuffer.write(token);
-            tokenFlushTimer ??= Timer(const Duration(milliseconds: 60), () {
-              tokenFlushTimer = null;
-              flushTokenBuffer();
-            });
-          } else {
-            onToken?.call(token);
-          }
-        },
+        onToken: handleToken,
       );
       tokenFlushTimer?.cancel();
       if (request.isCancelled) return result;
@@ -517,6 +634,7 @@ class InferenceService extends GetxService {
     required bool enableLiteRtVision,
     bool allowGgufGpu = false,
     String? mmprojPath,
+    String? extraShardPath,
   }) async {
     // Auto fast: if a LiteRT GPU load fails, retry this load on the CPU.
     // Nothing is remembered — the next load tries the GPU again.
@@ -533,6 +651,7 @@ class InferenceService extends GetxService {
         forceLiteRtCpu: true,
         clearLiteRtCache: true,
         enableLiteRtVision: enableLiteRtVision,
+        extraShardPath: extraShardPath,
         onProgress: (p) => modelLoadProgress.value = _normalizeProgress(p),
       );
     }
@@ -550,6 +669,7 @@ class InferenceService extends GetxService {
         enableLiteRtVision: enableLiteRtVision,
         allowGgufGpu: allowGgufGpu,
         mmprojPath: mmprojPath,
+        extraShardPath: extraShardPath,
         onProgress: (p) => modelLoadProgress.value = _normalizeProgress(p),
       );
       if (result.success || !fallbackToCpu) return result;

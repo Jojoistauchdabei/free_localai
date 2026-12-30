@@ -193,7 +193,9 @@ class ServerMonitor extends ChangeNotifier {
 class ServerRequest {
   ServerRequest._(this._monitor, this.id, this.endpoint, this.fromThisDevice)
       : receivedAt = DateTime.now(),
-        _received = _monitor._elapsed();
+        _received = _monitor._elapsed() {
+    _phaseStarted = _received;
+  }
 
   final ServerMonitor _monitor;
 
@@ -207,6 +209,10 @@ class ServerRequest {
 
   ServerRequestPhase _phase = ServerRequestPhase.receiving;
   ServerRequestPhase get phase => _phase;
+
+  /// What the request was doing when it ended; null while it is running.
+  ServerRequestPhase? get endedDuring => _endedDuring;
+  ServerRequestPhase? _endedDuring;
 
   ServerEngine? engine;
   String? model;
@@ -224,6 +230,7 @@ class ServerRequest {
   String? reason;
 
   final Duration _received;
+  late Duration _phaseStarted;
   Duration? _submitted;
   Duration? _engineStarted;
   Duration? _firstOutput;
@@ -247,6 +254,9 @@ class ServerRequest {
   // ── Measurements. null = not known, never an estimate. ──
 
   Duration get duration => (_ended ?? _monitor._elapsed()) - _received;
+
+  /// Time in the current phase, or in the last one before the request ended.
+  Duration get phaseTime => (_ended ?? _monitor._elapsed()) - _phaseStarted;
 
   /// Time spent waiting for the model to become free.
   Duration? get waitTime {
@@ -389,6 +399,7 @@ class ServerRequest {
 
   void _end(ServerRequestPhase phase, String event) {
     _ended = _monitor._elapsed();
+    _endedDuring = _phase;
     _phase = phase;
     _prompt?.seal();
     _output?.seal();
@@ -403,6 +414,7 @@ class ServerRequest {
 
   void _setPhase(ServerRequestPhase phase, String? event) {
     _phase = phase;
+    _phaseStarted = _monitor._elapsed();
     if (event != null) _monitor._event(event, this);
     _monitor._notify();
   }

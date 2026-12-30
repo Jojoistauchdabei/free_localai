@@ -38,8 +38,13 @@ void main() {
   void screenTest(String name, Future<void> Function(WidgetTester) body,
           {Size size = const Size(1280, 2400),
           double textScale = 1,
-          bool panelOnly = false}) =>
+          bool panelOnly = false,
+          Duration Function()? clock}) =>
       testWidgets(name, (tester) async {
+        if (clock != null) {
+          monitor = ServerMonitor(elapsed: clock);
+          addTearDown(monitor.dispose);
+        }
         tester.view.physicalSize = size;
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.reset);
@@ -120,6 +125,79 @@ void main() {
     await tester.pump();
     expect(inCard('chatcmpl-1', 'Completed'), findsOneWidget);
     expect(find.text('The last request was completed.'), findsOneWidget);
+  });
+
+  group('while there is no output', () {
+    var now = Duration.zero;
+    setUp(() => now = Duration.zero);
+
+    // The panel redraws running times twice a second.
+    Future<void> after(WidgetTester tester, Duration time) async {
+      now += time;
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    void expectNoGuesses() {
+      expect(find.textContaining('%'), findsNothing);
+      expect(find.textContaining(RegExp('remaining|left|ETA')), findsNothing);
+      expect(find.byType(ProgressIndicator), findsNothing);
+    }
+
+    screenTest('shows the phase and its time, then where it was cancelled',
+        (tester) async {
+      final r = start('chatcmpl-1');
+      await after(tester, const Duration(seconds: 3));
+      expect(find.text('Waiting for the model'), findsNWidgets(2));
+      expect(find.text('3.0 s so far'), findsOneWidget);
+
+      r.engineStarted();
+      await after(tester, const Duration(milliseconds: 114500));
+      expect(find.text('Processing prompt'), findsWidgets);
+      expect(find.text('1 min 54 s so far · progress not reported'),
+          findsOneWidget);
+      expect(find.text('Writing a reply'), findsNothing);
+      expectNoGuesses();
+
+      r.cancel('Client disconnected');
+      await after(tester, const Duration(minutes: 1));
+      expect(find.textContaining('so far'), findsNothing);
+      expect(inCard('chatcmpl-1', 'Cancelled'), findsOneWidget);
+      expect(
+          inCard('chatcmpl-1',
+              'Ended during prompt processing, before any reply text'),
+          findsOneWidget);
+      expect(inCard('chatcmpl-1', '1 min 57 s'), findsOneWidget,
+          reason: 'the time stops with the request');
+      expect(tester.binding.hasScheduledFrame, isFalse);
+    }, panelOnly: true, clock: () => now);
+
+    screenTest('the time disappears with the first output', (tester) async {
+      final r = start('chatcmpl-1')..engineStarted();
+      await after(tester, const Duration(seconds: 5));
+      expect(find.textContaining('5.0 s so far'), findsOneWidget);
+      r.output('x');
+      await tester.pump();
+      expect(find.text('Writing a reply'), findsOneWidget);
+      expect(find.textContaining('so far'), findsNothing);
+      r.cancel('Client disconnected');
+      await tester.pump();
+      expect(inCard('chatcmpl-1', 'Ended while writing the reply'),
+          findsOneWidget);
+    }, panelOnly: true, clock: () => now);
+
+    screenTest('does not claim prompt processing it cannot see',
+        (tester) async {
+      final r = start('chatcmpl-1', engine: ServerEngine.mesh);
+      await after(tester, const Duration(seconds: 5));
+      expect(find.text('Waiting for first output'), findsWidgets);
+      expect(find.text('Processing prompt'), findsNothing);
+      expect(find.text('5.0 s so far · progress not reported'), findsOneWidget);
+      expectNoGuesses();
+      r.cancel('Client disconnected');
+      await tester.pump();
+      expect(
+          inCard('chatcmpl-1', 'Ended before any reply text'), findsOneWidget);
+    }, panelOnly: true, clock: () => now);
   });
 
   screenTest('two parallel requests keep their own values and text',

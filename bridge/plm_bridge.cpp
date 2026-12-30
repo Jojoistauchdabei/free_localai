@@ -42,6 +42,7 @@
 #include "llama.h"
 #include "chat.h"
 #include "common.h"
+#include "fit.h"
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
 
@@ -491,21 +492,6 @@ static void background_load(std::string model_path,
     if (cache_experts) {
         params.tensor_buft_overrides = expert_overrides;
     }
-    llama_model *model = nullptr;
-    if (extra_shard_path.empty()) {
-        model = llama_model_load_from_file(model_path.c_str(), params);
-    } else {
-        params.load_mode = LLAMA_LOAD_MODE_MMAP;
-        params.lazy_mode = LLAMA_LAZY_MODE_ON;
-        const char *paths[] = {model_path.c_str(), extra_shard_path.c_str()};
-        model = llama_model_load_from_splits(paths, 2, params);
-    }
-    if (!model) {
-        set_load_error("Model load failed: could not read GGUF file");
-        g_load_state = 3;
-        return;
-    }
-
     auto cparams = llama_context_default_params();
     if (cache_experts) {
         cparams.moe_cache_size = 512ULL * 1024 * 1024;
@@ -546,6 +532,46 @@ static void background_load(std::string model_path,
     const int wanted = std::min(std::max(g_parallel.load(), 1), 16);
     cparams.n_seq_max = (uint32_t)wanted;
     cparams.kv_unified = true;
+
+    // A model that does not fit the free graphics memory would spill into
+    // shared memory, which is slow, or fail to load. Measure first and keep
+    // whole layers, or only the experts of MoE models, on the CPU instead.
+    std::vector<llama_model_tensor_buft_override> fit_overrides;
+    std::vector<float> fit_split;
+    if (n_gpu_layers == 0 && extra_shard_path.empty() && !local_gpus.empty() &&
+        cluster_devices.size() == local_gpus.size() + 1) {
+        const auto unfitted = params;
+        fit_overrides.resize(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
+        fit_split.assign(llama_max_devices(), 0.0f);
+        // Room for the desktop, which shares the card.
+        std::vector<size_t> margins(llama_max_devices(), 512ULL * 1024 * 1024);
+        params.n_gpu_layers = llama_model_default_params().n_gpu_layers;
+        params.tensor_split = nullptr;
+        auto status = COMMON_PARAMS_FIT_STATUS_ERROR;
+        try {
+            status = common_fit_params({model_path}, &params, &cparams,
+                                       fit_split.data(), fit_overrides.data(),
+                                       margins.data(), cparams.n_ctx, nullptr,
+                                       GGML_LOG_LEVEL_ERROR);
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[plm_bridge] fit failed: %s\n", e.what());
+        }
+        if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) params = unfitted;
+    }
+    llama_model *model = nullptr;
+    if (extra_shard_path.empty()) {
+        model = llama_model_load_from_file(model_path.c_str(), params);
+    } else {
+        params.load_mode = LLAMA_LOAD_MODE_MMAP;
+        params.lazy_mode = LLAMA_LAZY_MODE_ON;
+        const char *paths[] = {model_path.c_str(), extra_shard_path.c_str()};
+        model = llama_model_load_from_splits(paths, 2, params);
+    }
+    if (!model) {
+        set_load_error("Model load failed: could not read GGUF file");
+        g_load_state = 3;
+        return;
+    }
 
     llama_context *ctx = llama_init_from_model(model, cparams);
     if (!ctx && wanted > 1) {

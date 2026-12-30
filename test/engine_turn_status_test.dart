@@ -261,6 +261,20 @@ class _Inference extends GetxService implements InferenceService {
   @override
   final loadedModelName = 'local-model'.obs;
   @override
+  final generationSource = ''.obs;
+  @override
+  final isGenerating = false.obs;
+  @override
+  final isLoadingModel = false.obs;
+  @override
+  final loadingModelName = ''.obs;
+  @override
+  final modelLoadProgress = 0.0.obs;
+  @override
+  final contextTokensUsed = 0.obs;
+  @override
+  final contextTokensTotal = 0.obs;
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 

@@ -203,7 +203,7 @@ void main() {
       fake.isModelLoaded.value = false;
       Get.put<LocalImageService>(FakeImage());
       Future<Map> getJson(String path) async {
-        final req = await client.getUrl(Uri.parse('http://127.0.0.1:$port$path'));
+        final req = await client.getUrl(Uri.parse('http://127.0.0.1:${port()}$path'));
         final res = await req.close();
         return jsonDecode(await res.transform(utf8.decoder).join()) as Map;
       }

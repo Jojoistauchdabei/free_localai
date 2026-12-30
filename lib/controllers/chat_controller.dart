@@ -207,19 +207,23 @@ class ChatController extends GetxController {
 
   Future<void> _initSpeech() async {
     try {
-      sttAvailable.value = await _speech.initialize(
-        onError: (_) => isListening.value = false,
-        onStatus: (status) {
-          if (status == 'listening') {
-            isListening.value = true;
-          } else if (status == 'done' || status == 'notListening') {
-            isListening.value = false;
-          }
-        },
-      );
+      sttAvailable.value = await _speech.initialize();
     } catch (_) {
       sttAvailable.value = false;
     }
+  }
+
+  /// The recognizer is shared with the phone agent; the last one to listen
+  /// gets its events.
+  void _receiveSpeechEvents() {
+    _speech.errorListener = (_) => isListening.value = false;
+    _speech.statusListener = (status) {
+      if (status == 'listening') {
+        isListening.value = true;
+      } else if (status == 'done' || status == 'notListening') {
+        isListening.value = false;
+      }
+    };
   }
 
   Future<void> toggleListening() async {
@@ -241,6 +245,7 @@ class ChatController extends GetxController {
             tone: ToastTone.warning);
         return;
       }
+      _receiveSpeechEvents();
       await _speech.listen(
         onResult: (result) {
           if (isClosed || session != _speechSession) return;

@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
+import '../services/phone_agent/phone_agent_service.dart';
+import 'phone_agent_view.dart';
 import '../services/local_network_access.dart';
 import '../core/platform_caps.dart';
 import '../core/ui.dart';
@@ -188,6 +190,18 @@ class SettingsView extends GetView<SettingsController> {
                   onTap: () => Get.to(() => const ResourcesView()),
                 ),
             ]),
+            if (PhoneAgentService.isSupported) ...[
+              const SectionHeader('Phone agent'),
+              AppGroup(children: [
+                AppRow(
+                  icon: Icons.touch_app_outlined,
+                  title: 'Phone agent',
+                  subtitle: 'Let a model use apps for you',
+                  chevron: true,
+                  onTap: () => Get.to(() => const PhoneAgentView()),
+                ),
+              ]),
+            ],
             if (ShizukuService.isSupported) ...[
               const SectionHeader('Background & Shizuku'),
               _buildBackgroundGroup(context),

@@ -41,6 +41,7 @@ class MainActivity : FlutterActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var systemAiChannel: SystemAiChannel? = null
     private var shizukuChannel: ShizukuChannel? = null
+    private var phoneAgentChannel: PhoneAgentChannel? = null
     private var tarkhEngineChannel: TarkhEngineChannel? = null
     private val localNetworkRequestCode = 4209
 
@@ -93,6 +94,8 @@ class MainActivity : FlutterActivity() {
         systemAiChannel = SystemAiChannel(flutterEngine.dartExecutor.binaryMessenger)
         if (BuildConfig.DIRECT_APK) {
             shizukuChannel = ShizukuChannel(this, flutterEngine.dartExecutor.binaryMessenger)
+            phoneAgentChannel =
+                PhoneAgentChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         }
         tarkhEngineChannel =
             TarkhEngineChannel(this, flutterEngine.dartExecutor.binaryMessenger)
@@ -321,6 +324,8 @@ class MainActivity : FlutterActivity() {
         systemAiChannel = null
         shizukuChannel?.dispose()
         shizukuChannel = null
+        phoneAgentChannel?.dispose()
+        phoneAgentChannel = null
         multicastLock?.let { lock ->
             try {
                 if (lock.isHeld) lock.release()

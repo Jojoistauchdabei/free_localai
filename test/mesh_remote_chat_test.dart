@@ -39,6 +39,7 @@ class _Host extends InferenceService {
     String? imagePath,
     String? audioPath,
     int? maxTokens,
+    double? temperature,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     GenerationHandle? handle,

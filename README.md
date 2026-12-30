@@ -97,6 +97,12 @@ already ships.
 Select **System AI (built-in)** as the inference mode in Settings. Chat, the
 agent, the task planner and the runtime dashboard all use the same bridge.
 
+### Phone agent (Android)
+
+A model can use other apps for you: it reads the screen, taps, types and
+scrolls, and asks before sensitive steps. It works offline with the *Private
+Agent 1.5B* model. See [docs/PHONE_AGENT.md](docs/PHONE_AGENT.md).
+
 ### Cloud Inference
 
 `CloudService` normalizes four different API shapes into a single interface:

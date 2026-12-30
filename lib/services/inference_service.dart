@@ -304,6 +304,7 @@ class InferenceService extends GetxService {
     String? imagePath,
     String? audioPath,
     int? maxTokens,
+    double? temperature,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     GenerationHandle? handle,
@@ -317,6 +318,7 @@ class InferenceService extends GetxService {
         imagePath: imagePath,
         audioPath: audioPath,
         maxTokens: maxTokens,
+        temperature: temperature,
         stopSequences: stopSequences,
         onToken: onToken,
         handle: handle,
@@ -402,6 +404,7 @@ class InferenceService extends GetxService {
     required int? maxTokens,
     required List<String> stopSequences,
     required void Function(String token)? onToken,
+    double? temperature,
     required GenerationHandle? handle,
     bool tools = false,
   }) async {
@@ -429,6 +432,7 @@ class InferenceService extends GetxService {
           conversationId: conversationId,
           imagePath: imagePath,
           audioPath: audioPath,
+          temperature: temperature,
           maxTokens: maxTokens,
           stopSequences: stopSequences,
           onToken: onToken,
@@ -454,6 +458,7 @@ class InferenceService extends GetxService {
     required String? conversationId,
     required String? imagePath,
     required String? audioPath,
+    required double? temperature,
     required int? maxTokens,
     required List<String> stopSequences,
     required void Function(String token)? onToken,
@@ -481,7 +486,8 @@ class InferenceService extends GetxService {
     var stopSequenceHit = false;
 
     try {
-      final temperature = _hive.getSetting<double>(
+      final effectiveTemperature = temperature ??
+          _hive.getSetting<double>(
             AppConstants.keyTemperature,
             defaultValue: AppConstants.defaultTemperature,
           ) ??
@@ -529,7 +535,7 @@ class InferenceService extends GetxService {
             conversationHistory: conversationHistory,
             systemPrompt: systemPrompt ?? AppConstants.systemPrompt,
             maxTokens: effectiveMaxTokens,
-            temperature: temperature,
+            temperature: effectiveTemperature,
             handle: run,
             onToken: handleToken,
           );
@@ -543,7 +549,7 @@ class InferenceService extends GetxService {
         systemPrompt: systemPrompt ?? AppConstants.systemPrompt,
         modelName: loadedModelName.value,
         maxTokens: effectiveMaxTokens,
-        temperature: temperature,
+        temperature: effectiveTemperature,
         imagePath: imagePath,
         audioPath: audioPath,
         conversationKey: '$source:${conversationId ?? ''}',

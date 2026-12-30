@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_agent_label">PrivateLM phone agent</string>
+    <string name="phone_agent_description">Lets PrivateLM read the screen and tap, type and scroll for you while a task you started is running. The screen content goes to the model you selected: with a local model it stays on this phone, with a cloud model it is sent to that provider. Turn this off to end all phone control.</string>
+    <string name="phone_agent_question">Allow this step?</string>
+    <string name="phone_agent_allow">Allow</string>
+    <string name="phone_agent_deny">Deny</string>
+    <string name="phone_agent_pause">Pause</string>
+    <string name="phone_agent_resume">Resume</string>
+    <string name="phone_agent_stop">Stop</string>
+</resources>

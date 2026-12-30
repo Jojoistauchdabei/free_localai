@@ -36,6 +36,7 @@ import 'services/crash_reporting_service.dart';
 import 'services/lan_model_share_service.dart';
 import 'services/image_generation_notification_service.dart';
 import 'services/node_background_service.dart';
+import 'services/phone_agent/phone_agent_service.dart';
 import 'services/shizuku_service.dart';
 import 'services/workspace_service.dart';
 import 'services/runtimes/runtime_manager.dart';
@@ -184,6 +185,9 @@ void main() {
     final nodeBackground = Get.put(NodeBackgroundService());
     unawaited(shizuku.init());
     unawaited(nodeBackground.init());
+    if (PhoneAgentService.isSupported) {
+      Get.put(PhoneAgentService(), permanent: true);
+    }
     Get.put(ServerController(), permanent: true);
     Get.put(ModelController());
     Get.put(RuntimeManager.instance);

@@ -320,6 +320,16 @@ class AppConstants {
       'template': 'chatml',
     },
     {
+      'name': 'Private Agent 1.5B (Q4_K_M)',
+      'filename': 'private-agent-qwen2.5-1.5b-q4_k_m.gguf',
+      'url':
+          'https://github.com/orailnoor/private-agent-offline/releases/download/model-v1/private-agent-qwen2.5-1.5b-Q4_K_M.gguf',
+      'size': '986 MB',
+      'description':
+          'Trained to control Android apps with the phone agent. Not meant for chat',
+      'template': 'chatml',
+    },
+    {
       'name': 'LFM2.5 1.2B Instruct (Q4_K_M)',
       'filename': 'lfm2.5-1.2b-instruct-q4_k_m.gguf',
       'recommended': 'general',

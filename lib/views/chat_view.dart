@@ -27,6 +27,8 @@ import '../widgets/attachment_preview.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_drawer.dart';
 import '../widgets/computer_button.dart';
+import '../services/phone_agent/phone_agent_service.dart';
+import 'phone_agent_view.dart';
 import '../widgets/noca_button.dart';
 import '../widgets/home_empty_state.dart';
 import 'workspace_view.dart';
@@ -977,6 +979,8 @@ class ChatView extends GetView<ChatController> {
                     Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
                   if (Platform.isLinux)
                     ComputerButton(draft: controller.textController),
+                  if (PhoneAgentService.isSupported)
+                    PhoneAgentButton(draft: controller.textController),
                   if (Platform.isLinux || Platform.isMacOS)
                     NocaButton(draft: controller.textController),
                   // Attach button (image + file) — shown for cloud & local vision

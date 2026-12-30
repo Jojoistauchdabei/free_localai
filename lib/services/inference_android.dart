@@ -837,7 +837,7 @@ class InferenceEngine {
       messages: request.messages,
       tools: request.choice == 'none' ? null : request.tools,
       toolChoice: request.choice,
-      maxTokens: maxTokens, temperature: 0.0, topP: 1.0, topK: 40,
+      maxTokens: maxTokens, temperature: request.temperature, topP: 1.0, topK: 40,
       minP: 0.05, repeatPenalty: 1.1, repeatLastN: 64,
     );
     final answer = await _follow(generation,

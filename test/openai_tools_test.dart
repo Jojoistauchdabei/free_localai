@@ -317,6 +317,68 @@ void main() {
         (content: '', calls: [call('abc', 'custom', '{"items":["ok"]}')]);
     expect((await choice(request))['finish_reason'], 'tool_calls');
   });
+  test('simple limits as sent by OpenCode are accepted and enforced', () async {
+    JsonObject withSchema(JsonObject limit) => {
+          ...body,
+          'tools': [
+            {
+              'type': 'function',
+              'function': {
+                'name': 'grep',
+                'parameters': {
+                  'type': 'object',
+                  'properties': {'value': limit},
+                  'required': ['value'],
+                  'additionalProperties': false
+                }
+              }
+            }
+          ]
+        };
+    for (final (schema, good, bad) in <(JsonObject, String, String)>[
+      ({'type': 'string', 'minLength': 1}, '"a"', '""'),
+      ({'type': 'string', 'maxLength': 1}, '"😀"', '"ab"'),
+      ({'type': 'integer', 'minimum': 0}, '0', '-1'),
+      ({'type': 'number', 'maximum': 1.5}, '1.5', '1.6'),
+      ({'type': 'integer', 'exclusiveMinimum': 0}, '1', '0'),
+      ({'type': 'integer', 'exclusiveMaximum': 5}, '4', '5'),
+      (
+        {
+          'type': 'array',
+          'items': {'type': 'integer'},
+          'minItems': 1,
+          'maxItems': 2
+        },
+        '[1]',
+        '[1,2,3]'
+      ),
+    ]) {
+      final request = withSchema(schema);
+      backend.reply =
+          (content: '', calls: [call('ok', 'grep', '{"value":$good}')]);
+      expect((await choice(request))['finish_reason'], 'tool_calls',
+          reason: '$schema');
+      backend.reply =
+          (content: '', calls: [call('no', 'grep', '{"value":$bad}')]);
+      await post(request, 503);
+    }
+    for (final schema in <JsonObject>[
+      {'type': 'string', 'minimum': 0},
+      {'type': 'integer', 'minimum': '0'},
+      {'type': 'string', 'minLength': -1},
+      {'type': 'string', 'pattern': 'a'},
+    ]) {
+      await post(withSchema(schema), 400);
+    }
+  });
+  test('the temperature of the client is used, 0 without one', () async {
+    expect(ToolRequest(body).temperature, 0);
+    expect(ToolRequest({...body, 'temperature': 1}).temperature, 1);
+    expect(ToolRequest({...body, 'temperature': 0.6}).temperature, 0.6);
+    for (final bad in [-1, 2.1, 'hot']) {
+      await post({...body, 'temperature': bad}, 400);
+    }
+  });
   test('disconnect cancels own turn and releases lease', () async {
     backend.wait = Completer();
     final res = await send({...body, 'stream': true});

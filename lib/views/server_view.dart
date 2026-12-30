@@ -11,6 +11,8 @@ import '../controllers/model_controller.dart';
 import '../core/ui.dart';
 import '../core/haptics.dart';
 import '../widgets/server_monitor_panel.dart';
+import '../services/engine_turn_status.dart';
+import '../widgets/engine_turn_panel.dart';
 
 class ServerView extends GetView<ServerController> {
   const ServerView({super.key});
@@ -47,6 +49,7 @@ class ServerView extends GetView<ServerController> {
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
           children: [
             _StatusHero(controller: controller),
+            EngineTurnPanel(status: EngineTurnStatus.current),
 
             if (error != null) ...[
               const SizedBox(height: 12),

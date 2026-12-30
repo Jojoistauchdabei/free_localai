@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'engine_turn_status.dart';
 import 'cluster_service.dart' show LocalGpuDevice;
 
 /// Where the engine may run, taken from the hardware selection. The engine
@@ -104,7 +105,12 @@ class LocalMaxxerEngine {
   /// The latest turn. After a stop it still runs until the engine confirms.
   Future<void> _turn = Future.value();
 
-  LocalMaxxerEngine.fromProcess(this._process, this.model, this.context) {
+  /// Display only; nothing here depends on it.
+  final EngineTurnStatus _status;
+
+  LocalMaxxerEngine.fromProcess(this._process, this.model, this.context,
+      {EngineTurnStatus? status})
+      : _status = status ?? EngineTurnStatus.current {
     _events = StreamIterator(frames(_process.stdout));
     unawaited(_process.stderr.drain<void>());
     unawaited(_process.exitCode.then((_) => _exited = true));
@@ -305,6 +311,7 @@ class LocalMaxxerEngine {
     var emitted = '';
     _phase = 'waiting for engine or tokenization';
     String? budgetError;
+    if (type == 'generate') _status.begin();
     final elapsed = Stopwatch()..start();
     try {
       await _send({
@@ -338,6 +345,7 @@ class LocalMaxxerEngine {
           final cached = e['prefilled_tokens'] as int;
           final output = fields['max_tokens'] as int;
           _phase = 'prefill $cached/$prompt';
+          _status.progress(cached, prompt);
           print(
               '[LocalMaxxer] prompt=$prompt reused=$cached outputLimit=$output '
               'startMs=${elapsed.elapsedMilliseconds}');
@@ -350,8 +358,12 @@ class LocalMaxxerEngine {
         }
         if (e['type'] == 'gen_progress') {
           _phase = 'prefill ${e['read']}/${e['total']}';
+          _status.progress(e['read'], e['total']);
         }
-        if (e['type'] == 'tokens') _phase = 'decoding';
+        if (e['type'] == 'tokens') {
+          _phase = 'decoding';
+          _status.answering();
+        }
         if (!_stopping && e['type'] == 'tokens' && e['think'] != true) {
           // Turbo revises itself: "redo" replaces everything written so far.
           if (e['redo'] == true) text.clear();
@@ -366,6 +378,7 @@ class LocalMaxxerEngine {
         }
         if (e['type'] == 'done') {
           if (budgetError != null) throw StateError(budgetError);
+          _status.end(stopped: _stopping);
           if (e['stats']?['context_full'] == true) {
             throw StateError(
                 'LocalMaxxer context full. Reduce prompt or max_tokens.');
@@ -379,6 +392,7 @@ class LocalMaxxerEngine {
       throw StateError('LocalMaxxer exited unexpectedly');
     } finally {
       _active = null;
+      if (type == 'generate') _status.end();
     }
   }
 
@@ -432,6 +446,7 @@ class LocalMaxxerEngine {
     _stops++; // Also reaches turns that still wait in generate().
     if (_closed || _active == null) return;
     _stopping = true;
+    _status.stopping();
     await _send({'type': 'cancel', 'id': _active});
   }
 

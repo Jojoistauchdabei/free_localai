@@ -138,6 +138,20 @@ class OpenAiServerService {
     }
   }
 
+  static const _attemptHeader = 'x-privatelm-attempt';
+  final _attempts = <String>{};
+
+  /// Browsers silently send a POST again when a reused connection dies before
+  /// the first response byte. The web client names every deliberate attempt, so
+  /// such a copy is refused instead of starting a second generation.
+  bool _firstArrival(HttpRequest request) {
+    final id = request.headers.value(_attemptHeader);
+    if (id == null || id.isEmpty || id.length > 64) return true;
+    if (!_attempts.add(id)) return false;
+    if (_attempts.length > 256) _attempts.remove(_attempts.first);
+    return true;
+  }
+
   int _activeRequests = 0;
 
   /// Requests that are still being answered. [stop] would cut them off.
@@ -195,6 +209,11 @@ class OpenAiServerService {
       }
       if (request.method == 'POST' && path == '/v1/chat/completions') {
         _track(request, 'chatcmpl');
+        if (!_firstArrival(request)) {
+          await _json(request, {'error': 'This attempt was already received'},
+              status: HttpStatus.conflict);
+          return;
+        }
         await _handleChatCompletions(request);
         return;
       }

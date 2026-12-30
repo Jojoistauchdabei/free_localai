@@ -499,6 +499,21 @@ void main() {
       expect(res.statusCode, 429);
     });
 
+    test('runs a repeated web client attempt only once', () async {
+      Future<int> post(String? id) async => (await send(
+              'POST', '/v1/chat/completions',
+              headers: {...json, if (id != null) 'X-PrivateLM-Attempt': id},
+              body: chatBody()))
+          .statusCode;
+      expect(await post('a'), 200);
+      fake.lastSystemPrompt = null;
+      expect(await post('a'), HttpStatus.conflict);
+      expect(fake.lastSystemPrompt, isNull, reason: 'the model was not asked');
+      expect(await post('b'), 200, reason: 'a deliberate retry has a new id');
+      expect(await post(null), 200);
+      expect(await post(null), 200, reason: 'other clients are unaffected');
+    });
+
     test('reports 503 when the generation is interrupted', () async {
       fake.tokensToEmit = 50;
       final pending = send('POST', '/v1/chat/completions',

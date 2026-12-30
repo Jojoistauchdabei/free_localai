@@ -60,7 +60,8 @@ class SyntheticInference extends InferenceService {
       {String? modelName,
       String? modelRuntime,
       bool enableLiteRtVision = false,
-      String? mmprojPath}) async {
+      String? mmprojPath,
+      String? extraShardPath}) async {
     isLoadingModel.value = true;
     loadingModelName.value = modelName ?? 'synthetic-7b.gguf';
     for (var i = 0; i <= 20; i++) {

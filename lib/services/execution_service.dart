@@ -6,6 +6,10 @@ import '../core/constants.dart';
 class ExecutionService extends GetxService {
   Future<String> Function(String command)? _commandRunner;
 
+  static ExecutionService ensure() => Get.isRegistered<ExecutionService>()
+      ? Get.find<ExecutionService>()
+      : Get.put(ExecutionService());
+
   /// Registers the executor used for CMD: steps — e.g. the unkernel shell
   /// that turns the agent's command into a real terminal session.
   void setCommandRunner(Future<String> Function(String command)? runner) {
@@ -70,7 +74,8 @@ class ExecutionService extends GetxService {
     if (trimmed.isEmpty) return null;
 
     final firstLine = trimmed.split('\n').first.trim();
-    final match = RegExp(r'^WEB:\s*(\S+)(?:\s+([\s\S]*))?$').firstMatch(firstLine);
+    final match =
+        RegExp(r'^WEB:\s*(\S+)(?:\s+([\s\S]*))?$').firstMatch(firstLine);
     if (match == null) return null;
 
     final action = match.group(1)!.toLowerCase();

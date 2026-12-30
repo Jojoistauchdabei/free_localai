@@ -149,6 +149,35 @@ code against. Because the server is OpenAI-compatible, the official OpenAI SDKs
 and any OpenAI-compatible client work as well. See
 [`sdk/privatelm_sdk/README.md`](./sdk/privatelm_sdk/README.md) for details.
 
+### Linux server CLI
+
+The Linux bundle includes the standalone Flint text server and its native bridge.
+From the unpacked bundle, run `./flint_server check --model /path/to/model.gguf`,
+then `./flint_server serve --model /path/to/model.gguf`. Check readiness from a
+second terminal with `./flint_server status`. The default address is
+`127.0.0.1:8081`. See [server configuration and LAN access](docs/flint-resources.md).
+
+### Local image generation API
+
+See [image model setup](docs/IMAGE_MODELS.md) for backend requirements.
+
+Load an image model in PrivateLM and start the app's built-in server.
+`GET /v1/models` identifies the loaded image model with
+`type: image_generation`. The `image_generation` capability is separate from
+vision input. This endpoint runs locally and does not forward prompts to peers.
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A lake at sunrise","size":"512x512"}' \
+  | jq -r '.data[0].b64_json' | base64 --decode > lake.png
+```
+
+Add `-H "Authorization: Bearer $PRIVATELM_API_KEY"` when authentication is
+enabled. Omit `model` to use the loaded model. Only one image per request is
+supported. Omit `size` to use app settings or select a square side of 256,
+320, 384, 448 or 512 pixels (iOS accepts 512). A busy server returns HTTP 429.
+
 ---
 
 ## Tarkh engine (shared local models)

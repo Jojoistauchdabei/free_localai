@@ -86,6 +86,67 @@ removes the install, broad storage, boot, battery exemption and Shizuku
 entries. The check reads the last merged release manifest, checks 16 KiB
 library alignment and, with `--production`, rejects the debug certificate.
 
-Still open before a store submission: `targetSdk` is a preview SDK, iOS allows
-unrestricted HTTP (reported by `--production`), and there is no published
-privacy policy or report form. Nothing here uploads to a store.
+Builds use Android SDK 37.0. Still open before a store submission: iOS
+unrestricted HTTP is rejected by `--production` if enabled, and there is no
+published privacy policy or report form. Nothing here uploads to a store.
+
+Set repository variables or local environment variables `PRIVACY_URL` and
+`REPORT_URL` to public HTTPS pages. The first is a published privacy policy.
+The second must be a working private form for the developer to receive and
+review reports. Keep form navigation on the same origin. The app opens it
+without adding message text, identifiers or attachments. If either URL is
+missing, its entry is hidden. Test builds may omit these values.
+
+Run the following in a clean release checkout with the upload key configured.
+Use the same environment for the checks and the builds.
+
+```bash
+set -e
+python3 tool/check_store.py --production
+flutter test
+flutter build appbundle --release --dart-define=PRIVATELM_STORE=true \
+  --dart-define="PRIVACY_URL=$PRIVACY_URL" --dart-define="REPORT_URL=$REPORT_URL"
+python3 tool/check_store.py --android --production
+```
+
+The check reads the merged Android release manifest, checks ELF segment
+alignment and rejects the Android debug certificate in production mode.
+Verify the upload certificate fingerprint in Play Console. Check the actual
+per-device download size, foreground service declarations (dataSync and
+specialUse), Data safety answers, ratings, model licenses and AI content
+safeguards. Confirm report delivery with a synthetic report before submission.
+
+On macOS, build the native iOS dependencies as in the release workflow.
+Run `xcrun swift tool/prepare_ios_icons.swift` in the disposable build checkout
+to package the app icons on white. Use a provisioned Runner target and the
+correct Apple team. Inspect the combined privacy report including SDKs.
+
+```bash
+flutter build ipa --release \
+  --dart-define="PRIVACY_URL=$PRIVACY_URL" --dart-define="REPORT_URL=$REPORT_URL"
+```
+
+Validate the signed archive in Xcode. Review App Privacy, encryption export
+questions and review instructions. The unsigned IPA from GitHub is a test
+artifact. Verify a fresh install and an upgrade on real devices, including
+offline startup, model download and cancellation, local chat, cloud consent
+and revocation, declined permissions, iPad sharing, and LAN sharing on/off.
+Check custom HTTP servers against iOS transport restrictions. Verify that
+the optional integrations, generated code and agent capabilities match the
+submitted app description and store policies.
+
+### Direct Android OTA updates
+
+For a stable release, set the app version (for example `1.0.20+20`) before
+tagging `v1.0.20`. Increment both the visible version and the Android build
+number. The release workflow checks that the tag matches the visible version
+and passes the publishing repository as `PRIVATELM_UPDATE_REPO` to the direct APK.
+Keep the application ID and signing key consistent across upgrades.
+
+The direct APK checks the latest stable GitHub release. Keep the universal
+`app-release.apk` asset available with its GitHub SHA-256 digest and byte size.
+A missing or invalid digest must prevent installation. Android prompts the
+user to approve installation and enforces signing continuity. Store builds
+use their store update channel. For release acceptance, upgrade a device
+from the previous signed APK, check retained settings and verify the prompt
+does not recur after restarting the new version.

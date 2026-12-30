@@ -101,4 +101,33 @@ void main() {
       expect(broken.copyWith(selected: false).memoryCheckSpeedGbps, 0);
     });
   });
+
+  group('resolveGpuSelection', () {
+    const amd = 'AMD Radeon RX 5700 XT';
+    const nvidia = 'Quadro P2000';
+
+    test('uses all GPUs until the user chooses', () {
+      expect(resolveGpuSelection([amd, nvidia], null, null), {0, 1});
+    });
+
+    test('keeps a selection saved without names', () {
+      expect(resolveGpuSelection([amd, nvidia], [1], null), {1});
+    });
+
+    test('-1 means no GPU', () {
+      expect(resolveGpuSelection([amd, nvidia], [-1], [amd, nvidia]), isEmpty);
+    });
+
+    test('follows the card when the order changes', () {
+      expect(resolveGpuSelection([nvidia, amd], [1], [amd, nvidia]), {0});
+    });
+
+    test('never falls back to the reserved card', () {
+      expect(resolveGpuSelection([amd], [1], [amd, nvidia]), isEmpty);
+    });
+
+    test('tells identical cards apart by position', () {
+      expect(resolveGpuSelection([amd, amd], [1], [amd, amd]), {1});
+    });
+  });
 }

@@ -16,7 +16,6 @@ import '../services/cluster_service.dart';
 import '../services/inference_service.dart';
 import '../services/mesh_service.dart';
 import '../services/resources/metrics_collector.dart';
-import '../services/shared_storage_service.dart';
 
 class ResourcesView extends StatefulWidget {
   const ResourcesView({super.key});
@@ -140,9 +139,6 @@ class _ResourcesViewState extends State<ResourcesView> {
         IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: _reload),
       ]),
       body: Obx(() {
-        final shared = Get.isRegistered<SharedStorageService>()
-            ? Get.find<SharedStorageService>()
-            : null;
         return ListView(
           padding: kPagePadding,
           children: [
@@ -162,12 +158,6 @@ class _ResourcesViewState extends State<ResourcesView> {
             const SectionHeader('Resource locks'),
             _locksCard(t),
             const SizedBox(height: 16),
-            // ── shared storage ────────────────────────────────────────
-            if (shared != null) ...[
-              const SectionHeader('Shared storage'),
-              _storageCard(t, shared),
-              const SizedBox(height: 16),
-            ],
             // ── per device ────────────────────────────────────────────
             const SectionHeader('Per device'),
             for (final n in _nodes) ...[
@@ -242,21 +232,6 @@ class _ResourcesViewState extends State<ResourcesView> {
             Text(l.kind.name, style: TextStyle(color: t.muted, fontSize: 12)),
           ]),
         ),
-    ]));
-  }
-
-  Widget _storageCard(AppTokens t, SharedStorageService shared) {
-    return _card(t, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      if (shared.shares.isEmpty)
-        Text('No shared folders', style: TextStyle(color: t.muted))
-      else
-        for (final e in shared.shares.entries)
-          Text('📁 ${e.key} → ${e.value}', style: TextStyle(color: t.text)),
-      const SizedBox(height: 4),
-      Text(
-        'Port ${SharedStorageService.storagePort} · range requests, content hashes, multiple sources · NAS via SMB/NFS mount',
-        style: TextStyle(color: t.muted, fontSize: 12),
-      ),
     ]));
   }
 

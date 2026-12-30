@@ -5,6 +5,7 @@ import '../core/constants.dart';
 import 'device_info_service.dart';
 import 'app_log_service.dart';
 import 'cluster_service.dart';
+import 'generation_handle.dart';
 import 'stop_sequence_filter.dart';
 
 // Conditionally import llama_flutter_android — only on Android
@@ -31,14 +32,22 @@ class InferenceService extends GetxService {
   final contextTokensTotal = 0.obs;
   final modelLoadProgress = 0.0.obs;
   final generationSource = ''.obs;
-  final streamingText = ''.obs;
   final gpuName = ''.obs;
   final gpuLayersUsed = 0.obs;
-  int _generationId = 0;
 
-  /// Incremented whenever a generation is stopped early (by the user, a
-  /// newer generation, or a disconnecting server client). Callers compare it
-  /// before/after generate() to detect that their result was cut short.
+  /// Chats beyond what the engine can answer at once wait here in order.
+  GenerationGate _gate = GenerationGate();
+  final _requests = <GenerationHandle>{};
+
+  /// How many answers the loaded engine generates at the same time.
+  int get maxParallel => _gate.limit;
+
+  /// Answers running or waiting right now.
+  int get pendingRequests => _requests.length;
+
+  /// Incremented when every generation is stopped at once (model unload).
+  /// A single answer is stopped through its own [GenerationHandle]. Callers
+  /// compare it before/after generate() to detect a cut short result.
   int get stopCount => _stopCount;
   int _stopCount = 0;
   final isGpuAccelerated = false.obs;
@@ -191,6 +200,7 @@ class InferenceService extends GetxService {
         return result.message;
       }
 
+      _gate = GenerationGate(_engine!.maxParallel);
       isModelLoaded.value = result.success;
       isLoadingModel.value = false;
       loadingModelName.value = '';
@@ -242,8 +252,9 @@ class InferenceService extends GetxService {
     if (Get.isRegistered<ClusterService>()) {
       Get.find<ClusterService>().clearSplit();
     }
+    // Also ends requests that still wait for the old model.
+    if (engine != null || _requests.isNotEmpty) await stopGeneration();
     if (engine != null) {
-      await stopGeneration();
       await engine.dispose();
     }
     isModelLoaded.value = false;
@@ -260,46 +271,88 @@ class InferenceService extends GetxService {
     _sessionNativeRuntime = '';
   }
 
+  /// Generates one answer. Several calls may overlap: engines that support
+  /// it answer them in parallel, the others take them one after another.
+  ///
+  /// [conversationId] keeps engines with native conversation state (LiteRT)
+  /// from continuing another chat. Cancel [handle] to stop just this answer.
   Future<String> generate({
     required String prompt,
     String? systemPrompt,
     List<Map<String, String>>? conversationHistory,
     String source = 'chat',
+    String? conversationId,
     String? imagePath,
     String? audioPath,
     int? maxTokens,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
+    GenerationHandle? handle,
   }) async {
     if (!supportsLocalInference || _engine == null || !isModelLoaded.value) {
       return 'ERROR: No model loaded. Go to Models tab to download and load one.';
     }
 
-    if (isGenerating.value) {
-      // Wait for previous generation
-      for (int i = 0; i < 10; i++) {
-        await Future.delayed(const Duration(milliseconds: 500));
-        if (!isGenerating.value) break;
-      }
-      if (isGenerating.value) {
-        await stopGeneration();
-        await Future.delayed(const Duration(milliseconds: 300));
+    final request = handle ?? GenerationHandle();
+    final engine = _engine!;
+    final gate = _gate;
+    _requests.add(request);
+    isGenerating.value = true;
+    try {
+      final result = await gate.run(request, () async {
+        if (!identical(engine, _engine) || !isModelLoaded.value) {
+          return 'ERROR: The model was unloaded.';
+        }
+        final text = await _generateNow(
+          engine: engine,
+          request: request,
+          prompt: prompt,
+          systemPrompt: systemPrompt,
+          conversationHistory: conversationHistory,
+          source: source,
+          conversationId: conversationId,
+          imagePath: imagePath,
+          audioPath: audioPath,
+          maxTokens: maxTokens,
+          stopSequences: stopSequences,
+          onToken: onToken,
+        );
+        // Single-answer engines may still be winding down after a stop.
+        if (gate.limit == 1 && gate.waiting > 0) await engine.settle();
+        return text;
+      });
+      return result ?? 'ERROR: Generation was stopped.';
+    } finally {
+      _requests.remove(request);
+      if (_requests.isEmpty) {
+        isGenerating.value = false;
+        generationSource.value = '';
       }
     }
+  }
 
-    // Identifies this generation so a stopped one that finishes late can't
-    // reset the state of the generation that replaced it.
-    final generationId = ++_generationId;
-    bool isCurrent() => generationId == _generationId;
-
-    isGenerating.value = true;
+  Future<String> _generateNow({
+    required platform.InferenceEngine engine,
+    required GenerationHandle request,
+    required String prompt,
+    required String? systemPrompt,
+    required List<Map<String, String>>? conversationHistory,
+    required String source,
+    required String? conversationId,
+    required String? imagePath,
+    required String? audioPath,
+    required int? maxTokens,
+    required List<String> stopSequences,
+    required void Function(String token)? onToken,
+  }) async {
+    // Ends only this answer in the engine. A stop sequence uses it too: that
+    // is a normal finish, so [request] must not count as cancelled then.
+    final run = GenerationHandle();
+    final unregister = request.onCancel(run.cancel);
     tokenCount.value = 0;
     tokensPerSecond.value = 0.0;
     generationSource.value = source;
-    streamingText.value = '';
 
-    final startTime = DateTime.now();
-    DateTime? firstVisibleTokenAt;
     Timer? tokenFlushTimer;
     final tokenFlushBuffer = StringBuffer();
 
@@ -329,7 +382,7 @@ class InferenceService extends GetxService {
           ? (maxTokens < settingMaxTokens ? maxTokens : settingMaxTokens)
           : settingMaxTokens;
 
-      final result = await _engine!.generate(
+      final result = await engine.generate(
         prompt: prompt,
         conversationHistory: conversationHistory,
         systemPrompt: systemPrompt ?? AppConstants.systemPrompt,
@@ -338,30 +391,22 @@ class InferenceService extends GetxService {
         temperature: temperature,
         imagePath: imagePath,
         audioPath: audioPath,
-        source: source,
+        conversationKey: '$source:${conversationId ?? ''}',
+        handle: run,
         onToken: (rawToken) {
-          if (!isCurrent()) return;
+          if (request.isCancelled) return;
           var token = rawToken;
           if (stopFilter.isActive) {
             token = stopFilter.add(rawToken);
             if (stopFilter.stopped && !stopSequenceHit) {
               stopSequenceHit = true;
-              // Halt the engine directly: this is a normal finish, not a
-              // user/server interruption, so stopCount must not change.
-              unawaited(
-                  _engine?.stop().catchError((_) {}) ?? Future<void>.value());
+              run.cancel();
             }
             if (token.isEmpty) return;
           }
-          firstVisibleTokenAt ??= DateTime.now();
-          tokenCount.value++;
-          streamingText.value += token;
-          final speedStart = firstVisibleTokenAt ?? startTime;
-          final elapsedSeconds =
-              DateTime.now().difference(speedStart).inMilliseconds / 1000.0;
-          if (elapsedSeconds > 0) {
-            tokensPerSecond.value = tokenCount.value / elapsedSeconds;
-          }
+          request.countToken();
+          tokenCount.value = request.tokenCount;
+          tokensPerSecond.value = request.tokensPerSecond;
           if (loadedModelRuntime.value == 'litert') {
             tokenFlushBuffer.write(token);
             tokenFlushTimer ??= Timer(const Duration(milliseconds: 60), () {
@@ -374,11 +419,10 @@ class InferenceService extends GetxService {
         },
       );
       tokenFlushTimer?.cancel();
-      if (!isCurrent()) return result;
+      if (request.isCancelled) return result;
       if (stopFilter.isActive) {
         final tail = stopFilter.flush();
         if (tail.isNotEmpty) {
-          streamingText.value += tail;
           tokenFlushBuffer.write(tail);
         }
       }
@@ -386,15 +430,10 @@ class InferenceService extends GetxService {
       final finalText = stopSequenceHit ? stopFilter.text : result;
 
       await refreshContextInfo();
-      if (isCurrent()) {
-        isGenerating.value = false;
-        generationSource.value = '';
-      }
-
       // Detect Tensor SoC + Gemma Q4_K_M corruption: model outputs only
       // special tokens and terminates immediately with empty result.
       if (result.trim().isEmpty &&
-          tokenCount.value < 5 &&
+          request.tokenCount < 5 &&
           loadedModelName.value.toLowerCase().contains('gemma')) {
         final isTensor = _getIsTensorSoC();
         if (isTensor) {
@@ -410,34 +449,24 @@ class InferenceService extends GetxService {
       return finalText;
     } catch (e) {
       tokenFlushTimer?.cancel();
-      if (isCurrent()) {
-        isGenerating.value = false;
-        generationSource.value = '';
-        streamingText.value = '';
-        flushTokenBuffer();
-      }
+      if (!request.isCancelled) flushTokenBuffer();
       Get.find<AppLogService>().error('Local generation failed', details: e);
       return 'ERROR: $e';
+    } finally {
+      unregister();
     }
   }
 
+  /// Stops every running and waiting answer. To stop one, cancel its handle.
   Future<void> stopGeneration() async {
-    _generationId++;
     _stopCount++;
-    isGenerating.value = false;
     tokenCount.value = 0;
-    generationSource.value = '';
-    streamingText.value = '';
-    final engine = _engine;
-    if (engine != null) {
-      unawaited(engine.stop().timeout(const Duration(seconds: 1)).catchError(
-            (_) {},
-          ));
+    for (final request in List.of(_requests)) {
+      request.cancel();
     }
   }
 
-  /// Reset the native conversation context. Call this whenever the user
-  /// switches to a different chat session so old context doesn't leak.
+  /// Drops cached conversation state of finished chats.
   Future<void> resetConversation() async {
     final engine = _engine;
     if (engine != null) {

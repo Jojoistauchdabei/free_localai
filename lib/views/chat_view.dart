@@ -17,6 +17,7 @@ import '../services/local_image_service.dart';
 import '../services/hive_service.dart';
 import '../services/t3_agent_service.dart';
 import '../services/agent_mesh_service.dart';
+import '../services/mesh/mesh_logic.dart';
 import '../services/mesh_service.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
 import '../core/constants.dart';
@@ -25,6 +26,8 @@ import '../utils/thought_parser.dart';
 import '../widgets/attachment_preview.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_drawer.dart';
+import '../widgets/computer_button.dart';
+import '../widgets/noca_button.dart';
 import '../widgets/home_empty_state.dart';
 import 'workspace_view.dart';
 import '../core/ui.dart';
@@ -396,6 +399,17 @@ class ChatView extends GetView<ChatController> {
         canUnload: true,
       );
     }
+    final host = _meshChatHost();
+    if (host != null) {
+      return (
+        name: pretty(host.modelName ??
+            host.systemModels.firstOrNull ??
+            'Mesh model'),
+        meta: 'Mesh · ${host.name}',
+        dot: green,
+        canUnload: false,
+      );
+    }
     return (
       name: 'No model loaded',
       meta: 'Load a model to continue this chat',
@@ -646,8 +660,8 @@ class ChatView extends GetView<ChatController> {
         ],
         if (hasText && !isImageGen)
           Obx(() {
-            final inf = Get.find<InferenceService>();
-            if (inf.tokensPerSecond.value <= 0) {
+            final speed = controller.streamingTokensPerSecond.value;
+            if (speed <= 0) {
               return const SizedBox(height: 28);
             }
             return SizedBox(
@@ -655,7 +669,7 @@ class ChatView extends GetView<ChatController> {
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                    '${inf.tokensPerSecond.value.toStringAsFixed(1)} tok/s',
+                    '${speed.toStringAsFixed(1)} tok/s',
                     style: GoogleFonts.inter(
                         fontSize: 12,
                         color:
@@ -670,7 +684,9 @@ class ChatView extends GetView<ChatController> {
 
   Widget _typingHint(BuildContext context, bool isDark,
       {String? attachmentType}) {
-    final msg = attachmentType == 'image'
+    final msg = controller.isWaitingForModel.value
+        ? 'Waiting for the model…'
+        : attachmentType == 'image'
         ? 'Reading image…'
         : attachmentType == 'audio'
             ? 'Listening to audio…'
@@ -957,6 +973,10 @@ class ChatView extends GetView<ChatController> {
                 ),
                 child:
                     Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                  if (Platform.isLinux)
+                    ComputerButton(draft: controller.textController),
+                  if (Platform.isLinux || Platform.isMacOS)
+                    NocaButton(draft: controller.textController),
                   // Attach button (image + file) — shown for cloud & local vision
                   Obx(() {
                     final s = Get.find<SettingsController>();
@@ -1202,13 +1222,22 @@ class ChatView extends GetView<ChatController> {
     );
   }
 
-  /// Local mode with no text or image model loaded (cloud never counts).
+  /// The device that answers local-mode chats while no model is loaded here
+  /// (same rule as ChatController).
+  MeshNodeInfo? _meshChatHost() {
+    if (!Get.isRegistered<MeshClusterService>()) return null;
+    return Get.find<MeshClusterService>().chatHost;
+  }
+
+  /// Local mode with nothing to chat with: no text or image model loaded here
+  /// and none offered by another device (cloud never counts).
   bool _localModelMissing() {
     if (Get.find<SettingsController>().inferenceMode.value != 'local') {
       return false;
     }
     return !Get.find<InferenceService>().isModelLoaded.value &&
-        !Get.find<LocalImageService>().isModelLoaded.value;
+        !Get.find<LocalImageService>().isModelLoaded.value &&
+        _meshChatHost() == null;
   }
 
   // ── Markdown styles ──

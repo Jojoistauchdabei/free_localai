@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:privatelm/main.dart' as app;
+import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/inference_service.dart';
 import 'package:privatelm/services/mesh/mesh_logic.dart';
 import 'package:privatelm/services/mesh_service.dart';
@@ -93,6 +94,8 @@ class SyntheticInference extends InferenceService {
     int? maxTokens,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
+    GenerationHandle? handle,
+    String? conversationId,
   }) async {
     if (!isModelLoaded.value) return 'ERROR: No model loaded.';
     Future<void> pause(int ms) =>
@@ -104,7 +107,6 @@ class SyntheticInference extends InferenceService {
     isGenerating.value = true;
     generationSource.value = source;
     tokenCount.value = 0;
-    streamingText.value = '';
     final out = StringBuffer();
     try {
       await pause(prompt.contains('[slow]') ? 5000 : 700);
@@ -120,7 +122,6 @@ class SyntheticInference extends InferenceService {
         if (!current()) return out.toString();
         tokenCount.value++;
         out.write(piece[0]);
-        streamingText.value = out.toString();
         onToken?.call(piece[0]!);
       }
       contextTokensUsed.value = prompt.length ~/ 4 + tokenCount.value;
@@ -139,7 +140,6 @@ class SyntheticInference extends InferenceService {
     _stops++;
     isGenerating.value = false;
     generationSource.value = '';
-    streamingText.value = '';
   }
 
   @override
@@ -177,6 +177,7 @@ class SyntheticMesh extends MeshClusterService {
     List<Map<String, String>>? conversationHistory,
     int? maxTokens,
     void Function(String token)? onToken,
+    GenerationHandle? handle,
   }) async {
     await Future<void>.delayed(const Duration(seconds: 1));
     final out = StringBuffer();

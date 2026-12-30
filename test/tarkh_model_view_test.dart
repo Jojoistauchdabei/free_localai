@@ -92,7 +92,7 @@ class _Engine extends TarkhLocalEngineService {
     String? plePath,
     String? draftPath,
     int preferredPort = 8080,
-    int threads = 4,
+    int? threads,
   }) {
     started = true;
     return result.future;

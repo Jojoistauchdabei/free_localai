@@ -78,9 +78,11 @@ typedef _GenStartC = Int32 Function(
     Double,
     Int32,
     Int32);
-typedef _GenStateC = Int32 Function();
-typedef _GenTakeC = Int32 Function(Pointer<ffi.Utf8>, Int32);
-typedef _GenErrorC = Pointer<ffi.Utf8> Function();
+typedef _GenQueryC = Int32 Function(Int32);
+typedef _GenReadC = Int32 Function(Int32, Pointer<ffi.Utf8>, Int32);
+typedef _GenEndC = Void Function(Int32);
+typedef _CountC = Int32 Function();
+typedef _SetCountC = Void Function(Int32);
 typedef _TokensUsedC = Int32 Function();
 typedef _ContextSizeC = Int32 Function();
 typedef _TemplateSourceC = Pointer<ffi.Utf8> Function();
@@ -137,9 +139,11 @@ typedef _GenStartD = int Function(
     double,
     int,
     int);
-typedef _GenStateD = int Function();
-typedef _GenTakeD = int Function(Pointer<ffi.Utf8>, int);
-typedef _GenErrorD = Pointer<ffi.Utf8> Function();
+typedef _GenQueryD = int Function(int);
+typedef _GenReadD = int Function(int, Pointer<ffi.Utf8>, int);
+typedef _GenEndD = void Function(int);
+typedef _CountD = int Function();
+typedef _SetCountD = void Function(int);
 typedef _TokensUsedD = int Function();
 typedef _ContextSizeD = int Function();
 typedef _TemplateSourceD = Pointer<ffi.Utf8> Function();
@@ -252,14 +256,25 @@ class PlmBridge {
   static _IsLoadedD isLoaded =
       _dylib.lookupFunction<_IsLoadedC, _IsLoadedD>('plm_is_loaded');
   static _StopD stop = _dylib.lookupFunction<_StopC, _StopD>('plm_stop');
-  static _GenStartD generateChatStart =
-      _dylib.lookupFunction<_GenStartC, _GenStartD>('plm_generate_chat_start');
-  static _GenStateD generateState =
-      _dylib.lookupFunction<_GenStateC, _GenStateD>('plm_generate_state');
-  static _GenTakeD generateTake =
-      _dylib.lookupFunction<_GenTakeC, _GenTakeD>('plm_generate_take');
-  static _GenErrorD generateError =
-      _dylib.lookupFunction<_GenErrorC, _GenErrorD>('plm_generate_error');
+  // Parallel generations: every call but genStart takes the id it returned.
+  static _SetCountD setParallel =
+      _dylib.lookupFunction<_SetCountC, _SetCountD>('plm_set_parallel');
+  static _CountD parallel =
+      _dylib.lookupFunction<_CountC, _CountD>('plm_parallel');
+  static _GenStartD genStart =
+      _dylib.lookupFunction<_GenStartC, _GenStartD>('plm_gen_start');
+  static _GenQueryD genState =
+      _dylib.lookupFunction<_GenQueryC, _GenQueryD>('plm_gen_state');
+  static _GenQueryD genWaiting =
+      _dylib.lookupFunction<_GenQueryC, _GenQueryD>('plm_gen_waiting');
+  static _GenQueryD genProgress =
+      _dylib.lookupFunction<_GenQueryC, _GenQueryD>('plm_gen_progress');
+  static _GenReadD genTake =
+      _dylib.lookupFunction<_GenReadC, _GenReadD>('plm_gen_take');
+  static _GenReadD genError =
+      _dylib.lookupFunction<_GenReadC, _GenReadD>('plm_gen_error');
+  static _GenEndD genRelease =
+      _dylib.lookupFunction<_GenEndC, _GenEndD>('plm_gen_release');
   static _TokensUsedD tokensUsed =
       _dylib.lookupFunction<_TokensUsedC, _TokensUsedD>('plm_tokens_used');
   static _ContextSizeD contextSize =
@@ -276,7 +291,6 @@ class PlmBridge {
 
   static String lastErrorString() => _read(lastError());
   static String loadErrorString() => _read(loadError());
-  static String generateErrorString() => _read(generateError());
 }
 
 // ── Engine ──────────────────────────────────────────────────────────────────
@@ -288,13 +302,78 @@ class LinuxLoadResult {
   LinuxLoadResult({required this.success, required this.message});
 }
 
+/// One running answer. Cancelling the [stream] subscription stops it and
+/// frees its slot without touching other generations.
+class LinuxGeneration {
+  LinuxGeneration._(this._id) {
+    _bytes = StreamController<List<int>>(onListen: _listen, onCancel: _close);
+  }
+
+  static const _bufferSize = 8192;
+
+  final int _id;
+  late final StreamController<List<int>> _bytes;
+  Timer? _timer;
+  Pointer<Uint8> _buffer = nullptr;
+  bool _closed = false;
+
+  /// Decoded as one stream: a character can be split across two tokens.
+  late final Stream<String> stream =
+      _bytes.stream.transform(const Utf8Decoder(allowMalformed: true));
+
+  /// True while the engine has no room for this answer yet.
+  bool get waiting => !_closed && PlmBridge.genWaiting(_id) == 1;
+
+  /// Grows with every prompt or answer token the engine processed.
+  int get progress => _closed ? 0 : PlmBridge.genProgress(_id);
+
+  void _listen() {
+    _buffer = ffi.calloc<Uint8>(_bufferSize);
+    _timer = Timer.periodic(const Duration(milliseconds: 30), (_) => _drain());
+  }
+
+  void _drain() {
+    while (!_closed) {
+      final n = PlmBridge.genTake(_id, _buffer.cast<ffi.Utf8>(), _bufferSize);
+      if (n == 0) return; // still running, nothing new
+      if (n > 0) {
+        _bytes.add(List<int>.of(_buffer.asTypedList(n)));
+        continue;
+      }
+      if (PlmBridge.genState(_id) == 3) {
+        final length =
+            PlmBridge.genError(_id, _buffer.cast<ffi.Utf8>(), _bufferSize);
+        _bytes.addError(utf8.decode(_buffer.asTypedList(length),
+            allowMalformed: true));
+      }
+      _close();
+      unawaited(_bytes.close());
+    }
+  }
+
+  void _close() {
+    if (_closed) return;
+    _closed = true;
+    _timer?.cancel();
+    PlmBridge.genRelease(_id);
+    if (_buffer != nullptr) ffi.calloc.free(_buffer);
+    _buffer = nullptr;
+  }
+}
+
 /// Linux GGUF engine backed by libplm_bridge.so.
 class LinuxLlamaEngine {
   final _progressController = StreamController<double>.broadcast();
   Timer? _loadTimer;
-  Timer? _genTimer;
 
   double _lastEmittedProgress = 0.0;
+
+  /// Chats answered at once. They share one context buffer, so this costs no
+  /// extra memory; llama.cpp batches their tokens together.
+  static const defaultParallel = 4;
+
+  /// Slots the loaded model really has.
+  int get parallel => PlmBridge.parallel().clamp(1, 16);
 
   /// llama.cpp load progress, 0..1.
   Stream<double> get loadProgress => _progressController.stream;
@@ -415,7 +494,10 @@ class LinuxLlamaEngine {
           PlmBridge.gpuIsIgpu(i) == 1,
       ];
 
-  static void setGpuSelection(List<int> indices) {
+  /// Limits inference to these GPUs. An empty list means CPU only, which the
+  /// bridge expects as a single -1 (a count of 0 would mean "all GPUs").
+  static void setGpuSelection(List<int> selected) {
+    final indices = selected.isEmpty ? const [-1] : selected;
     final ptr = ffi.calloc<Int32>(indices.length);
     try {
       for (var i = 0; i < indices.length; i++) {
@@ -451,8 +533,10 @@ class LinuxLlamaEngine {
     int useMmap = -1,
     int useMlock = 0,
     int prefixReuse = -1,
+    int parallel = defaultParallel,
   }) async {
     PlmBridge.setQuiet(1);
+    PlmBridge.setParallel(parallel);
     if (prefixReuse >= 0) {
       PlmBridge.setPrefixReuse?.call(prefixReuse);
     }
@@ -514,9 +598,9 @@ class LinuxLlamaEngine {
     return completer.future;
   }
 
-  /// Streams a chat generation. History is sent as full message list; the
+  /// Starts a chat generation. History is sent as full message list; the
   /// bridge applies the model's own chat template.
-  Stream<String> generateChat({
+  LinuxGeneration generateChat({
     required List<ChatMessage> messages,
     String? template,
     required int maxTokens,
@@ -527,8 +611,6 @@ class LinuxLlamaEngine {
     required double repeatPenalty,
     required int repeatLastN,
   }) {
-    final controller = StreamController<String>.broadcast();
-
     final n = messages.length;
     final rolesPtr = ffi.calloc<Pointer<ffi.Utf8>>(n);
     final contentsPtr = ffi.calloc<Pointer<ffi.Utf8>>(n);
@@ -545,7 +627,7 @@ class LinuxLlamaEngine {
       contentsPtr[i] = c;
     }
 
-    final rc = PlmBridge.generateChatStart(
+    final id = PlmBridge.genStart(
       rolesPtr,
       contentsPtr,
       n,
@@ -567,59 +649,12 @@ class LinuxLlamaEngine {
     ffi.calloc.free(rolesPtr);
     ffi.calloc.free(contentsPtr);
 
-    if (rc != 0) {
-      final error = PlmBridge.lastErrorString();
-      scheduleMicrotask(() async {
-        controller.addError(error);
-        await controller.close();
-      });
-      return controller.stream;
-    }
-
-    _genTimer?.cancel();
-    final buf = ffi.calloc<Uint8>(8192);
-    final completer = Completer<void>();
-    _genTimer = Timer.periodic(const Duration(milliseconds: 30), (timer) {
-      if (completer.isCompleted) {
-        timer.cancel();
-        return;
-      }
-      // Drain everything currently queued.
-      for (;;) {
-        final len = PlmBridge.generateTake(buf.cast<ffi.Utf8>(), 8192);
-        if (len > 0) {
-          final piece = utf8.decode(buf.asTypedList(len), allowMalformed: true);
-          controller.add(piece);
-          continue;
-        }
-        if (len == 0) return; // queue empty, still running — wait for next tick
-        // len < 0: finished and fully drained.
-        timer.cancel();
-        completer.complete();
-        break;
-      }
-    });
-
-    unawaited(completer.future.then((_) async {
-      final failed = PlmBridge.generateState() == 3;
-      final error = failed ? PlmBridge.generateErrorString() : '';
-      ffi.calloc.free(buf);
-      if (failed && error.isNotEmpty) {
-        controller.addError(error);
-      }
-      await controller.close();
-      _genTimer = null;
-    }));
-
-    return controller.stream;
-  }
-
-  Future<void> stop() async {
-    PlmBridge.stop();
+    if (id <= 0) throw StateError(PlmBridge.lastErrorString());
+    return LinuxGeneration._(id);
   }
 
   Future<void> resetConversation() async {
-    // Free the cached KV prefix so a new chat session starts clean.
+    // Drops the cached prefixes of finished chats.
     PlmBridge.resetConversationNative?.call();
   }
 
@@ -748,9 +783,7 @@ class LinuxLlamaEngine {
 
   Future<void> dispose() async {
     _loadTimer?.cancel();
-    _genTimer?.cancel();
     _loadTimer = null;
-    _genTimer = null;
     unawaited(_progressController.close());
     try {
       PlmBridge.free();

@@ -5,12 +5,57 @@ import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 
 import '../core/constants.dart';
+import 'generation_handle.dart';
 import 'hive_service.dart';
 import 'app_log_service.dart';
 import 'openai_compatible_endpoint.dart';
 
 /// Cloud API service supporting native and OpenAI-compatible providers.
 class CloudService extends GetxService {
+  CloudService({this.confirmSharing});
+
+  final Future<bool> Function(String destination)? confirmSharing;
+  final allowedDestination = RxnString();
+  bool _confirming = false;
+  int _revision = 0;
+
+  String get _destination => _provider == 'custom'
+      ? OpenAICompatibleEndpoint.parse(
+          _hive.getSetting<String>(AppConstants.keyCustomCloudBaseUrl) ?? '',
+        ).base.toString()
+      : _providerLabel;
+
+  bool get requiresConsent =>
+      confirmSharing != null &&
+      isConfigured &&
+      allowedDestination.value != _destination;
+
+  void revokeAccess() {
+    _revision++;
+    allowedDestination.value = null;
+    cancel();
+  }
+
+  Future<bool> requestAccess() async {
+    if (!isConfigured || _confirming) return false;
+    if (!requiresConsent) return true;
+    final destination = _destination;
+    final revision = _revision;
+    _confirming = true;
+    try {
+      if (!await confirmSharing!(destination) ||
+          revision != _revision ||
+          !isConfigured ||
+          destination != _destination) {
+        return false;
+      }
+      allowedDestination.value = destination;
+      return true;
+    } finally {
+      _confirming = false;
+    }
+  }
+
   final HiveService _hive = Get.find<HiveService>();
 
   String get _provider =>
@@ -86,7 +131,8 @@ class CloudService extends GetxService {
     return _apiKey.isNotEmpty;
   }
 
-  http.Client? _activeStreamClient;
+  /// One connection per running answer; chats may overlap.
+  final _activeClients = <http.Client>{};
 
   // Without timeouts a stalled connection (captive Wi-Fi, a hung custom
   // endpoint) leaves the chat loading forever.
@@ -103,12 +149,15 @@ class CloudService extends GetxService {
   }) =>
       http.post(url, headers: headers, body: body).timeout(_responseTimeout);
 
-  /// Aborts the streaming response in progress, if any. Closing the client
-  /// drops the connection, so the provider stops generating (and billing).
+  /// Aborts every response in progress. Closing a client drops the
+  /// connection, so the provider stops generating (and billing). To stop one
+  /// answer, cancel the handle passed to [sendMessage].
   void cancel() {
-    final client = _activeStreamClient;
-    _activeStreamClient = null;
-    client?.close();
+    final clients = List.of(_activeClients);
+    _activeClients.clear();
+    for (final client in clients) {
+      client.close();
+    }
   }
 
   /// Send a message to the cloud API. Returns the response text.
@@ -120,12 +169,19 @@ class CloudService extends GetxService {
     double? temperature,
     int? maxTokens,
     void Function(String token)? onToken,
+    GenerationHandle? handle,
   }) async {
     if (!isConfigured) {
       return _provider == 'custom'
           ? 'ERROR: Configure a valid custom API base URL and model ID in Models.'
           : 'ERROR: No API key configured for $_provider. Go to Settings.';
     }
+
+    if (requiresConsent && !await requestAccess()) {
+      return 'ERROR: Cloud sharing was not approved.';
+    }
+    if (!isConfigured || requiresConsent)
+      return 'ERROR: Cloud settings changed.';
 
     try {
       if (onToken != null && _supportsStreaming) {
@@ -138,6 +194,7 @@ class CloudService extends GetxService {
           maxTokens: maxTokens,
           extraHeaders: _openAICompatibleExtraHeaders,
           onToken: onToken,
+          handle: handle,
         );
       }
 
@@ -606,7 +663,7 @@ class CloudService extends GetxService {
       'max_tokens': maxTokens ?? AppConstants.defaultMaxTokens,
     });
     final client = http.Client();
-    _activeStreamClient = client;
+    _activeClients.add(client);
     try {
       final response = await client.send(request).timeout(_responseTimeout);
       final body = await response.stream.bytesToString().timeout(
@@ -617,7 +674,7 @@ class CloudService extends GetxService {
       }
       return _parseCompatibleReply(body, providerLabel);
     } finally {
-      if (identical(_activeStreamClient, client)) _activeStreamClient = null;
+      _activeClients.remove(client);
       client.close();
     }
   }
@@ -631,6 +688,7 @@ class CloudService extends GetxService {
     required int? maxTokens,
     required void Function(String token) onToken,
     Map<String, String> extraHeaders = const {},
+    GenerationHandle? handle,
   }) async {
     final request = http.Request('POST', Uri.parse(endpoint))
       ..followRedirects = false;
@@ -650,7 +708,8 @@ class CloudService extends GetxService {
     });
 
     final client = http.Client();
-    _activeStreamClient = client;
+    _activeClients.add(client);
+    final unregister = handle?.onCancel(client.close);
     try {
       final response = await client.send(request).timeout(_connectTimeout);
       if (response.statusCode != 200) {
@@ -738,7 +797,8 @@ class CloudService extends GetxService {
       }
       return text;
     } finally {
-      if (identical(_activeStreamClient, client)) _activeStreamClient = null;
+      unregister?.call();
+      _activeClients.remove(client);
       client.close();
     }
   }

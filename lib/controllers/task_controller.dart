@@ -1,6 +1,7 @@
 import 'package:get/get.dart';
 import 'package:uuid/uuid.dart';
-import '../core/constants.dart';
+import 'settings_controller.dart';
+import '../services/runtimes/engines/tarkh_engine.dart';
 import '../models/task_model.dart';
 import '../services/hive_service.dart';
 import '../services/inference_service.dart';
@@ -59,11 +60,15 @@ User Goal: $goal
 Steps:''';
 
       String response;
-      final mode = _hive.getSetting(AppConstants.keyInferenceMode,
-              defaultValue: 'local') ??
-          'local';
+      final mode = Get.find<SettingsController>().inferenceMode.value;
 
-      if (mode == 'local') {
+      if (mode == 'tarkh') {
+        response = await TarkhEngine.shared.chat(
+          prompt: planPrompt,
+          systemPrompt: 'You are an Android automation planner. Reply with the numbered steps only.',
+          temperature: 0,
+        );
+      } else if (mode == 'local') {
         final inference = Get.find<InferenceService>();
         response = await inference.generate(prompt: planPrompt);
       } else if (mode == 'system') {

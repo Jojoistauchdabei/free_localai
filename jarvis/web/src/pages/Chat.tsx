@@ -42,10 +42,22 @@ export default function Chat() {
   const [pushState, setPushState] = useState<"off" | "on" | "unsupported">("off");
   const [listening, setListening] = useState(false);
   const [tts, setTts] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
   const [err, setErr] = useState("");
   const bottom = useRef<HTMLDivElement>(null);
   const fullRef = useRef("");
   const recRef = useRef<any>(null);
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+
+  const stopSpeech = () => {
+    window.speechSynthesis?.cancel();
+    utteranceRef.current = null;
+    setSpeaking(false);
+  };
+
+  useEffect(() => () => {
+    window.speechSynthesis?.cancel();
+  }, []);
 
   const loadSessions = () => api.get("/api/sessions").then(setSessions).catch(() => undefined);
 
@@ -105,9 +117,22 @@ export default function Chat() {
           } else if (e.type === "done") {
             loadSessions();
             if (tts && fullRef.current) {
+              stopSpeech();
               const u = new SpeechSynthesisUtterance(fullRef.current.replace(/```[\s\S]*?```/g, "").slice(0, 1200));
               u.lang = "de-DE";
-              speechSynthesis.speak(u);
+              utteranceRef.current = u;
+              u.onstart = () => {
+                if (utteranceRef.current === u) setSpeaking(true);
+              };
+              const finish = () => {
+                if (utteranceRef.current === u) {
+                  utteranceRef.current = null;
+                  setSpeaking(false);
+                }
+              };
+              u.onend = finish;
+              u.onerror = finish;
+              window.speechSynthesis.speak(u);
             }
           }
         },
@@ -260,11 +285,19 @@ export default function Chat() {
           {listening ? "●" : "🎤"}
         </button>
         <button
-          onClick={() => setTts((v) => !v)}
-          title="Antworten vorlesen"
-          className={`h-11 rounded-xl border px-3 text-sm ${tts ? "border-cyan-700 text-cyan-300" : "border-[#1f2a37] text-gray-400"}`}
+          onClick={() => {
+            if (speaking) {
+              stopSpeech();
+              setTts(false);
+            } else {
+              setTts((v) => !v);
+            }
+          }}
+          title={speaking ? "Sprachausgabe abbrechen" : tts ? "Vorlesen ausschalten" : "Antworten vorlesen"}
+          aria-label={speaking ? "Sprachausgabe abbrechen" : tts ? "Vorlesen ausschalten" : "Antworten vorlesen"}
+          className={`h-11 rounded-xl border px-3 text-sm ${speaking ? "border-red-700 bg-red-900/30 text-red-300" : tts ? "border-cyan-700 text-cyan-300" : "border-[#1f2a37] text-gray-400"}`}
         >
-          🔊
+          {speaking ? "⏹" : "🔊"}
         </button>
         <button onClick={() => send()} disabled={busy} className="h-11 rounded-xl bg-cyan-600 px-4 text-sm font-medium disabled:opacity-40">
           {busy ? "…" : "➤"}

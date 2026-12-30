@@ -12,6 +12,10 @@
 // state via plm_load_state()/plm_generate_state() and receives tokens /
 // progress through function-pointer callbacks (NativeCallable.listener).
 //
+// Parallel chats: up to plm_set_parallel() generations share one context, each
+// in its own KV sequence ("slot"). A single scheduler thread batches the next
+// token of every running generation into one llama_decode call.
+//
 // Build (manual, llama.cpp libs in <build>/bin):
 //   g++ -std=c++17 -shared -fPIC -O2 plm_bridge.cpp \
 //       -I<llama.cpp>/include -I<llama.cpp>/common -I<llama.cpp>/ggml/include \
@@ -21,9 +25,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -36,7 +43,7 @@
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
 
-#define PLM_BRIDGE_VERSION 2
+#define PLM_BRIDGE_VERSION 3
 
 // ── Global engine state (one model at a time, like the Android plugin) ──────
 
@@ -46,7 +53,6 @@ static common_chat_templates_ptr g_tmpls;
 static std::string g_template_source;
 
 static std::atomic<bool> g_stop{false};
-static std::atomic<bool> g_generating{false};
 static std::mutex g_engine_mutex; // serializes load / start / free
 
 static std::string g_last_error;
@@ -59,16 +65,18 @@ static std::atomic<bool> g_worker_starting{false};
 static std::thread g_worker_thread;
 static std::mutex g_gpu_info_mutex;
 static std::vector<std::string> g_gpu_names;
-static std::vector<size_t> g_gpu_free;
 static std::vector<size_t> g_gpu_total;
 static std::vector<double> g_gpu_speed;
 static std::vector<double> g_gpu_check_speed;
 // true when the device is an integrated GPU (its memory is system RAM).
 static std::vector<bool> g_gpu_is_igpu;
 static std::vector<int> g_gpu_errors;
-static bool g_gpu_info_benchmarked = false;
+static std::vector<bool> g_gpu_benchmarked;
 static std::mutex g_gpu_selection_mutex;
 static std::unordered_set<int> g_gpu_selection;
+// false: no selection was ever made, every GPU may be used. true with an empty
+// set: the user deselected every GPU (CPU only).
+static bool g_gpu_selection_set = false;
 
 // Background load state, polled from Dart.
 static std::atomic<int> g_load_state{0}; // 0 idle, 1 running, 2 done, 3 failed
@@ -76,30 +84,74 @@ static std::atomic<float> g_load_progress{0.0f};
 static std::mutex g_load_error_mutex;
 static std::string g_load_error;
 
-// Generation state, polled from Dart.
-static std::atomic<int> g_gen_state{0}; // 0 idle, 1 running, 2 done, 3 failed
-static std::atomic<int> g_gen_tokens{0};
-static std::mutex g_gen_error_mutex;
-static std::string g_gen_error;
-
 // Progress callback from Dart during load (NativeCallable.listener).
 static void (*g_progress_cb)(float) = nullptr;
 
-// Token callback from Dart during generation (NativeCallable.listener).
-static void (*g_token_cb)(const char *) = nullptr;
+// ── Parallel generations ────────────────────────────────────────────────────
 
-// Batch size chosen at load time, reused by the generation loop.
-static std::atomic<int> g_n_batch{512};
+enum GenState { GEN_IDLE = 0, GEN_RUNNING = 1, GEN_DONE = 2, GEN_FAILED = 3 };
 
-// Tokens currently stored in the KV cache of sequence 0 (prompt + generated).
-// A following request that shares a prefix with it only prefills the suffix.
-static std::vector<llama_token> g_seq_tokens;
-static std::mutex g_seq_mutex;
+struct GenJob {
+    int id = 0;
+
+    // Request, consumed by the scheduler when the job is first admitted.
+    std::vector<std::string> roles;
+    std::vector<std::string> contents;
+    double temperature = 0.7, top_p = 0.9, min_p = 0.05, repeat_penalty = 1.1;
+    int top_k = 40, repeat_last_n = 64, max_tokens = 512;
+
+    // Scheduler thread only.
+    std::vector<llama_token> tokens; // prompt + generated so far
+    size_t n_past = 0;               // tokens already in the KV cache
+    size_t n_added = 0;              // tokens in the current batch
+    int logits_at = -1;              // batch index to sample from, or -1
+    int produced = 0;
+    int slot = -1;
+    llama_sampler *smpl = nullptr;
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> waiting{true};
+    std::atomic<int> state{GEN_RUNNING};
+    std::atomic<int> n_tokens{0};
+    std::atomic<int> progress{0}; // decoded tokens, so callers can see life
+
+    std::mutex out_mutex;
+    std::deque<std::string> out;
+    std::string error;
+
+    ~GenJob() {
+        if (smpl) llama_sampler_free(smpl);
+    }
+};
+using GenJobPtr = std::shared_ptr<GenJob>;
+
+// One KV sequence. After a generation its tokens stay cached, so the next
+// request that shares a prefix with it only prefills the suffix.
+struct GenSlot {
+    std::vector<llama_token> cached;
+    GenJobPtr job;
+    uint64_t last_used = 0;
+};
+
+static std::atomic<int> g_parallel{4}; // slots requested for the next load
+
+static std::mutex g_jobs_mutex; // guards the four values below
+static std::condition_variable g_jobs_cv;
+static std::map<int, GenJobPtr> g_jobs;
+static std::deque<GenJobPtr> g_job_queue;
+static bool g_scheduler_exit = false;
+
+static std::atomic<int> g_next_job_id{1};
+static std::thread g_scheduler;            // guarded by g_engine_mutex
+static std::vector<GenSlot> g_slots;       // scheduler thread only
+static std::atomic<int> g_tokens_used{0};
+static std::atomic<bool> g_clear_idle{false};
 static std::atomic<int> g_prefix_reuse{1};
-// Set when the conversation is reset mid-generation: the running generation
-// keeps appending to g_seq_tokens, so the next generation must clear fully
-// instead of trusting the leftover suffix as a reusable prefix.
-static std::atomic<bool> g_force_clear{false};
+
+// Job behind the older single-generation API.
+static std::mutex g_single_mutex;
+static GenJobPtr g_single_job;
+static std::string g_single_error;
 
 // Load-time tuning overrides (0 / negative = llama.cpp default). The Dart
 // side passes measured values; every field is optional.
@@ -122,15 +174,6 @@ static void bridge_log(ggml_log_level level, const char *text, void * /*user*/) 
     fputs(text, stderr);
 }
 
-// Streamed tokens from the generation thread, drained by Dart.
-static std::mutex g_token_mutex;
-static std::deque<std::string> g_token_queue;
-
-static void push_token(const char *piece) {
-    std::lock_guard<std::mutex> lock(g_token_mutex);
-    g_token_queue.emplace_back(piece);
-}
-
 static void set_error(std::string message) {
     g_last_error = std::move(message);
 }
@@ -140,22 +183,20 @@ static void set_load_error(std::string message) {
     g_load_error = std::move(message);
 }
 
-static void set_gen_error(std::string message) {
-    std::lock_guard<std::mutex> lock(g_gen_error_mutex);
-    g_gen_error = std::move(message);
+static bool gpu_selected(int index) {
+    std::lock_guard<std::mutex> lock(g_gpu_selection_mutex);
+    return !g_gpu_selection_set || g_gpu_selection.count(index) != 0;
 }
 
 static std::vector<ggml_backend_dev_t> gpu_devices(bool respect_selection = false) {
     std::vector<ggml_backend_dev_t> devices;
-    std::lock_guard<std::mutex> selection_lock(g_gpu_selection_mutex);
     int gpu_index = 0;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         auto device = ggml_backend_dev_get(i);
         const auto type = ggml_backend_dev_type(device);
         if (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
             type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            if (!respect_selection || g_gpu_selection.empty() ||
-                g_gpu_selection.count(gpu_index) != 0) {
+            if (!respect_selection || gpu_selected(gpu_index)) {
                 devices.push_back(device);
             }
             ++gpu_index;
@@ -271,42 +312,37 @@ static GpuMemoryBenchmark benchmark_gpu(ggml_backend_dev_t device) {
 
 static void refresh_gpu_info(bool benchmark) {
     std::lock_guard<std::mutex> lock(g_gpu_info_mutex);
-    if (!g_gpu_names.empty() &&
-        (!benchmark || g_gpu_info_benchmarked)) {
-        return;
-    }
-    g_gpu_names.clear();
-    g_gpu_free.clear();
-    g_gpu_total.clear();
-    g_gpu_speed.clear();
-    g_gpu_check_speed.clear();
-    g_gpu_is_igpu.clear();
-    g_gpu_errors.clear();
-    g_gpu_info_benchmarked = false;
-    for (auto device : gpu_devices()) {
-        size_t free = 0;
-        size_t total = 0;
-        ggml_backend_dev_memory(device, &free, &total);
-        // dev_name() is just "Vulkan0" etc.; dev_description() carries the
-        // real card name ("AMD Radeon RX 5700 XT …").
-        const char *desc = ggml_backend_dev_description(device);
-        g_gpu_names.emplace_back(desc && *desc ? desc
-                                               : ggml_backend_dev_name(device));
-        g_gpu_free.push_back(free);
-        g_gpu_total.push_back(total);
-        GpuMemoryBenchmark bench;
-        if (benchmark) {
-            bench = benchmark_gpu(device);
-        } else {
-            bench.ok = true; // probing only: no test run, nothing failed
+    const auto devices = gpu_devices();
+    if (g_gpu_names.empty()) {
+        for (auto device : devices) {
+            size_t free = 0;
+            size_t total = 0;
+            ggml_backend_dev_memory(device, &free, &total);
+            // dev_name() is just "Vulkan0" etc.; dev_description() carries the
+            // real card name ("AMD Radeon RX 5700 XT …").
+            const char *desc = ggml_backend_dev_description(device);
+            g_gpu_names.emplace_back(
+                desc && *desc ? desc : ggml_backend_dev_name(device));
+            g_gpu_total.push_back(total);
+            g_gpu_speed.push_back(0.0);
+            g_gpu_check_speed.push_back(0.0);
+            g_gpu_errors.push_back(0);
+            g_gpu_benchmarked.push_back(false);
+            g_gpu_is_igpu.push_back(ggml_backend_dev_type(device) ==
+                                    GGML_BACKEND_DEVICE_TYPE_IGPU);
         }
-        g_gpu_speed.push_back(bench.ok ? bench.write_bps : 0.0);
-        g_gpu_check_speed.push_back(bench.ok ? bench.check_bps : 0.0);
-        g_gpu_errors.push_back(bench.ok ? 0 : 1);
-        g_gpu_is_igpu.push_back(ggml_backend_dev_type(device) ==
-                                GGML_BACKEND_DEVICE_TYPE_IGPU);
     }
-    g_gpu_info_benchmarked = benchmark;
+    if (!benchmark) return;
+    // Never stress a GPU the user deselected: it is reserved for other work.
+    // It is measured on the next benchmark after it is selected again.
+    for (size_t i = 0; i < devices.size() && i < g_gpu_names.size(); ++i) {
+        if (g_gpu_benchmarked[i] || !gpu_selected((int)i)) continue;
+        const auto bench = benchmark_gpu(devices[i]);
+        g_gpu_speed[i] = bench.ok ? bench.write_bps : 0.0;
+        g_gpu_check_speed[i] = bench.ok ? bench.check_bps : 0.0;
+        g_gpu_errors[i] = bench.ok ? 0 : 1;
+        g_gpu_benchmarked[i] = true;
+    }
 }
 
 static bool load_progress_cb(float progress, void * /*user*/) {
@@ -408,6 +444,12 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
                 }
                 params.tensor_split = tensor_split.data();
             }
+        } else {
+            // CPU only. An empty, null-terminated list is required: leaving
+            // params.devices unset makes llama.cpp pick every GPU itself.
+            cluster_devices.push_back(nullptr);
+            params.devices = cluster_devices.data();
+            params.n_gpu_layers = 0;
         }
     }
 
@@ -443,9 +485,17 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     }
     cparams.no_perf = false;
-    g_n_batch = (int)cparams.n_batch;
+    // Chats share one KV buffer instead of splitting it: a single chat can
+    // still use the whole context, and no extra memory is needed.
+    const int wanted = std::min(std::max(g_parallel.load(), 1), 16);
+    cparams.n_seq_max = (uint32_t)wanted;
+    cparams.kv_unified = true;
 
     llama_context *ctx = llama_init_from_model(model, cparams);
+    if (!ctx && wanted > 1) {
+        cparams.n_seq_max = 1;
+        ctx = llama_init_from_model(model, cparams);
+    }
     if (!ctx) {
         llama_model_free(model);
         set_load_error("Context init failed: context too small or out of memory");
@@ -456,12 +506,12 @@ static void background_load(std::string model_path, int n_ctx, int n_threads,
     g_tmpls = common_chat_templates_init(model, "");
     g_template_source = common_chat_templates_source(g_tmpls.get());
 
+    g_slots.clear();
+    g_slots.resize(llama_n_seq_max(ctx));
+    g_tokens_used = 0;
+    g_clear_idle = false;
     g_ctx = ctx;
     g_model = model;
-    {
-        std::lock_guard<std::mutex> lock(g_seq_mutex);
-        g_seq_tokens.clear();
-    }
     g_load_progress = 1.0f;
     g_load_state = 2;
 }
@@ -471,186 +521,419 @@ static void load_launch(std::string model_path, int n_ctx, int n_threads,
     background_load(std::move(model_path), n_ctx, n_threads, n_gpu_layers, cfg);
 }
 
-// ── Generation worker ───────────────────────────────────────────────────────
+// ── Generation scheduler ────────────────────────────────────────────────────
 
-static int decode_all(const std::vector<llama_token> &tokens) {
-    const int n_batch = g_n_batch.load();
-    size_t pos = 0;
-    while (pos < tokens.size()) {
-        if (g_stop) return -1;
-        size_t take = std::min((size_t)n_batch, tokens.size() - pos);
-        llama_batch batch = llama_batch_get_one(
-            (llama_token *)(tokens.data() + pos), (int32_t)take);
-        if (llama_decode(g_ctx, batch) != 0) {
-            // The KV cache may hold a partial batch now: never trust the
-            // prefix bookkeeping again until the next clean prefill.
-            {
-                std::lock_guard<std::mutex> lock(g_seq_mutex);
-                g_seq_tokens.clear();
-            }
-            set_gen_error("Decode failed: context full");
-            return -1;
-        }
-        {
-            std::lock_guard<std::mutex> lock(g_seq_mutex);
-            g_seq_tokens.insert(g_seq_tokens.end(), tokens.begin() + pos,
-                                tokens.begin() + pos + take);
-        }
-        pos += take;
+// While other chats are streaming, a new prompt is read in small pieces so
+// their tokens keep flowing.
+static constexpr int kSharedPrefillChunk = 64;
+
+static void finish_job(const GenJobPtr &job, GenState state,
+                       const std::string &error = "") {
+    if (!error.empty()) {
+        std::lock_guard<std::mutex> lock(job->out_mutex);
+        job->error = error;
     }
-    return 0;
+    if (job->slot >= 0) {
+        GenSlot &slot = g_slots[job->slot];
+        slot.cached.assign(job->tokens.begin(),
+                           job->tokens.begin() + job->n_past);
+        slot.job.reset();
+        job->slot = -1;
+    }
+    job->waiting = false;
+    job->state = state;
 }
 
-static void background_generate(std::vector<std::string> roles,
-                                std::vector<std::string> contents,
-                                double temperature, double top_p, int top_k,
-                                double min_p, double repeat_penalty,
-                                int repeat_last_n, int max_tokens) {
-    g_gen_state = 1;
-    g_gen_tokens = 0;
-    g_stop = false;
-    g_generating = true;
-    struct Running {
-        ~Running() { g_generating = false; }
-    } running;
+static void clear_slot(int index) {
+    llama_memory_seq_rm(llama_get_memory(g_ctx), index, -1, -1);
+    g_slots[index].cached.clear();
+}
 
+// Applies the chat template, tokenizes and builds the sampler.
+static bool prepare_job(const GenJobPtr &job, std::string &error) {
     common_chat_templates_inputs inputs;
     inputs.add_generation_prompt = true;
     inputs.use_jinja = true;
-    for (size_t i = 0; i < roles.size(); i++) {
+    for (size_t i = 0; i < job->roles.size(); i++) {
         common_chat_msg msg;
-        msg.role = roles[i];
-        msg.content = contents[i];
+        msg.role = job->roles[i];
+        msg.content = job->contents[i];
         inputs.messages.push_back(msg);
     }
-
-    common_chat_params params;
+    std::string prompt;
     try {
-        params = common_chat_templates_apply(g_tmpls.get(), inputs);
+        prompt = common_chat_templates_apply(g_tmpls.get(), inputs).prompt.str();
     } catch (const std::exception &e) {
-        set_gen_error(std::string("Chat template failed: ") + e.what());
-        g_gen_state = 3;
-        return;
+        error = std::string("Chat template failed: ") + e.what();
+        return false;
     }
-
-    std::vector<llama_token> tokens;
     try {
-        tokens = common_tokenize(g_ctx, params.prompt.str(), false, true);
+        job->tokens = common_tokenize(g_ctx, prompt, false, true);
     } catch (const std::exception &e) {
-        set_gen_error(std::string("Tokenize failed: ") + e.what());
-        g_gen_state = 3;
-        return;
+        error = std::string("Tokenize failed: ") + e.what();
+        return false;
     }
-    if (tokens.empty()) {
-        set_gen_error("Prompt produced no tokens");
-        g_gen_state = 3;
-        return;
+    if (job->tokens.empty()) {
+        error = "Prompt produced no tokens";
+        return false;
     }
-
-    // Reuse the KV cache when the new prompt extends the previous one (the
-    // usual chat case: history + assistant reply + new user message). Only
-    // the suffix is prefilled; on any doubt the cache is cleared as before.
-    // A chat switch may have happened while the previous generation ran, so
-    // honour its force-clear before trusting the stored token sequence.
-    const bool force_clear = g_force_clear.exchange(false);
-    const int n_ctx = (int)llama_n_ctx(g_ctx);
-    int keep = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_seq_mutex);
-        if (!force_clear && g_prefix_reuse && !g_seq_tokens.empty() &&
-            (int)tokens.size() < n_ctx) {
-            size_t common = 0;
-            const size_t max_common =
-                std::min(g_seq_tokens.size(), tokens.size());
-            while (common < max_common &&
-                   g_seq_tokens[common] == tokens[common]) {
-                common++;
-            }
-            // The last prompt token stays pending for the first sample.
-            if (common >= tokens.size()) common = tokens.size() - 1;
-            if (common >= 8) keep = (int)common;
-        }
-        if (keep > 0 &&
-            !llama_memory_seq_rm(llama_get_memory(g_ctx), 0, keep, -1)) {
-            keep = 0;
-        }
-        if (keep == 0) {
-            llama_memory_clear(llama_get_memory(g_ctx), true);
-            g_seq_tokens.clear();
-        } else {
-            g_seq_tokens.resize(keep);
-        }
-    }
-
-    // Prefill. The final token is decoded together with the first sample.
-    std::vector<llama_token> prefill(tokens.begin() + keep, tokens.end() - 1);
-    if (decode_all(prefill) != 0) {
-        g_gen_state = 3;
-        return;
-    }
+    job->roles.clear();
+    job->contents.clear();
 
     llama_sampler *smpl =
         llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(smpl, llama_sampler_init_min_p((float)min_p, 1));
+    llama_sampler_chain_add(smpl,
+                            llama_sampler_init_min_p((float)job->min_p, 1));
     llama_sampler_chain_add(
-        smpl, llama_sampler_init_temp_ext((float)temperature, 0.0, 0.0));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_p((float)top_p, 1));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(top_k));
-
-    const llama_vocab *vocab = llama_model_get_vocab(g_model);
+        smpl, llama_sampler_init_temp_ext((float)job->temperature, 0.0, 0.0));
+    llama_sampler_chain_add(smpl,
+                            llama_sampler_init_top_p((float)job->top_p, 1));
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(job->top_k));
     llama_sampler_chain_add(
-        smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab),
-                                           repeat_last_n, (float)repeat_penalty,
-                                           0.0f, 0.0f));
+        smpl, llama_sampler_init_penalties(
+                  llama_vocab_n_tokens(llama_model_get_vocab(g_model)),
+                  job->repeat_last_n, (float)job->repeat_penalty, 0.0f, 0.0f));
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
-
-    std::vector<llama_token> pending{tokens.back()};
-    for (int produced = 0; produced < max_tokens; produced++) {
-        if (g_stop) break;
-
-        llama_batch batch =
-            llama_batch_get_one(pending.data(), (int32_t)pending.size());
-        if (llama_decode(g_ctx, batch) != 0) {
-            {
-                std::lock_guard<std::mutex> lock(g_seq_mutex);
-                g_seq_tokens.clear();
-            }
-            set_gen_error("Decode failed: context full");
-            llama_sampler_free(smpl);
-            g_gen_state = 3;
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lock(g_seq_mutex);
-            g_seq_tokens.insert(g_seq_tokens.end(), pending.begin(),
-                                pending.end());
-        }
-
-        llama_token id = llama_sampler_sample(smpl, g_ctx, -1);
-        pending.clear();
-        pending.push_back(id);
-
-        if (llama_vocab_is_eog(vocab, id)) break;
-
-        std::string piece = common_token_to_piece(g_ctx, id, true);
-        if (piece.empty()) continue;
-
-        g_gen_tokens++;
-        push_token(piece.c_str());
-    }
-
-    llama_sampler_free(smpl);
-    g_gen_state = 2;
+    job->smpl = smpl;
+    return true;
 }
 
-static void generate_launch(std::vector<std::string> roles,
-                            std::vector<std::string> contents,
-                            double temperature, double top_p, int top_k,
-                            double min_p, double repeat_penalty,
+// Drops the least recently used idle cache. False when there is none.
+static bool evict_idle_slot(int except = -1) {
+    int victim = -1;
+    for (int i = 0; i < (int)g_slots.size(); i++) {
+        if (i == except || g_slots[i].job || g_slots[i].cached.empty()) continue;
+        if (victim < 0 || g_slots[i].last_used < g_slots[victim].last_used) {
+            victim = i;
+        }
+    }
+    if (victim < 0) return false;
+    clear_slot(victim);
+    return true;
+}
+
+// Puts a prepared job into a free slot. False: no room yet, keep waiting.
+static bool admit_job(const GenJobPtr &job, uint64_t now) {
+    const size_t n_ctx = llama_n_ctx(g_ctx);
+    size_t running_tokens = 0;
+    bool any_running = false;
+    int best = -1;
+    size_t best_common = 0;
+    for (int i = 0; i < (int)g_slots.size(); i++) {
+        const GenSlot &slot = g_slots[i];
+        if (slot.job) {
+            any_running = true;
+            running_tokens += slot.job->tokens.size();
+            continue;
+        }
+        size_t common = 0;
+        if (g_prefix_reuse) {
+            const size_t max_common =
+                std::min(slot.cached.size(), job->tokens.size());
+            while (common < max_common &&
+                   slot.cached[common] == job->tokens[common]) {
+                common++;
+            }
+        }
+        // Longest shared prefix wins, then an empty slot, then the oldest.
+        const bool better =
+            best < 0 || common > best_common ||
+            (common == best_common &&
+             (g_slots[best].cached.empty() ? false
+                                           : slot.cached.empty() ||
+                                                 slot.last_used <
+                                                     g_slots[best].last_used));
+        if (better) {
+            best = i;
+            best_common = common;
+        }
+    }
+    if (best < 0) return false;
+    // Leave some room to answer; alone, a job may always try.
+    if (any_running && running_tokens + job->tokens.size() + 64 > n_ctx) {
+        return false;
+    }
+
+    // The last prompt token stays pending for the first sample.
+    size_t keep = std::min(best_common, job->tokens.size() - 1);
+    if (keep < 8) keep = 0;
+    GenSlot &slot = g_slots[best];
+    if (keep == 0 ||
+        !llama_memory_seq_rm(llama_get_memory(g_ctx), best, (llama_pos)keep,
+                             -1)) {
+        clear_slot(best);
+        keep = 0;
+    }
+    slot.cached.clear();
+    slot.job = job;
+    slot.last_used = now;
+    job->slot = best;
+    job->n_past = keep;
+    job->waiting = false;
+
+    for (;;) {
+        size_t cached = 0;
+        for (const auto &s : g_slots) cached += s.cached.size();
+        if (cached == 0 ||
+            cached + running_tokens + job->tokens.size() + 64 <= n_ctx) {
+            break;
+        }
+        if (!evict_idle_slot()) break;
+    }
+    return true;
+}
+
+static void emit_token(const GenJobPtr &job, llama_token id) {
+    const std::string piece = common_token_to_piece(g_ctx, id, true);
+    if (piece.empty()) return;
+    job->n_tokens++;
+    std::lock_guard<std::mutex> lock(job->out_mutex);
+    job->out.push_back(piece);
+}
+
+static void scheduler_loop() {
+    const int n_batch = (int)llama_n_batch(g_ctx);
+    const llama_vocab *vocab = llama_model_get_vocab(g_model);
+    llama_batch batch = llama_batch_init(n_batch, 0, 1);
+    uint64_t clock = 0;
+    size_t rotate = 0; // which job prefills first, so none starves
+
+    for (;;) {
+        std::vector<GenJobPtr> running;
+        for (auto &slot : g_slots) {
+            if (slot.job) running.push_back(slot.job);
+        }
+
+        // Sleep only when nothing is running and nothing waits.
+        {
+            std::unique_lock<std::mutex> lock(g_jobs_mutex);
+            if (running.empty()) {
+                g_jobs_cv.wait(lock, [] {
+                    return g_scheduler_exit || !g_job_queue.empty() ||
+                           g_clear_idle;
+                });
+            }
+            if (g_scheduler_exit) {
+                std::deque<GenJobPtr> queued;
+                queued.swap(g_job_queue);
+                lock.unlock();
+                for (auto &job : running) finish_job(job, GEN_DONE);
+                for (auto &job : queued) finish_job(job, GEN_DONE);
+                break;
+            }
+        }
+        if (g_clear_idle.exchange(false)) {
+            while (evict_idle_slot()) {
+            }
+        }
+
+        for (auto &job : running) {
+            if (job->stop) finish_job(job, GEN_DONE);
+        }
+
+        // Admit waiting jobs in order.
+        for (;;) {
+            GenJobPtr job;
+            {
+                std::lock_guard<std::mutex> lock(g_jobs_mutex);
+                // Stopped jobs must not block the line.
+                for (auto it = g_job_queue.begin(); it != g_job_queue.end();) {
+                    if ((*it)->stop) {
+                        finish_job(*it, GEN_DONE);
+                        it = g_job_queue.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (g_job_queue.empty()) break;
+                job = g_job_queue.front();
+            }
+            bool drop = false;
+            if (!job->smpl) {
+                std::string error;
+                if (!prepare_job(job, error)) {
+                    finish_job(job, GEN_FAILED, error);
+                    drop = true;
+                } else if (job->tokens.size() >= llama_n_ctx(g_ctx)) {
+                    finish_job(job, GEN_FAILED, "Decode failed: context full");
+                    drop = true;
+                }
+            }
+            if (!drop && !admit_job(job, ++clock)) break;
+            // Only this thread removes from the front.
+            std::lock_guard<std::mutex> lock(g_jobs_mutex);
+            g_job_queue.pop_front();
+        }
+
+        running.clear();
+        for (auto &slot : g_slots) {
+            if (slot.job) running.push_back(slot.job);
+        }
+        if (running.empty()) continue;
+
+        // One pending token per streaming job, then prompt pieces.
+        batch.n_tokens = 0;
+        auto add_tokens = [&](GenJob &job, size_t count) {
+            for (size_t i = 0; i < count; i++) {
+                const size_t pos = job.n_past + job.n_added;
+                const int at = batch.n_tokens++;
+                const bool last = pos + 1 == job.tokens.size();
+                batch.token[at] = job.tokens[pos];
+                batch.pos[at] = (llama_pos)pos;
+                batch.n_seq_id[at] = 1;
+                batch.seq_id[at][0] = job.slot;
+                batch.logits[at] = last;
+                if (last) job.logits_at = at;
+                job.n_added++;
+            }
+        };
+        bool streaming = false;
+        for (auto &job : running) {
+            job->n_added = 0;
+            job->logits_at = -1;
+            if (job->tokens.size() - job->n_past == 1 &&
+                batch.n_tokens < n_batch) {
+                add_tokens(*job, 1);
+                streaming = true;
+            }
+        }
+        rotate++;
+        int budget = n_batch - batch.n_tokens;
+        if (streaming) budget = std::min(budget, kSharedPrefillChunk);
+        for (size_t i = 0; i < running.size() && budget > 0; i++) {
+            GenJob &job = *running[(i + rotate) % running.size()];
+            if (job.n_added > 0) continue;
+            const size_t take =
+                std::min((size_t)budget, job.tokens.size() - job.n_past);
+            add_tokens(job, take);
+            budget -= (int)take;
+        }
+
+        const int rc = llama_decode(g_ctx, batch);
+        if (rc == 1) {
+            // The shared KV buffer is full (state unchanged). Free an idle
+            // cache first; otherwise the newest job steps back and resumes
+            // from its own tokens once there is room again.
+            if (evict_idle_slot()) continue;
+            if (running.size() > 1) {
+                GenJobPtr newest = running.front();
+                for (auto &job : running) {
+                    if (g_slots[job->slot].last_used >
+                        g_slots[newest->slot].last_used) {
+                        newest = job;
+                    }
+                }
+                const int index = newest->slot;
+                g_slots[index].job.reset();
+                clear_slot(index);
+                newest->slot = -1;
+                newest->n_past = 0;
+                newest->waiting = true;
+                std::lock_guard<std::mutex> lock(g_jobs_mutex);
+                g_job_queue.push_front(newest);
+                continue;
+            }
+            finish_job(running.front(), GEN_FAILED,
+                       "Decode failed: context full");
+            continue;
+        }
+        if (rc != 0) {
+            // The cache may hold a partial batch now: trust none of it.
+            for (auto &job : running) {
+                finish_job(job, GEN_FAILED,
+                           "Decode failed (" + std::to_string(rc) + ")");
+            }
+            llama_memory_clear(llama_get_memory(g_ctx), true);
+            for (auto &slot : g_slots) slot.cached.clear();
+            continue;
+        }
+
+        for (auto &job : running) {
+            job->n_past += job->n_added;
+            job->progress += (int)job->n_added;
+            if (job->n_added > 0) g_tokens_used = (int)job->n_past;
+        }
+        for (auto &job : running) {
+            if (job->logits_at < 0 || job->stop) continue;
+            if (job->produced >= job->max_tokens) {
+                finish_job(job, GEN_DONE);
+                continue;
+            }
+            const llama_token id =
+                llama_sampler_sample(job->smpl, g_ctx, job->logits_at);
+            if (llama_vocab_is_eog(vocab, id)) {
+                finish_job(job, GEN_DONE);
+                continue;
+            }
+            job->tokens.push_back(id);
+            job->produced++;
+            emit_token(job, id);
+            if (job->produced >= job->max_tokens) finish_job(job, GEN_DONE);
+        }
+    }
+    llama_batch_free(batch);
+}
+
+static GenJobPtr find_job(int id) {
+    std::lock_guard<std::mutex> lock(g_jobs_mutex);
+    const auto it = g_jobs.find(id);
+    return it == g_jobs.end() ? nullptr : it->second;
+}
+
+static int take_piece(const GenJobPtr &job, char *out, int cap) {
+    if (!job || !out || cap <= 1) return -1;
+    std::lock_guard<std::mutex> lock(job->out_mutex);
+    if (job->out.empty()) return job->state == GEN_RUNNING ? 0 : -1;
+    std::string &piece = job->out.front();
+    const size_t n = std::min(piece.size(), (size_t)cap - 1);
+    memcpy(out, piece.data(), n);
+    out[n] = '\0';
+    if (n < piece.size()) {
+        piece.erase(0, n);
+    } else {
+        job->out.pop_front();
+    }
+    return (int)n;
+}
+
+// Queues a generation. Null (with plm_last_error set) when it can't start.
+static GenJobPtr submit_job(const char **roles, const char **contents,
+                            int n_messages, double temperature, double top_p,
+                            int top_k, double min_p, double repeat_penalty,
                             int repeat_last_n, int max_tokens) {
-    background_generate(std::move(roles), std::move(contents), temperature,
-                        top_p, top_k, min_p, repeat_penalty, repeat_last_n,
-                        max_tokens);
+    std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
+    if (!g_model || !g_ctx) {
+        set_error("No model loaded");
+        return nullptr;
+    }
+    if (n_messages <= 0) {
+        set_error("Invalid generation arguments");
+        return nullptr;
+    }
+    auto job = std::make_shared<GenJob>();
+    job->id = g_next_job_id++;
+    for (int i = 0; i < n_messages; i++) {
+        job->roles.emplace_back(roles[i] ? roles[i] : "user");
+        job->contents.emplace_back(contents[i] ? contents[i] : "");
+    }
+    job->temperature = temperature;
+    job->top_p = top_p;
+    job->top_k = top_k;
+    job->min_p = min_p;
+    job->repeat_penalty = repeat_penalty;
+    job->repeat_last_n = repeat_last_n;
+    job->max_tokens = max_tokens;
+
+    if (!g_scheduler.joinable()) {
+        g_scheduler_exit = false;
+        g_scheduler = std::thread(scheduler_loop);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_jobs_mutex);
+        g_job_queue.push_back(job);
+    }
+    g_jobs_cv.notify_all();
+    return job;
 }
 
 // ── C ABI ───────────────────────────────────────────────────────────────────
@@ -671,21 +954,25 @@ void plm_set_quiet(int quiet) {
 // request prefill its whole prompt, like the old stateless behaviour.
 void plm_set_prefix_reuse(int enabled) { g_prefix_reuse = enabled != 0; }
 
-// Drops the cached KV state (e.g. when the user switches chat sessions).
+// Drops the cached KV state of finished chats. Running ones are untouched.
 void plm_reset_conversation() {
     std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
-    // Never touch the cache under a running generation: it keeps appending
-    // to g_seq_tokens, so clearing now would leave only its suffix behind
-    // and the next request would mistake it for a prefix from position 0.
-    if (g_generating) {
-        g_force_clear = true;
-        return;
-    }
+    // No scheduler means nothing was ever generated, so nothing is cached.
+    if (!g_scheduler.joinable()) return;
     {
-        std::lock_guard<std::mutex> lock(g_seq_mutex);
-        g_seq_tokens.clear();
+        std::lock_guard<std::mutex> lock(g_jobs_mutex);
+        g_clear_idle = true;
     }
-    if (g_ctx) llama_memory_clear(llama_get_memory(g_ctx), true);
+    g_jobs_cv.notify_all();
+}
+
+// How many chats may generate at once. Applies to the next model load.
+void plm_set_parallel(int count) { g_parallel = count > 0 ? count : 1; }
+
+// Slots the loaded model really got (0 without a model).
+int plm_parallel() {
+    std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
+    return g_ctx ? (int)llama_n_seq_max(g_ctx) : 0;
 }
 
 void plm_set_cluster(const char **endpoints, const float *weights, int count,
@@ -748,9 +1035,11 @@ int plm_gpu_count() {
     return (int)g_gpu_names.size();
 }
 
+// count 0 clears the selection (all GPUs); a single -1 means "no GPU".
 void plm_set_gpu_selection(const int *indices, int count) {
     std::lock_guard<std::mutex> lock(g_gpu_selection_mutex);
     g_gpu_selection.clear();
+    g_gpu_selection_set = indices && count > 0;
     for (int i = 0; i < count; ++i) {
         if (indices && indices[i] >= 0) g_gpu_selection.insert(indices[i]);
     }
@@ -765,10 +1054,15 @@ const char *plm_gpu_name(int index) {
 }
 
 uint64_t plm_gpu_free_memory(int index) {
-    refresh_gpu_info(false);
-    std::lock_guard<std::mutex> lock(g_gpu_info_mutex);
-    return index >= 0 && (size_t)index < g_gpu_free.size()
-               ? g_gpu_free[index]
+    // Queried live: this is how the user sees which card is busy right now.
+    const auto devices = gpu_devices();
+    size_t free = 0;
+    size_t total = 0;
+    if (index >= 0 && (size_t)index < devices.size()) {
+        ggml_backend_dev_memory(devices[index], &free, &total);
+    }
+    return index >= 0 && (size_t)index < devices.size()
+               ? free
                : 0;
 }
 
@@ -901,89 +1195,140 @@ const char *plm_load_error() {
 
 int plm_is_loaded() { return g_model ? 1 : 0; }
 
-// Stops a running generation or load.
-void plm_stop() { g_stop = true; }
+// Stops every running generation, or a load.
+void plm_stop() {
+    g_stop = true;
+    std::lock_guard<std::mutex> lock(g_jobs_mutex);
+    for (auto &entry : g_jobs) entry.second->stop = true;
+    for (auto &job : g_job_queue) job->stop = true;
+    std::lock_guard<std::mutex> single_lock(g_single_mutex);
+    if (g_single_job) g_single_job->stop = true;
+}
 
-// Starts an async chat generation. roles/contents are parallel arrays of
-// n_messages entries; they are copied, so Dart can free them after the call.
-// Tokens accumulate in an internal queue; Dart drains them via
-// plm_generate_take().
+// ── Parallel generation API ─────────────────────────────────────────────────
+
+// Starts one generation and returns its id (> 0), or -1 on failure.
+// roles/contents are parallel arrays of n_messages entries; they are copied.
+// Finish every id with plm_gen_release().
+int plm_gen_start(const char **roles, const char **contents, int n_messages,
+                  double temperature, double top_p, int top_k, double min_p,
+                  double repeat_penalty, int repeat_last_n, int max_tokens) {
+    auto job = submit_job(roles, contents, n_messages, temperature, top_p,
+                          top_k, min_p, repeat_penalty, repeat_last_n,
+                          max_tokens);
+    if (!job) return -1;
+    std::lock_guard<std::mutex> lock(g_jobs_mutex);
+    g_jobs[job->id] = job;
+    return job->id;
+}
+
+// 0 = unknown id, 1 = running, 2 = success, 3 = failed
+int plm_gen_state(int id) {
+    auto job = find_job(id);
+    return job ? job->state.load() : GEN_IDLE;
+}
+
+// 1 while the generation waits for a free slot or for KV space.
+int plm_gen_waiting(int id) {
+    auto job = find_job(id);
+    return job && job->waiting ? 1 : 0;
+}
+
+// Tokens decoded so far (prompt and answer); grows while the job is alive.
+int plm_gen_progress(int id) {
+    auto job = find_job(id);
+    return job ? job->progress.load() : 0;
+}
+
+// Same contract as plm_generate_take(), for one generation.
+int plm_gen_take(int id, char *out, int cap) {
+    return take_piece(find_job(id), out, cap);
+}
+
+// Copies the error text into [out]; returns its length.
+int plm_gen_error(int id, char *out, int cap) {
+    auto job = find_job(id);
+    if (!out || cap <= 0) return 0;
+    std::string error;
+    if (job) {
+        std::lock_guard<std::mutex> lock(job->out_mutex);
+        error = job->error;
+    }
+    const size_t n = std::min(error.size(), (size_t)cap - 1);
+    memcpy(out, error.data(), n);
+    out[n] = '\0';
+    return (int)n;
+}
+
+void plm_gen_stop(int id) {
+    if (auto job = find_job(id)) job->stop = true;
+}
+
+// Forgets a generation, stopping it first when it still runs.
+void plm_gen_release(int id) {
+    std::lock_guard<std::mutex> lock(g_jobs_mutex);
+    const auto it = g_jobs.find(id);
+    if (it == g_jobs.end()) return;
+    it->second->stop = true;
+    g_jobs.erase(it);
+}
+
+// ── Single generation API (flint_server.dart, older app builds) ─────────────
+
+// Starts an async chat generation; drain it via plm_generate_take().
 // Returns 0 on success (poll plm_generate_state), -1 on immediate failure.
 int plm_generate_chat_start(const char **roles, const char **contents,
                             int n_messages, double temperature, double top_p,
                             int top_k, double min_p, double repeat_penalty,
                             int repeat_last_n, int max_tokens) {
-    std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
-    if (!g_model || !g_ctx) {
-        set_error("No model loaded");
-        return -1;
-    }
-    if (g_gen_state == 1) {
+    std::lock_guard<std::mutex> lock(g_single_mutex);
+    if (g_single_job && g_single_job->state == GEN_RUNNING) {
         set_error("A generation is already running");
         return -1;
     }
-    if (n_messages <= 0) {
-        set_error("Invalid generation arguments");
-        return -1;
-    }
-
-    std::vector<std::string> role_copy, content_copy;
-    role_copy.reserve(n_messages);
-    content_copy.reserve(n_messages);
-    for (int i = 0; i < n_messages; i++) {
-        role_copy.emplace_back(roles[i] ? roles[i] : "user");
-        content_copy.emplace_back(contents[i] ? contents[i] : "");
-    }
-
-    g_gen_state = 1; // synchronous, so a poll right after start sees "running"
-    g_gen_tokens = 0;
-    g_stop = false;
-    {
-        std::lock_guard<std::mutex> lock(g_token_mutex);
-        g_token_queue.clear();
-    }
-    {
-        std::lock_guard<std::mutex> lock(g_gen_error_mutex);
-        g_gen_error.clear();
-    }
-    std::thread(generate_launch, std::move(role_copy), std::move(content_copy),
-                temperature, top_p, top_k, min_p, repeat_penalty, repeat_last_n,
-                max_tokens)
-        .detach();
+    auto job = submit_job(roles, contents, n_messages, temperature, top_p,
+                          top_k, min_p, repeat_penalty, repeat_last_n,
+                          max_tokens);
+    if (!job) return -1;
+    g_single_job = job;
     return 0;
 }
 
-// 0 = idle, 1 = running, 2 = success, 3 = failed
-int plm_generate_state() { return g_gen_state; }
+static GenJobPtr single_job() {
+    std::lock_guard<std::mutex> lock(g_single_mutex);
+    return g_single_job;
+}
 
-int plm_generate_tokens() { return g_gen_tokens; }
+// 0 = idle, 1 = running, 2 = success, 3 = failed
+int plm_generate_state() {
+    auto job = single_job();
+    return job ? job->state.load() : GEN_IDLE;
+}
+
+int plm_generate_tokens() {
+    auto job = single_job();
+    return job ? job->n_tokens.load() : 0;
+}
 
 // Drains one token piece into [out] (capacity [cap] bytes).
-// Returns the piece length (>= 0), 0 while the queue is empty but the
-// generation still runs, and -1 once the generation finished and the queue
-// is drained.
+// Returns the piece length, 0 while the queue is empty but the generation
+// still runs, and -1 once it finished and the queue is drained.
 int plm_generate_take(char *out, int cap) {
-    std::lock_guard<std::mutex> lock(g_token_mutex);
-    if (g_token_queue.empty()) {
-        return g_gen_state == 1 ? 0 : -1;
-    }
-    const std::string &piece = g_token_queue.front();
-    size_t n = piece.size() < (size_t)cap ? piece.size() : (size_t)cap;
-    memcpy(out, piece.data(), n);
-    out[n] = '\0';
-    g_token_queue.pop_front();
-    return (int)n;
+    return take_piece(single_job(), out, cap);
 }
 
 const char *plm_generate_error() {
-    std::lock_guard<std::mutex> lock(g_gen_error_mutex);
-    return g_gen_error.c_str();
+    std::lock_guard<std::mutex> lock(g_single_mutex);
+    g_single_error.clear();
+    if (g_single_job) {
+        std::lock_guard<std::mutex> out_lock(g_single_job->out_mutex);
+        g_single_error = g_single_job->error;
+    }
+    return g_single_error.c_str();
 }
 
-int plm_tokens_used() {
-    if (!g_ctx) return 0;
-    return (int)llama_memory_seq_pos_max(llama_get_memory(g_ctx), 0) + 1;
-}
+// Context used by the generation that advanced last.
+int plm_tokens_used() { return g_ctx ? g_tokens_used.load() : 0; }
 
 int plm_context_size() {
     if (!g_ctx) return 0;
@@ -992,25 +1337,27 @@ int plm_context_size() {
 
 const char *plm_chat_template_source() { return g_template_source.c_str(); }
 
-// Frees the loaded model. Waits until any generation finished.
+// Frees the loaded model. Ends every generation first.
 void plm_free() {
     std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
     g_stop = true;
-    while (g_generating) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (g_scheduler.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(g_jobs_mutex);
+            g_scheduler_exit = true;
+        }
+        g_jobs_cv.notify_all();
+        g_scheduler.join();
     }
+    g_slots.clear();
+    g_tokens_used = 0;
+    g_clear_idle = false;
     g_tmpls.reset();
-    {
-        std::lock_guard<std::mutex> lock(g_seq_mutex);
-        g_seq_tokens.clear();
-    }
-    g_force_clear = false;
     if (g_ctx) llama_free(g_ctx);
     if (g_model) llama_model_free(g_model);
     g_ctx = nullptr;
     g_model = nullptr;
     g_load_state = 0;
-    g_gen_state = 0;
 }
 
 } // extern "C"

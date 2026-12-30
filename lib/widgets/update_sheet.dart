@@ -24,6 +24,7 @@ class UpdateSheet extends StatelessWidget {
       if (release == null) return const SizedBox.shrink();
       final state = updates.state.value;
       final downloading = state == UpdateState.downloading;
+      final verifying = state == UpdateState.verifying;
       final installing = state == UpdateState.installing;
 
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -114,9 +115,13 @@ class UpdateSheet extends StatelessWidget {
           ]),
         ] else ...[
           PrimaryButton(
-            label: installing ? 'Opening installer…' : 'Download & install',
+            label: verifying
+                ? 'Verifying update…'
+                : installing
+                    ? 'Opening installer…'
+                    : 'Download & install',
             icon: Icons.download_rounded,
-            busy: installing,
+            busy: installing || verifying,
             onPressed: updates.downloadAndInstall,
           ),
           const SizedBox(height: 10),

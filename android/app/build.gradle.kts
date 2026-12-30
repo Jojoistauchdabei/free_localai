@@ -46,7 +46,8 @@ extensions.configure<ApplicationExtension> {
         sourceSets.getByName("release").manifest.srcFile("src/play/AndroidManifest.xml")
     }
     buildFeatures { buildConfig = true }
-    compileSdk = 38
+    val appSdk = providers.gradleProperty("privatelmSdk").orNull?.toInt() ?: 37
+    compileSdk = appSdk
     ndkVersion = flutter.ndkVersion
 
         packaging {
@@ -67,10 +68,16 @@ extensions.configure<ApplicationExtension> {
     }
 
     defaultConfig {
-        applicationId = if (isTestPackage) "com.orailnoor.freelocalai.beta" else "com.orailnoor.privatelm"
+        // Test prereleases install next to the stable app, so they need their own ID.
+        applicationId = if (isTestPackage) {
+            "com.orailnoor.freelocalai.beta"
+        } else {
+            "com.orailnoor.privatelm" +
+                (providers.gradleProperty("privatelmApplicationIdSuffix").orNull ?: "")
+        }
         manifestPlaceholders["appLabel"] = if (isTestPackage) "Free Local AI Beta" else "PrivateLM"
         minSdk = 28
-        targetSdk = 38
+        targetSdk = appSdk
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true

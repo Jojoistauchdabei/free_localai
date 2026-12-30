@@ -5,7 +5,9 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/services/local_image_service.dart';
 import 'package:privatelm/services/mesh/mesh_logic.dart';
 import 'package:privatelm/services/mesh_service.dart';
 import 'package:privatelm/services/openai_server_service_io.dart';
@@ -195,6 +197,62 @@ void main() {
       return (res.statusCode, await res.transform(utf8.decoder).join()
           .timeout(const Duration(seconds: 5)));
     }
+
+    const images = '/v1/images/generations';
+    test('image-only servers advertise generation separately from vision', () async {
+      fake.isModelLoaded.value = false;
+      Get.put<LocalImageService>(FakeImage());
+      Future<Map> getJson(String path) async {
+        final req = await client.getUrl(Uri.parse('http://127.0.0.1:$port$path'));
+        final res = await req.close();
+        return jsonDecode(await res.transform(utf8.decoder).join()) as Map;
+      }
+
+      final models = await getJson('/v1/models');
+      expect(models['data'].single['type'], 'image_generation');
+      expect(models['data'].single['id'], 'sd');
+      final info = await getJson('/v1/server/capabilities');
+      expect(info['capabilities']['image_generation'], isTrue);
+      expect(info['capabilities']['image'], isFalse);
+      expect(info['capabilities']['text'], isFalse);
+    });
+
+    test('image requests enforce authorization and validate options', () async {
+      server.updateApiKey('secret');
+      expect((await post(images, {'prompt': 'sky'})).$1, 401);
+      server.updateApiKey(null);
+      expect((await post(images, {'prompt': 'sky'})).$1, 503);
+      final image = FakeImage();
+      Get.put<LocalImageService>(image);
+      for (final invalid in [
+        {'prompt': '  '},
+        {'prompt': 'bad\x00prompt'},
+        {'n': 2},
+        {'size': '512x256'},
+        {'response_format': 'url'},
+        {'stream': true},
+      ]) {
+        expect((await post(images, {'prompt': 'sky', ...invalid})).$1, 400);
+      }
+      expect((await post(images, {'prompt': 'sky', 'model': 'other'})).$1, 404);
+      expect(image.calls, 0);
+    });
+
+    test('image generation shares the server lease and recovers after failure', () async {
+      final image = FakeImage();
+      Get.put<LocalImageService>(image);
+      final pending = post(images, {'prompt': ' sky ', 'size': '512x512'});
+      await image.started.future.timeout(const Duration(seconds: 5));
+      expect(image.size, 512);
+      expect(image.prompt, 'sky');
+      expect((await post(images, {'prompt': 'second'})).$1, 429);
+      image.result.complete(null);
+      expect((await pending).$1, 500);
+      image.result = Completer()..complete(Uint8List.fromList([1, 2, 3]));
+      final (status, body) = await post(images, {'prompt': 'sky', 'model': 'sd'});
+      expect(status, 200);
+      expect(jsonDecode(body)['data'][0]['b64_json'], 'AQID');
+    });
 
     test('invalid max tokens and a non-user final message return 400', () async {
       final (badTokens, _) = await post('/v1/chat/completions', {
@@ -481,7 +539,6 @@ void main() {
   });
 
   group('system AI (Gemini Nano / Apple Intelligence)', () {
-    const json = {'Content-Type': 'application/json'};
     const channel = MethodChannel('com.orailnoor.privatelm/system_ai');
     late FakeInference fake;
     late SystemAiService system;
@@ -792,7 +849,10 @@ class FakeInference extends GetxService implements InferenceService {
     int? maxTokens,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
+    String? conversationId,
+    GenerationHandle? handle,
   }) async {
+    handle?.onCancel(stopGeneration);
     lastMaxTokens = maxTokens;
     lastSystemPrompt = systemPrompt;
     lastStop = stopSequences;
@@ -851,12 +911,46 @@ class FakeMesh extends GetxService implements MeshClusterService {
     List<Map<String, String>>? conversationHistory,
     int? maxTokens,
     void Function(String token)? onToken,
+    GenerationHandle? handle,
   }) async {
     lastNodeId = nodeId;
     lastSystemMode = systemMode;
     lastModelName = modelName;
     onToken?.call('remote ');
     return 'remote answer';
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class FakeImage extends GetxService implements LocalImageService {
+  @override
+  final isModelLoaded = true.obs;
+  @override
+  final isLoadingModel = false.obs;
+  @override
+  final loadedModelName = 'sd'.obs;
+  @override
+  bool get isBusy => false;
+
+  int calls = 0;
+  int? size;
+  String? prompt;
+  final started = Completer<void>();
+  var result = Completer<Uint8List?>();
+
+  @override
+  Future<Uint8List?> generateImage({
+    required String prompt,
+    int? size,
+    void Function(int, int)? onProgress,
+  }) {
+    calls++;
+    this.prompt = prompt;
+    this.size = size;
+    if (!started.isCompleted) started.complete();
+    return result.future;
   }
 
   @override

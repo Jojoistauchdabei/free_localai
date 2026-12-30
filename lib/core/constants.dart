@@ -78,18 +78,23 @@ class AppConstants {
   static const String keyContextSize = 'context_size';
   static const String keyHapticsEnabled = 'haptics_enabled';
   static const String keyAutoUpdateCheck = 'auto_update_check';
+  static const String keyLastCheckedVersion = 'last_checked_version';
   static const String keyLastUpdateCheck = 'last_update_check';
   static const String keyLastUpdatePrompt = 'last_update_prompt';
   static const String keySkippedUpdateVersion = 'skipped_update_version';
 
   /// GitHub repository whose releases ship the Android APKs.
-  static const String githubRepo = 'orailnoor/cross-platform-llm-client';
+  static const String githubRepo = String.fromEnvironment(
+    'PRIVATELM_UPDATE_REPO',
+    defaultValue: 'Jojoistauchdabei/free_localai',
+  );
   static const String keyServerApiKey = 'server_api_key';
   static const String keyServerUseApiKey = 'server_use_api_key';
   static const String keyServerAllowNetwork = 'server_allow_network';
   static const String keyClusterEnabled = 'cluster_enabled';
   static const String keyClusterWorkers = 'cluster_workers';
   static const String keyClusterGpuSelection = 'cluster_gpu_selection';
+  static const String keyClusterGpuNames = 'cluster_gpu_names';
   static const String keyClusterScheduleMode = 'cluster_schedule_mode';
   static const String keyClusterWorkerWeights = 'cluster_worker_weights';
   static const String keyClusterLocalWeight = 'cluster_local_weight';

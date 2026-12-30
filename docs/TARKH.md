@@ -9,6 +9,43 @@ OpenAI-kompatiblen HTTP-API. PrivateLM bindet sie auf zwei Wegen ein:
 | **Netzwerk** | Android, iPad, iPhone, Linux, macOS, Windows | Die App verbindet sich mit einem Tarkh-Server. Das Modell liegt nur auf dem Host-Gerät. |
 | **Lokal** | Android und Apple-Builds mit eingebetteter Engine | PrivateLM startet `quanta_core` auf dem Gerät. |
 
+## Qwen4 35B direkt in PrivateLM starten
+
+1. **Modelle → Import** öffnen. Unter Android per Ordnerimport die Dateien
+   `Qwen4-35B-A3B-Tarkh-v2-M.tarkh` und `qwen4_ple.tarkh` auswählen.
+   Im Tarkh-Ordner liegen sie unter `Android/media/dev.quanta.quanta_app/models`.
+   Der Import kopiert beide Dateien in den App-Speicher (rund 13 GiB).
+   Linux erkennt die Dateien im Unterordner `models` des Dokumentenordners.
+2. **Qwen4 35B-A3B (Tarkh M) → Load** wählen und auf „Loaded · Tarkh engine“ warten.
+3. **Chat** oder **Agent → Agent** öffnen. Der Agent verwendet denselben
+   lokalen Endpunkt. Die Modellansicht beendet die Engine beim Entladen.
+   Ein separat gestarteter Server ist für diesen Ablauf unnötig.
+
+Das CPU-Profil verwendet auf Android 2048 und unter Linux 4096 Kontexttokens.
+Für Qwen4 ist spekulatives Decoding in diesen Profilen deaktiviert.
+Die beiden Geräte rechnen unabhängig voneinander.
+Der Linux-App-Service verwendet standardmäßig einen Worker je physischem
+CPU-Kern, höchstens 12; Android bleibt bei 4 Workern.
+
+Der Menüeintrag „PrivateLM – Qwen4 Tarkh“ startet die App mit
+`PRIVATELM_TARKH_AUTOLOAD` für das installierte Qwen4-Modell. Die App lädt es
+nach dem ersten UI-Frame über den normalen Model-Controller, sodass Chat und
+Agent denselben eingebetteten Loopback-Server verwenden. Für eine andere Datei
+kann die Umgebungsvariable beim Start der App auf deren Modell-Dateinamen
+gesetzt werden.
+
+Linux-Builds finden `quanta_core` beim CMake-Aufruf über PATH oder
+`~/.local/bin` und kopieren die Datei ins Bundle. Ohne diese Datei bleibt
+der Servermodus verfügbar. Für Android vor dem APK-Build Abschnitt 4 beachten.
+Auf einem Entwicklungssystem mit SDK 37 kann der Android-Build mit
+`ORG_GRADLE_PROJECT_privatelmSdk=37` gestartet werden.
+
+## Optionaler Netzwerkbetrieb
+
+Für eine Installation des Qwen4-Tarkh-Servers samt Modell auf einem anderen
+Linux-Rechner oder einem bereits eingerichteten Proxmox-LXC siehe
+[SSH-Deployment](DEPLOY_TARKH_SSH.md).
+
 ## 1. Server starten (Host-Gerät)
 
 Auf einem Linux-Rechner / Raspberry Pi / Server:

@@ -6,6 +6,7 @@ import '../controllers/cloud_model_controller.dart';
 import '../controllers/home_controller.dart';
 import '../controllers/model_controller.dart';
 import '../controllers/settings_controller.dart';
+import '../services/local_network_access.dart';
 import '../services/mesh_service.dart';
 import '../core/ui.dart';
 import '../models/ai_model.dart';
@@ -1820,7 +1821,14 @@ class ModelView extends GetView<ModelController> {
     final models = controller.displayedModels
         .where((m) => controller.isDownloaded(m.filename))
         .toList();
-    if (models.isEmpty) return [_buildEmptyLibrary(context)];
+    if (models.isEmpty) {
+      // Models of other devices matter most when there is none here.
+      return [
+        _buildEmptyLibrary(context),
+        ..._buildSystemModels(context),
+        ..._buildMeshModels(context),
+      ];
+    }
     final t = AppTokens.of(context);
     final image = models.where(controller.isImageModel).toList();
     final vision = models
@@ -1925,7 +1933,17 @@ class ModelView extends GetView<ModelController> {
               title: 'No models shared yet',
               subtitle: mesh.clusterEnabled.value
                   ? 'Waiting for devices in the mesh…'
-                  : 'Turn on the device mesh to chat across devices',
+                  : 'Tap to turn on the device mesh and chat across devices',
+              onTap: mesh.clusterEnabled.value
+                  ? null
+                  : () async {
+                      if (await LocalNetworkAccess.ensure()) {
+                        await mesh.enableCluster();
+                      } else {
+                        showToast('Mesh is off', LocalNetworkAccess.denied,
+                            tone: ToastTone.warning);
+                      }
+                    },
             ),
           ]);
         }
@@ -2040,7 +2058,7 @@ class ModelView extends GetView<ModelController> {
             if (candidates.isEmpty)
               const AppNotice(
                 'No other device in the mesh can host image models right '
-                'now. Image models run on Android and iOS devices only.',
+                'now. Use Android, iOS or a desktop with sd-cli installed.',
                 icon: Icons.devices_other_rounded,
               )
             else

@@ -112,6 +112,74 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(run["status"], "done")
         self.assertIn('"test": true', run["output"])
 
+    def test_cancel_run_preserves_task_and_stops_subprocess(self):
+        self.login()
+        import shlex
+        started = Path(self.temp.name) / "started"
+        leaked = Path(self.temp.name) / "leaked"
+        # A child would write the marker if only the shell parent was stopped.
+        command = f"touch {shlex.quote(str(started))}; (sleep 1; touch {shlex.quote(str(leaked))}) & wait"
+        tid = self.client.post("/api/tasks", json={
+            "name": "cancellable", "prompt": command, "kind": "shell"
+        }).json()["id"]
+        rid = self.client.post(f"/api/tasks/{tid}/run").json()["run_id"]
+        for _ in range(100):
+            if started.exists(): break
+            time.sleep(.01)
+        self.assertTrue(started.exists())
+        self.assertEqual(self.client.get("/api/tasks").json()["tasks"][0]["active_run_id"], rid)
+        path = f"/api/tasks/{tid}/runs/{rid}/cancel"
+        self.assertEqual(self.client.post(path, headers={"Authorization": "Bearer invalid"}).status_code, 401)
+        result = self.client.post(path)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["status"], "cancelled")
+        self.assertEqual(self.wait_for_run(rid)["status"], "cancelled")
+        task = self.client.get("/api/tasks").json()["tasks"][0]
+        self.assertEqual(task["last_status"], "cancelled")
+        self.assertIsNone(task["active_run_id"])
+        time.sleep(1.05)
+        self.assertFalse(leaked.exists(), "subprocess child survived cancellation")
+        # Repeated cancellation of the old run never stops a subsequent run.
+        next_rid = self.client.post(f"/api/tasks/{tid}/run").json()["run_id"]
+        self.assertNotEqual(next_rid, rid)
+        self.assertEqual(self.client.post(path).json()["status"], "cancelled")
+        self.assertEqual(self.wait_for_run(next_rid)["status"], "done")
+        self.assertEqual(self.client.post(f"/api/tasks/{tid+1}/runs/{rid}/cancel").status_code, 404)
+        self.assertTrue(leaked.exists())
+
+    def test_cancel_after_shell_leader_exits(self):
+        self.login()
+        import shlex
+        started = Path(self.temp.name) / "leader-started"
+        leaked = Path(self.temp.name) / "leader-leaked"
+        command = f"(sleep 1; touch {shlex.quote(str(leaked))}) & touch {shlex.quote(str(started))}; exit 0"
+        tid = self.client.post("/api/tasks", json={
+            "name": "leader exit", "prompt": command, "kind": "shell"
+        }).json()["id"]
+        rid = self.client.post(f"/api/tasks/{tid}/run").json()["run_id"]
+        for _ in range(100):
+            if started.exists(): break
+            time.sleep(.01)
+        self.assertTrue(started.exists())
+        time.sleep(.1)  # leader exits while child still holds the pipe
+        result = self.client.post(f"/api/tasks/{tid}/runs/{rid}/cancel")
+        self.assertEqual(result.json()["status"], "cancelled")
+        time.sleep(1.05)
+        self.assertFalse(leaked.exists(), "descendant survived because group leader had exited")
+
+    def test_cancel_before_coroutine_starts(self):
+        self.login()
+        tid = self.client.post("/api/tasks", json={
+            "name": "queued", "prompt": "fake", "kind": "check"
+        }).json()["id"]
+        async def create_and_cancel():
+            rid = self.core.run_task(tid)
+            result = await self.core.task_cancel(tid, rid)
+            return rid, result
+        rid, result = self.client.portal.call(create_and_cancel)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(self.wait_for_run(rid)["status"], "cancelled")
+
     def test_hermes_failure_is_not_reported_as_done(self):
         self.login()
         tid = self.client.post("/api/tasks", json={

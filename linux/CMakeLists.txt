@@ -86,7 +86,9 @@ set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
-set(LLAMA_BUILD_MTMD OFF CACHE BOOL "" FORCE)
+# Image input. The video part would start ffmpeg as a subprocess.
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(GGML_RPC ON CACHE BOOL "" FORCE)
@@ -112,7 +114,7 @@ set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 add_subdirectory(${LLAMA_DIR} llama.cpp EXCLUDE_FROM_ALL)
 
 # The Flutter tool forces Debug for debug builds; keep the backend fast.
-foreach(_llama_target llama llama-common ggml ggml-base ggml-cpu)
+foreach(_llama_target llama llama-common mtmd ggml ggml-base ggml-cpu)
   target_compile_options(${_llama_target} PRIVATE -O3)
 endforeach()
 
@@ -120,9 +122,10 @@ add_library(plm_bridge SHARED ../bridge/plm_bridge.cpp)
 target_include_directories(plm_bridge PRIVATE
   ${LLAMA_DIR}/include
   ${LLAMA_DIR}/common
-  ${LLAMA_DIR}/ggml/include)
+  ${LLAMA_DIR}/ggml/include
+  ${LLAMA_DIR}/tools/mtmd)
 target_compile_features(plm_bridge PRIVATE cxx_std_17)
-target_link_libraries(plm_bridge PRIVATE llama llama-common ggml ggml-rpc)
+target_link_libraries(plm_bridge PRIVATE llama llama-common mtmd ggml ggml-rpc)
 if(GGML_VULKAN)
   target_link_libraries(plm_bridge PRIVATE ggml-vulkan)
 endif()
@@ -132,7 +135,7 @@ set_target_properties(plm_bridge PROPERTIES INSTALL_RPATH "$ORIGIN")
 # The bridge and llama.cpp are installed side by side in bundle/lib.  Without
 # an RPATH on the shared libraries themselves, loading the bridge from Dart
 # fails even though all dependencies are present in the bundle.
-foreach(_llama_target llama llama-common ggml ggml-base ggml-cpu ggml-rpc)
+foreach(_llama_target llama llama-common mtmd ggml ggml-base ggml-cpu ggml-rpc)
   set_target_properties(${_llama_target} PROPERTIES INSTALL_RPATH "$ORIGIN")
 endforeach()
 
@@ -190,7 +193,7 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "Debug")
 endif()
 
 # llama.cpp backend libs + bridge, next to the app binary.
-install(TARGETS plm_bridge llama llama-common ggml ggml-base ggml-cpu ggml-rpc
+install(TARGETS plm_bridge llama llama-common mtmd ggml ggml-base ggml-cpu ggml-rpc
   LIBRARY DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 if(GGML_VULKAN)

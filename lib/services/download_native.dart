@@ -200,8 +200,11 @@ Future<String> downloadModel({
 
     if (savePath.toLowerCase().endsWith('.zip')) {
       final modelsDir = finalFile.parent.path;
-      extractFileToDisk(savePath, modelsDir);
-      await File(savePath).delete();
+      try {
+        await extractFileToDisk(savePath, modelsDir, throwOnError: true);
+      } finally {
+        await File(savePath).delete();
+      }
     }
 
     _cancelTokens.remove(filename);
@@ -234,6 +237,15 @@ void pauseDownload(String filename) {
 Future<void> deleteModel(String path) async {
   final file = File(path);
   if (await file.exists()) await file.delete();
+  // Core ML models are folders, unpacked from a .zip of the same name.
+  final folder = path.toLowerCase().endsWith('.zip')
+      ? path.substring(0, path.length - 4)
+      : path;
+  if (RegExp(r'[^\\/]\.(coreml|mlpackage|mlmodelc)$', caseSensitive: false)
+      .hasMatch(folder)) {
+    final dir = Directory(folder);
+    if (await dir.exists()) await dir.delete(recursive: true);
+  }
   final partFile = File('$path.part');
   if (await partFile.exists()) await partFile.delete();
   final partialDownload = File('$path$partialDownloadSuffix');

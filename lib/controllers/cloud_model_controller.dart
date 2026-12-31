@@ -465,8 +465,10 @@ class CloudModelController extends GetxController {
     isLoadingProvider[provider] = true;
     errorByProvider.remove(provider);
 
+    // Closed below, so a timed out request does not keep its connection.
+    final client = http.Client();
     try {
-      final response = await _requestModelList(provider)
+      final response = await _requestModelList(provider, client)
           .timeout(const Duration(seconds: 20));
       if (response.statusCode != 200) {
         final detail = '${response.statusCode}: ${_shortBody(response.body)}';
@@ -495,34 +497,36 @@ class CloudModelController extends GetxController {
         details: e,
       );
     } finally {
+      client.close();
       isLoadingProvider[provider] = false;
     }
   }
 
-  Future<http.Response> _requestModelList(String provider) {
+  Future<http.Response> _requestModelList(
+      String provider, http.Client client) {
     switch (provider) {
       case 'openrouter':
-        return http.get(
+        return client.get(
           Uri.parse('${AppConstants.openRouterEndpoint}/models'),
           headers: {'Authorization': 'Bearer ${apiKeyFor(provider)}'},
         );
       case 'deepseek':
-        return http.get(
+        return client.get(
           Uri.parse('${AppConstants.deepSeekEndpoint}/models'),
           headers: {'Authorization': 'Bearer ${apiKeyFor(provider)}'},
         );
       case 'google':
-        return http.get(
+        return client.get(
           Uri.parse(AppConstants.googleEndpoint),
           headers: {'x-goog-api-key': apiKeyFor(provider)},
         );
       case 'nvidia':
-        return http.get(
+        return client.get(
           Uri.parse('${AppConstants.nvidiaEndpoint}/models'),
           headers: {'Authorization': 'Bearer ${apiKeyFor(provider)}'},
         );
       default:
-        return http.get(
+        return client.get(
           Uri.parse('https://api.openai.com/v1/models'),
           headers: {'Authorization': 'Bearer ${apiKeyFor(provider)}'},
         );

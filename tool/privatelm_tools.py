@@ -121,7 +121,7 @@ def names_of(schema):
 def describe(fn, schema):
     """One line of the engine's tool list. Long texts only cost reading time."""
     def short(prop):
-        prop = {k: v for k, v in prop.items() if k in ('type', 'enum', 'items', 'properties', 'required', 'description')}
+        prop = {k: v for k, v in prop.items() if k in ('type', 'enum', 'anyOf', 'oneOf', 'items', 'properties', 'required', 'description')}
         if len(prop.get('description', '')) > 160:
             prop['description'] = prop['description'][:160]
         return prop
@@ -143,10 +143,14 @@ def from_engine(schemas, name, args):
     out = {}
     for key, value in args.items():
         key = back.get(key, key)
-        kind = schema.get('properties', {}).get(key, {}).get('type', 'string')
-        if kind != 'string':
+        prop = schema.get('properties', {}).get(key, {})
+        # Text wins where the schema allows it, e.g. for "string or null".
+        if prop.get('type') != 'string' and (
+                value == 'null' or not Draft202012Validator(prop).is_valid(value)):
             try:
-                value = strict_json(value)
+                parsed = strict_json(value)
+                if parsed is not None or Draft202012Validator(prop).is_valid(None):
+                    value = parsed
             except ValueError:
                 pass  # Validation names the problem.
         out[key] = value
@@ -367,7 +371,8 @@ def ended(messages, text=''):
 PROMISE = re.compile(r"\b(ich (werde|schreibe|erstelle|lege|rufe|führe|prüfe|korrigiere|lese|beginne|ändere)\b"
                      r"|(jetzt|zuerst|nun|danach|anschließend|als nächstes) (werde|schreibe|erstelle|lege|rufe|führe|"
                      r"prüfe|korrigiere|lese|beginne|ändere) ich\b|i'll\b|i will\b|let me\b|i am going to\b)", re.I)
-FILE_NAME = re.compile(r'[\w/-]+\.[A-Za-z]{1,5}\b')
+# Bounded, since a long hex or base64 text would take minutes otherwise.
+FILE_NAME = re.compile(r'(?<![\w/-])[\w/-]{1,200}\.[A-Za-z]{1,5}\b')
 
 
 def promised(text):
@@ -381,11 +386,13 @@ def only_shown(messages, schemas, text):
     if 'write' not in schemas or files or commands:
         return None
     shown = max(re.findall(r'```[^\n]*\n(.*?)(?:```|\Z)', text, re.S), key=len, default='')
+    if len(shown) <= 400:
+        return None
     asked = next((m['content'] for m in reversed(messages) if m['role'] == 'user'), '')
     if isinstance(asked, list):
         asked = ' '.join(part.get('text', '') for part in asked)
     names = FILE_NAME.findall(asked)
-    return names[0] if names and len(shown) > 400 else None
+    return names[0] if names else None
 
 
 def way_out(messages, calls, fn, attempt):
@@ -614,9 +621,11 @@ async def ask_once(session, msgs, limit):
         answer = strict_json(raw_answer)
         turn, = answer['choices']
         message = turn['message']
-        if (answer['model'] != MODEL or turn['index'] != 0 or turn['finish_reason'] != 'stop'
+        if (answer['model'] != MODEL or turn['index'] != 0 or turn['finish_reason'] not in ('stop', 'length')
                 or message['role'] != 'assistant' or 'tool_calls' in message
-                or 'function_call' in message or not isinstance(message['content'], str)):
+                or 'function_call' in message or not isinstance(message['content'], str)
+                # The engine marks calls it cut off itself, so this one is broken.
+                or turn['finish_reason'] == 'length' and message['content'].startswith(CALL)):
             raise ValueError()
     except Exception:
         return None, invalid_output(), False

@@ -13,6 +13,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io' show gzip;
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -54,6 +55,14 @@ class ChatSyncCodec {
     return Map<String, dynamic>.from(
         jsonDecode(utf8.decode(gzip.decode(plain))) as Map);
   }
+
+  /// Encryption takes about half a second per MB on a PC and longer on a
+  /// phone, so history data is handled outside the UI thread.
+  Future<Uint8List> sealInBackground(Map<String, dynamic> data) =>
+      Isolate.run(() => seal(data));
+
+  Future<Map<String, dynamic>> openInBackground(List<int> envelope) =>
+      Isolate.run(() => open(envelope));
 
   GCMBlockCipher _cipher(bool encrypt, Uint8List nonce) =>
       GCMBlockCipher(AESEngine())
@@ -123,10 +132,13 @@ class ChatSyncStore {
         } else if (request['op'] == 'pull')
           'chats': _export([
             for (final id in (request['ids'] as List? ?? const [])) '$id',
-          ]),
+          ], request['after'] is Map ? request['after'] as Map : null),
       };
 
-  List<Map<String, dynamic>> _export(List<String> ids) {
+  /// [after] holds the last message id a peer already received per chat. Such
+  /// a peer gets a big chat in parts, marked with `more`. Older peers don't
+  /// send it and would take a part for the whole chat.
+  List<Map<String, dynamic>> _export(List<String> ids, Map? after) {
     final sessions = {
       for (final s in _hive.getAllSessions()) '${s['id']}': s,
     };
@@ -135,8 +147,21 @@ class ChatSyncStore {
     for (final id in ids) {
       final session = sessions[id];
       if (session == null) continue;
+      final stored = _hive.getMessagesForChat(id);
+      final from = after?[id];
+      if (after != null) {
+        stored.sort((a, b) => '${a['id']}'.compareTo('${b['id']}'));
+        if (from is String) {
+          stored.removeWhere((m) => '${m['id']}'.compareTo(from) <= 0);
+        }
+      }
+      var count = 0;
+      while (count < stored.length && (after == null || size <= maxBatchChars)) {
+        final m = stored[count++];
+        size += '${m['content']}'.length + '${m['imageBase64'] ?? ''}'.length;
+      }
       final messages = [
-        for (final m in _hive.getMessagesForChat(id))
+        for (final m in stored.take(count))
           // Paths only mean something on this device.
           {
             for (final e in m.entries)
@@ -155,10 +180,8 @@ class ChatSyncStore {
         },
         'messages': messages,
         'deletedMessages': _hive.deletedMessagesOf(id),
+        if (count < stored.length) 'more': true,
       });
-      for (final m in messages) {
-        size += '${m['content']}'.length + '${m['imageBase64'] ?? ''}'.length;
-      }
       if (size > maxBatchChars) break;
     }
     return out;
@@ -180,13 +203,24 @@ class ChatSyncStore {
       for (final e in (theirs['chats'] as Map? ?? const {}).entries)
         if (mine[e.key] != e.value && !gone.containsKey(e.key)) '${e.key}',
     ];
+    final after = <String, String>{};
     while (wanted.isNotEmpty) {
-      final answer = await ask({'op': 'pull', 'ids': wanted});
+      final answer = await ask({'op': 'pull', 'ids': wanted, 'after': after});
       final chats = (answer['chats'] as List? ?? const []).whereType<Map>();
       if (chats.isEmpty) return null; // deleted there meanwhile
       for (final chat in chats) {
         final id = await _merge(chat, result);
-        if (id == null || !wanted.remove(id)) return null;
+        if (id == null || !wanted.contains(id)) return null;
+        final last = chat['more'] == true
+            ? (chat['messages'] as List?)?.whereType<Map>().lastOrNull
+            : null;
+        if (last == null) {
+          wanted.remove(id);
+        } else {
+          final next = '${last['id']}';
+          if (next.compareTo(after[id] ?? '') <= 0) return null;
+          after[id] = next;
+        }
       }
     }
     return theirs['rev'] as String?;

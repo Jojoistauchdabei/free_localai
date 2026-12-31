@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpClient;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 
 import '../core/constants.dart';
 import 'generation_handle.dart';
@@ -12,11 +15,18 @@ import 'openai_compatible_endpoint.dart';
 
 /// Cloud API service supporting native and OpenAI-compatible providers.
 class CloudService extends GetxService {
-  CloudService({this.confirmSharing});
+  CloudService({this.confirmSharing, http.Client Function()? newClient})
+      : _newClient = newClient ?? _defaultClient;
+
+  final http.Client Function() _newClient;
+
+  static http.Client _defaultClient() => kIsWeb
+      ? http.Client()
+      : IOClient(HttpClient()..connectionTimeout = _connectTimeout);
 
   final Future<bool> Function(String destination)? confirmSharing;
   final allowedDestination = RxnString();
-  bool _confirming = false;
+  Future<bool>? _confirming;
   int _revision = 0;
 
   String get _destination => _provider == 'custom'
@@ -37,23 +47,26 @@ class CloudService extends GetxService {
   }
 
   Future<bool> requestAccess() async {
-    if (!isConfigured || _confirming) return false;
+    if (!isConfigured || _confirming != null) return false;
     if (!requiresConsent) return true;
+    try {
+      return await (_confirming = _askConsent());
+    } finally {
+      _confirming = null;
+    }
+  }
+
+  Future<bool> _askConsent() async {
     final destination = _destination;
     final revision = _revision;
-    _confirming = true;
-    try {
-      if (!await confirmSharing!(destination) ||
-          revision != _revision ||
-          !isConfigured ||
-          destination != _destination) {
-        return false;
-      }
-      allowedDestination.value = destination;
-      return true;
-    } finally {
-      _confirming = false;
+    if (!await confirmSharing!(destination) ||
+        revision != _revision ||
+        !isConfigured ||
+        destination != _destination) {
+      return false;
     }
+    allowedDestination.value = destination;
+    return true;
   }
 
   final HiveService _hive = Get.find<HiveService>();
@@ -139,6 +152,12 @@ class CloudService extends GetxService {
   static const _connectTimeout = Duration(seconds: 30);
   static const _responseTimeout = Duration(seconds: 120);
 
+  /// Own servers may read a long prompt, or write the whole answer, before
+  /// they send a single byte.
+  Duration get _firstByteTimeout => _provider == 'custom'
+      ? const Duration(minutes: 10)
+      : _responseTimeout;
+
   /// Max gap between streamed chunks. Not const so tests can shorten it.
   static Duration streamIdleTimeout = const Duration(seconds: 60);
 
@@ -146,8 +165,32 @@ class CloudService extends GetxService {
     Uri url, {
     Map<String, String>? headers,
     Object? body,
+    GenerationHandle? handle,
   }) =>
-      http.post(url, headers: headers, body: body).timeout(_responseTimeout);
+      _withClient(
+        handle,
+        (client) => client
+            .post(url, headers: headers, body: body)
+            .timeout(_responseTimeout),
+      );
+
+  /// Runs one request on its own connection. Cancelling [handle], [cancel]
+  /// and a timeout all close it, so the provider stops generating.
+  Future<T> _withClient<T>(
+    GenerationHandle? handle,
+    Future<T> Function(http.Client client) body,
+  ) async {
+    final client = _newClient();
+    _activeClients.add(client);
+    final unregister = handle?.onCancel(client.close);
+    try {
+      return await body(client);
+    } finally {
+      unregister?.call();
+      _activeClients.remove(client);
+      client.close();
+    }
+  }
 
   /// Aborts every response in progress. Closing a client drops the
   /// connection, so the provider stops generating (and billing). To stop one
@@ -177,11 +220,13 @@ class CloudService extends GetxService {
           : 'ERROR: No API key configured for $_provider. Go to Settings.';
     }
 
-    if (requiresConsent && !await requestAccess()) {
+    // Requests that arrive while the question is open share its answer.
+    if (requiresConsent && !await (_confirming ?? requestAccess())) {
       return 'ERROR: Cloud sharing was not approved.';
     }
     if (!isConfigured || requiresConsent)
       return 'ERROR: Cloud settings changed.';
+    if (handle?.isCancelled ?? false) return _stopped;
 
     try {
       if (onToken != null && _supportsStreaming) {
@@ -205,6 +250,7 @@ class CloudService extends GetxService {
             imageBase64,
             temperature,
             maxTokens,
+            handle,
           );
         case 'google':
           return await _sendGoogle(
@@ -212,17 +258,25 @@ class CloudService extends GetxService {
             imageBase64,
             temperature,
             maxTokens,
+            handle,
           );
         case 'kimi':
-          return await _sendKimi(messages, imageBase64, temperature, maxTokens);
+          return await _sendKimi(
+            messages,
+            imageBase64,
+            temperature,
+            maxTokens,
+            handle,
+          );
         case 'stability':
-          return await _sendStability(messages);
+          return await _sendStability(messages, handle);
         case 'nvidia':
           return await _sendNvidia(
             messages,
             imageBase64,
             temperature,
             maxTokens,
+            handle,
           );
         case 'openrouter':
           return await _sendOpenRouter(
@@ -230,6 +284,7 @@ class CloudService extends GetxService {
             imageBase64,
             temperature,
             maxTokens,
+            handle,
           );
         case 'deepseek':
           return await _sendDeepSeek(
@@ -237,6 +292,7 @@ class CloudService extends GetxService {
             imageBase64,
             temperature,
             maxTokens,
+            handle,
           );
         case 'custom':
           return await _sendCustomOpenAICompatible(
@@ -244,6 +300,7 @@ class CloudService extends GetxService {
             imageBase64,
             temperature,
             maxTokens,
+            handle,
           );
         default:
           return await _sendOpenAI(
@@ -251,17 +308,22 @@ class CloudService extends GetxService {
             imageBase64,
             temperature,
             maxTokens,
+            handle,
           );
       }
     } on TimeoutException {
+      if (handle?.isCancelled ?? false) return _stopped;
       Get.find<AppLogService>().warning('Cloud API request timed out');
       return "ERROR: $_providerLabel didn't respond in time. Check your "
           'connection and try again.';
     } catch (e) {
+      if (handle?.isCancelled ?? false) return _stopped;
       Get.find<AppLogService>().error('Cloud API request failed', details: e);
       return 'ERROR: Cloud API request failed — $e';
     }
   }
+
+  static const _stopped = 'ERROR: Stopped.';
 
   bool get _supportsStreaming =>
       _provider == 'openai' ||
@@ -333,6 +395,7 @@ class CloudService extends GetxService {
     String? imageBase64,
     double? temperature,
     int? maxTokens,
+    GenerationHandle? handle,
   ) async {
     final apiMessages = <Map<String, dynamic>>[];
 
@@ -356,6 +419,7 @@ class CloudService extends GetxService {
     }
 
     final response = await _post(
+      handle: handle,
       Uri.parse(AppConstants.openaiEndpoint),
       headers: {
         'Authorization': 'Bearer $_apiKey',
@@ -384,6 +448,7 @@ class CloudService extends GetxService {
     String? imageBase64,
     double? temperature,
     int? maxTokens,
+    GenerationHandle? handle,
   ) async {
     // Extract system message
     String? systemMsg;
@@ -426,6 +491,7 @@ class CloudService extends GetxService {
     if (systemMsg != null) body['system'] = systemMsg;
 
     final response = await _post(
+      handle: handle,
       Uri.parse(AppConstants.anthropicEndpoint),
       headers: {
         'x-api-key': _apiKey,
@@ -451,6 +517,7 @@ class CloudService extends GetxService {
     String? imageBase64,
     double? temperature,
     int? maxTokens,
+    GenerationHandle? handle,
   ) async {
     final parts = <Map<String, dynamic>>[];
 
@@ -471,6 +538,7 @@ class CloudService extends GetxService {
     final url = '${AppConstants.googleEndpoint}/$_model:generateContent';
 
     final response = await _post(
+      handle: handle,
       Uri.parse(url),
       headers: {'Content-Type': 'application/json', 'x-goog-api-key': _apiKey},
       body: jsonEncode({
@@ -489,12 +557,26 @@ class CloudService extends GetxService {
     }
 
     final data = jsonDecode(response.body);
-    final candidates = data['candidates'] as List?;
-    if (candidates != null && candidates.isNotEmpty) {
-      final contentParts = candidates[0]['content']['parts'] as List;
-      return contentParts.map((p) => p['text'] ?? '').join('');
+    // `parts` is missing when thinking used up the limit or a filter stopped
+    // the answer.
+    final candidates = data['candidates'];
+    final candidate =
+        candidates is List && candidates.isNotEmpty ? candidates.first : null;
+    final answer = candidate is Map ? candidate['content'] : null;
+    final answerParts = answer is Map ? answer['parts'] : null;
+    final text = answerParts is List
+        ? answerParts.map((p) => p['text'] ?? '').join()
+        : '';
+    if (text.isNotEmpty) return text;
+    final reason = candidate is Map
+        ? candidate['finishReason']
+        : data['promptFeedback']?['blockReason'];
+    if (reason == 'MAX_TOKENS') {
+      return 'ERROR: Google reached the token limit before it answered. '
+          'Raise the maximum tokens in Settings.';
     }
-    return '';
+    return 'ERROR: Google returned an empty response'
+        '${reason == null ? '' : ' ($reason)'}.';
   }
 
   // ─── Kimi (Moonshot AI — OpenAI-compatible) ─────
@@ -504,6 +586,7 @@ class CloudService extends GetxService {
     String? imageBase64,
     double? temperature,
     int? maxTokens,
+    GenerationHandle? handle,
   ) async {
     final apiMessages = <Map<String, dynamic>>[];
 
@@ -512,6 +595,7 @@ class CloudService extends GetxService {
     }
 
     final response = await _post(
+      handle: handle,
       Uri.parse(AppConstants.kimiEndpoint),
       headers: {
         'Authorization': 'Bearer $_apiKey',
@@ -538,6 +622,7 @@ class CloudService extends GetxService {
     String? imageBase64,
     double? temperature,
     int? maxTokens,
+    GenerationHandle? handle,
   ) async {
     final apiMessages = <Map<String, dynamic>>[];
 
@@ -561,6 +646,7 @@ class CloudService extends GetxService {
     }
 
     final response = await _post(
+      handle: handle,
       Uri.parse('${AppConstants.nvidiaEndpoint}/chat/completions'),
       headers: {
         'Authorization': 'Bearer $_apiKey',
@@ -587,8 +673,10 @@ class CloudService extends GetxService {
     String? imageBase64,
     double? temperature,
     int? maxTokens,
+    GenerationHandle? handle,
   ) async {
     return _sendOpenAICompatible(
+      handle: handle,
       endpoint: '${AppConstants.openRouterEndpoint}/chat/completions',
       providerLabel: 'OpenRouter',
       messages: messages,
@@ -607,8 +695,10 @@ class CloudService extends GetxService {
     String? imageBase64,
     double? temperature,
     int? maxTokens,
+    GenerationHandle? handle,
   ) async {
     return _sendOpenAICompatible(
+      handle: handle,
       endpoint: '${AppConstants.deepSeekEndpoint}/chat/completions',
       providerLabel: 'DeepSeek',
       messages: messages,
@@ -623,8 +713,10 @@ class CloudService extends GetxService {
     String? imageBase64,
     double? temperature,
     int? maxTokens,
+    GenerationHandle? handle,
   ) async {
     return _sendOpenAICompatible(
+      handle: handle,
       endpoint: _openAICompatibleEndpoint,
       providerLabel:
           _hive.getSetting(AppConstants.keyCustomCloudName) ?? 'Custom API',
@@ -642,6 +734,7 @@ class CloudService extends GetxService {
     required String? imageBase64,
     required double? temperature,
     required int? maxTokens,
+    required GenerationHandle? handle,
     Map<String, String> extraHeaders = const {},
   }) async {
     final apiMessages = <Map<String, dynamic>>[];
@@ -662,21 +755,15 @@ class CloudService extends GetxService {
       'temperature': temperature ?? AppConstants.defaultTemperature,
       'max_tokens': maxTokens ?? AppConstants.defaultMaxTokens,
     });
-    final client = http.Client();
-    _activeClients.add(client);
-    try {
-      final response = await client.send(request).timeout(_responseTimeout);
-      final body = await response.stream.bytesToString().timeout(
-            _responseTimeout,
-          );
+    final timeout = _firstByteTimeout;
+    return _withClient(handle, (client) async {
+      final response = await client.send(request).timeout(timeout);
+      final body = await response.stream.bytesToString().timeout(timeout);
       if (response.statusCode != 200) {
         return 'ERROR: $providerLabel returned ${response.statusCode} — $body';
       }
       return _parseCompatibleReply(body, providerLabel);
-    } finally {
-      _activeClients.remove(client);
-      client.close();
-    }
+    });
   }
 
   Future<String> _streamOpenAICompatible({
@@ -707,11 +794,11 @@ class CloudService extends GetxService {
       'stream': true,
     });
 
-    final client = http.Client();
-    _activeClients.add(client);
-    final unregister = handle?.onCancel(client.close);
-    try {
-      final response = await client.send(request).timeout(_connectTimeout);
+    final firstByteTimeout = _firstByteTimeout;
+    return _withClient(handle, (client) async {
+      // Completes with the headers, which some servers only send together
+      // with the first token.
+      final response = await client.send(request).timeout(firstByteTimeout);
       if (response.statusCode != 200) {
         final body = await response.stream.bytesToString().timeout(
               streamIdleTimeout,
@@ -725,62 +812,76 @@ class CloudService extends GetxService {
         'application/json',
       )) {
         final body = await response.stream.bytesToString().timeout(
-              _responseTimeout,
+              firstByteTimeout,
             );
         final reply = _parseCompatibleReply(body, providerLabel);
         if (!reply.startsWith('ERROR:')) onToken(reply);
         return reply;
       }
       final buffer = StringBuffer();
-      final lines = response.stream
-          .timeout(streamIdleTimeout)
-          .transform(utf8.decoder)
-          .transform(const LineSplitter());
+      final lines = StreamIterator(
+        response.stream
+            .transform(utf8.decoder)
+            .transform(const LineSplitter()),
+      );
 
       // Providers can fail after the 200 (rate limits, moderation, upstream
       // errors) by sending an error event, or just drop the connection. Track
       // both so they aren't shown as a normal, complete reply.
       var finished = false;
+      var started = false;
       String? streamError;
 
-      await for (final line in lines) {
-        final trimmed = line.trim();
-        if (trimmed.isEmpty || !trimmed.startsWith('data:')) continue;
+      try {
+        while (await lines
+            .moveNext()
+            .timeout(started ? streamIdleTimeout : firstByteTimeout)) {
+          final trimmed = lines.current.trim();
+          if (trimmed.isEmpty || !trimmed.startsWith('data:')) continue;
 
-        final payload = trimmed.substring(5).trim();
-        if (payload == '[DONE]') {
-          finished = true;
-          break;
-        }
+          started = true;
+          final payload = trimmed.substring(5).trim();
+          if (payload == '[DONE]') {
+            finished = true;
+            break;
+          }
 
-        Map? data;
-        try {
-          final decoded = jsonDecode(payload);
-          if (decoded is Map) data = decoded;
-        } catch (_) {
-          continue; // Malformed keep-alive chunk.
-        }
-        if (data == null) continue;
+          Map? data;
+          try {
+            final decoded = jsonDecode(payload);
+            if (decoded is Map) data = decoded;
+          } catch (_) {
+            continue; // Malformed keep-alive chunk.
+          }
+          if (data == null) continue;
 
-        final error = data['error'];
-        if (error != null) {
-          streamError = error is Map
-              ? '${error['message'] ?? error['code'] ?? error}'
-              : '$error';
-          break;
-        }
+          final error = data['error'];
+          if (error != null) {
+            streamError = error is Map
+                ? '${error['message'] ?? error['code'] ?? error}'
+                : '$error';
+            break;
+          }
 
-        final choices = data['choices'];
-        final choice =
-            choices is List && choices.isNotEmpty ? choices.first : null;
-        if (choice is! Map) continue;
-        if (choice['finish_reason'] != null) finished = true;
-        final delta = choice['delta'];
-        final token = delta is Map ? delta['content']?.toString() : null;
-        if (token != null && token.isNotEmpty) {
-          buffer.write(token);
-          onToken(token);
+          final choices = data['choices'];
+          final choice =
+              choices is List && choices.isNotEmpty ? choices.first : null;
+          if (choice is! Map) continue;
+          if (choice['finish_reason'] != null) finished = true;
+          final delta = choice['delta'];
+          final token = delta is Map ? delta['content']?.toString() : null;
+          if (token != null && token.isNotEmpty) {
+            buffer.write(token);
+            onToken(token);
+          }
         }
+      } catch (e) {
+        // Keep the text the user has already read; it is marked as cut off.
+        if (buffer.isEmpty || (handle?.isCancelled ?? false)) rethrow;
+        Get.find<AppLogService>()
+            .warning('Cloud API stream was cut off', details: e);
+      } finally {
+        unawaited(lines.cancel().catchError((_) {}));
       }
 
       final text = buffer.toString();
@@ -796,11 +897,7 @@ class CloudService extends GetxService {
         return '$text\n\n⚠️ The response was cut off before it finished.';
       }
       return text;
-    } finally {
-      unregister?.call();
-      _activeClients.remove(client);
-      client.close();
-    }
+    });
   }
 
   String _parseCompatibleReply(String body, String label) {
@@ -848,7 +945,10 @@ class CloudService extends GetxService {
 
   // ─── Stability AI (Image Generation) ────────────
 
-  Future<String> _sendStability(List<Map<String, String>> messages) async {
+  Future<String> _sendStability(
+    List<Map<String, String>> messages,
+    GenerationHandle? handle,
+  ) async {
     // Extract the latest user prompt for the image generation
     final userMessages = messages.where((m) => m['role'] == 'user').toList();
     if (userMessages.isEmpty) {
@@ -871,10 +971,14 @@ class CloudService extends GetxService {
     request.fields['model'] = _model;
     request.fields['output_format'] = 'jpeg';
 
-    final response = await request.send().timeout(_responseTimeout);
-    final responseBody = await response.stream.bytesToString().timeout(
-          _responseTimeout,
-        );
+    final response = await _withClient(
+      handle,
+      (client) => client
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(_responseTimeout),
+    );
+    final responseBody = response.body;
 
     if (response.statusCode != 200) {
       return 'ERROR: Stability AI returned ${response.statusCode} — $responseBody';

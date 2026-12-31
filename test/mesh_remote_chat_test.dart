@@ -39,9 +39,11 @@ class _Host extends InferenceService {
     String? imagePath,
     String? audioPath,
     int? maxTokens,
+    double? temperature,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     GenerationHandle? handle,
+    Map<String, dynamic>? jsonSchema,
   }) async {
     handles[prompt] = handle!;
     final wait = release[prompt] = Completer<void>();

@@ -169,6 +169,7 @@ class _ServerMonitorPanelState extends State<ServerMonitorPanel>
     final shown = _showAll ? matching : matching.take(_pageSize).toList();
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       AppChips<_Filter>(
+        wrap: true,
         items: [
           for (final f in _Filter.values)
             (f, '${f.label} ${all.where(f.matches).length}'),

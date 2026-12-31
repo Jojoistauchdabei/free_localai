@@ -379,11 +379,10 @@ void main() {
       await post({...body, 'temperature': bad}, 400);
     }
   });
-  test('disconnect cancels own turn and releases lease', () async {
+  test('disconnect cancels own turn and frees its place', () async {
     backend.wait = Completer();
     final res = await send({...body, 'stream': true});
     final socket = await res.detachSocket();
-    await post(body, 429);
     socket.destroy();
     await backend.wait!.future.timeout(const Duration(seconds: 3));
     expect(backend.stops, 1);

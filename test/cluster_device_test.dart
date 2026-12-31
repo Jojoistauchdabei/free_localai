@@ -10,7 +10,6 @@ void main() {
       integratedGpuMemoryBytes: 32 * 1024 * 1024 * 1024,
       logicalCores: 24,
       allocatedCores: 0,
-      computeTops: 0.5,
     );
 
     test('subtracts the iGPU pool from free RAM', () {
@@ -55,10 +54,9 @@ void main() {
     });
 
     test('copyWith keeps the iGPU pool and total RAM', () {
-      final updated = cpu.copyWith(computeTops: 0.9, allocatedCores: 12);
+      final updated = cpu.copyWith(allocatedCores: 12);
       expect(updated.integratedGpuMemoryBytes, cpu.integratedGpuMemoryBytes);
       expect(updated.totalMemoryBytes, cpu.totalMemoryBytes);
-      expect(updated.computeTops, 0.9);
       expect(updated.allocatedCores, 12);
     });
   });
@@ -103,31 +101,53 @@ void main() {
   });
 
   group('resolveGpuSelection', () {
-    const amd = 'AMD Radeon RX 5700 XT';
-    const nvidia = 'Quadro P2000';
+    const amd = (
+      name: 'AMD Radeon RX 5700 XT',
+      memoryBytes: 8 << 30,
+      integrated: false,
+    );
+    const nvidia =
+        (name: 'Quadro P2000', memoryBytes: 5 << 30, integrated: false);
+    const igpu =
+        (name: 'AMD Radeon 610M', memoryBytes: 32 << 30, integrated: true);
+    const renamed = (
+      name: 'AMD Radeon RX 5700 XT (RADV NAVI10)',
+      memoryBytes: 8 << 30,
+      integrated: false,
+    );
+    final both = [amd.name, nvidia.name];
 
-    test('uses all GPUs until the user chooses', () {
-      expect(resolveGpuSelection([amd, nvidia], null, null), {0, 1});
+    test('uses the largest dedicated GPU until the user chooses', () {
+      expect(resolveGpuSelection([nvidia, igpu, amd], null, null), {2});
+      expect(resolveGpuSelection([igpu], null, null), {0});
+      expect(resolveGpuSelection([], null, null), isEmpty);
     });
 
     test('keeps a selection saved without names', () {
       expect(resolveGpuSelection([amd, nvidia], [1], null), {1});
     });
 
-    test('-1 means no GPU', () {
-      expect(resolveGpuSelection([amd, nvidia], [-1], [amd, nvidia]), isEmpty);
+    test('-1 means no GPU, also after a card was replaced', () {
+      expect(resolveGpuSelection([amd, nvidia], [-1], both), isEmpty);
+      expect(resolveGpuSelection([renamed], [-1], [amd.name]), isEmpty);
     });
 
     test('follows the card when the order changes', () {
-      expect(resolveGpuSelection([nvidia, amd], [1], [amd, nvidia]), {0});
+      expect(resolveGpuSelection([nvidia, amd], [1], both), {0});
     });
 
     test('never falls back to the reserved card', () {
-      expect(resolveGpuSelection([amd], [1], [amd, nvidia]), isEmpty);
+      expect(resolveGpuSelection([amd], [1], both), isEmpty);
+    });
+
+    test('a replaced or renamed card does not end on the CPU', () {
+      expect(resolveGpuSelection([renamed], [0], [amd.name]), {0});
+      // The P2000 was switched off and stays off.
+      expect(resolveGpuSelection([nvidia, renamed], [0], both), {1});
     });
 
     test('tells identical cards apart by position', () {
-      expect(resolveGpuSelection([amd, amd], [1], [amd, amd]), {1});
+      expect(resolveGpuSelection([amd, amd], [1], [amd.name, amd.name]), {1});
     });
   });
 }

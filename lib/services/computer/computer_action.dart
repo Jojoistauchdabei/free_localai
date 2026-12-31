@@ -16,6 +16,9 @@ class ComputerAction {
 
   /// Steps that only look at the screen and never need approval.
   bool get isPassive => const {'zoom', 'wait', 'done'}.contains(name);
+
+  /// Steps that make sense several times in a row: long pages, slow programs.
+  bool get mayRepeat => const {'scroll', 'wait'}.contains(name);
   bool get isShell => name == 'shell';
 
   /// JSON schema for engines with constrained decoding (Ollama `format`).

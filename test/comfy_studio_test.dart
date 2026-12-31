@@ -12,6 +12,47 @@ import 'package:privatelm/views/studio_view.dart';
 const _kfd = 'simd_count 80\ngfx_target_version 100100\n'
     'location_id 768\ndomain 0\n';
 
+/// A ComfyUI that keeps our prompt waiting behind another job. As in the real
+/// one, deleting a waiting prompt leaves no history entry.
+const _fakeComfy = r'''
+import base64, hashlib, json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+queue = []
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *args): pass
+    def reply(self, value):
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path.startswith('/ws'):
+            key = self.headers['Sec-WebSocket-Key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+            self.send_response(101)
+            self.send_header('Upgrade', 'websocket')
+            self.send_header('Connection', 'Upgrade')
+            self.send_header('Sec-WebSocket-Accept', base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+            self.end_headers()
+            self.rfile.read(1)
+            self.close_connection = True
+        elif self.path == '/queue':
+            self.reply({'queue_running': [[0, 'other']], 'queue_pending': queue})
+        else:
+            self.reply({})
+    def do_POST(self):
+        while True:
+            size = int(self.rfile.readline(), 16)
+            self.rfile.read(size + 2)
+            if size == 0: break
+        if self.path == '/prompt': queue.append([1, 'mine'])
+        if self.path == '/queue': queue.clear()
+        self.reply({'prompt_id': 'mine'})
+port = int(sys.argv[sys.argv.index('--port') + 1])
+ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
+''';
+
 ComfyGpu _gpu() => amdGpu(_kfd, 0, (_) => 8573157376)!;
 
 void main() {
@@ -186,6 +227,42 @@ void main() {
       expect(
           File('${studio.models.path}/vae/bad.bin.part').existsSync(), isFalse);
     });
+
+    test('cancelling a waiting run ends it and removes the photo copy',
+        () async {
+      final own = '${root.path}/own';
+      final python = await Process.run('which', ['python3']);
+      await Directory('$own/app').create(recursive: true);
+      await Directory('$own/venv/bin').create(recursive: true);
+      await File('$own/app/launch.py').writeAsString(_fakeComfy);
+      await Link('$own/venv/bin/python').create('${python.stdout}'.trim());
+      final photo = await File('${root.path}/p.png').writeAsString('x');
+      studio.gpu.value = _gpu();
+      studio.phase.value = StudioPhase.stopped;
+      addTearDown(studio.stop);
+
+      Object? error;
+      final run = studio
+          .generate(StudioModel.dust, prompt: '', photo: photo)
+          .then<void>((_) {}, onError: (Object e) => error = e);
+      final input = Directory('$own/input');
+      while (!studio.status.value.startsWith('Loading')) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      // Long enough to be queued and polled.
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+      expect(studio.generating.value, isTrue);
+      expect(input.listSync(), hasLength(1));
+
+      await studio.cancelGenerate();
+      await run.timeout(const Duration(seconds: 10));
+      expect(error, isA<StudioCancelled>());
+      expect(studio.generating.value, isFalse);
+      expect(input.listSync(), isEmpty);
+      expect(await photo.exists(), isTrue);
+    },
+        skip: !Platform.isLinux,
+        timeout: const Timeout(Duration(seconds: 40)));
 
     test('an install step that cannot start leaves a clear state', () async {
       expect(studio.start(), throwsA(isA<StudioException>()));

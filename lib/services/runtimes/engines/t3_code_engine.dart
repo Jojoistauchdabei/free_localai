@@ -44,11 +44,11 @@ class T3CodeEngine extends RuntimeEngine {
     if (_agent.serverUrl.isEmpty) {
       return RuntimeAvailability.unavailable(
           _agent.discoveryState.value == 'searching'
-              ? 'Suche T3-Server im LAN...'
-              : 'T3 Server-URL nicht konfiguriert.');
+              ? 'Searching for a T3 server…'
+              : 'Set the T3 server URL in Settings.');
     }
     if (_agent.status.value == 'resuming') {
-      return const RuntimeAvailability.unavailable('Verbindet sich...');
+      return const RuntimeAvailability.unavailable('Connecting…');
     }
     // Selecting T3 should open the connection right away instead of waiting
     // for the first message; failures are logged by the service.

@@ -83,7 +83,6 @@ class LocalImageService extends GetxService {
       modelPath: modelPath,
       nThreads: 0,
       flashAttn: !isGpuBackend,
-      vaeTiling: true,
       taesdPath: taesdPath,
       backend: backend,
       quantizationType: currentQuantization.value,

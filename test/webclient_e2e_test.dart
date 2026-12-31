@@ -104,6 +104,8 @@ class BridgeInference extends GetxService implements InferenceService {
     String? imagePath,
     String? audioPath,
     int? maxTokens,
+    double? temperature,
+    Map<String, dynamic>? jsonSchema,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     String? conversationId,

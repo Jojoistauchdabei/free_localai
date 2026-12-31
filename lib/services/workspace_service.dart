@@ -106,8 +106,7 @@ class WorkspaceService extends GetxService {
       );
       if (result == null || result.files.isEmpty) return 0;
 
-      final files = List<WorkspaceFile>.of(workspace.files);
-      var added = 0;
+      final files = <WorkspaceFile>[];
       for (final picked in result.files) {
         final ext = picked.extension?.toLowerCase() ?? '';
         if (!supportedExtensions.contains(ext)) continue;
@@ -130,7 +129,6 @@ class WorkspaceService extends GetxService {
             content: content,
             path: picked.path,
           ));
-          added++;
         } catch (e) {
           Get.find<AppLogService>().warning(
             'Workspace file extraction failed: ${picked.name}',
@@ -138,10 +136,16 @@ class WorkspaceService extends GetxService {
           );
         }
       }
-      if (added > 0) {
-        await save(workspace.copyWith(files: files));
-      }
-      return added;
+      if (files.isEmpty) return 0;
+      // The workspace may have been edited or deleted during the import.
+      final latest = byId(workspace.id);
+      if (latest == null) return 0;
+      final names = files.map((f) => f.name).toSet();
+      await save(latest.copyWith(files: [
+        ...latest.files.where((f) => !names.contains(f.name)),
+        ...files,
+      ]));
+      return files.length;
     } finally {
       isImporting.value = false;
     }

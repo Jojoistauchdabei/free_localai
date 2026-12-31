@@ -19,6 +19,17 @@ ThoughtParts splitThoughtTags(String text) {
   final start = startExp.firstMatch(text);
 
   if (start == null) {
+    // Some chat templates open the thought in the prompt, so only its end
+    // arrives.
+    final end = RegExp(r'</think>[ \t]*(\n|$)', caseSensitive: false)
+        .firstMatch(text);
+    if (end != null) {
+      return ThoughtParts(
+        thought: text.substring(0, end.start),
+        answer: text.substring(end.end).trimLeft(),
+        isThinking: false,
+      );
+    }
     return ThoughtParts(thought: '', answer: text, isThinking: false);
   }
 

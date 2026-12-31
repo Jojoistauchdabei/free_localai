@@ -714,6 +714,7 @@ class ComfyStudioService extends GetxService {
     generating.value = true;
     _cancelled = false;
     WebSocket? events;
+    File? input;
     try {
       status.value = 'Starting ComfyUI';
       await start();
@@ -721,7 +722,7 @@ class ComfyStudioService extends GetxService {
       if (photo != null) {
         final suffix = photo.path.split('.').last.toLowerCase();
         image = 'studio_${DateTime.now().microsecondsSinceEpoch}.$suffix';
-        await photo.copy('${_input.path}/$image');
+        input = await photo.copy('${_input.path}/$image');
       }
       if (_cancelled) throw const StudioCancelled();
       final workflow = studioWorkflow(model,
@@ -751,6 +752,11 @@ class ComfyStudioService extends GetxService {
       rethrow;
     } finally {
       await events?.close();
+      try {
+        await input?.delete();
+      } on FileSystemException {
+        // Already gone.
+      }
       _promptId = null;
       generating.value = false;
       status.value = '';
@@ -795,7 +801,17 @@ class ComfyStudioService extends GetxService {
       }
       Map? entry;
       try {
-        entry = ((await _request('GET', '/history/$id')) as Map)[id] as Map?;
+        entry = await _history(id);
+        // A prompt deleted from the queue never gets a history entry. Asking
+        // the history again covers a run that ended between both requests.
+        if (entry == null &&
+            !await _isQueued(id) &&
+            (entry = await _history(id)) == null) {
+          if (_cancelled) throw const StudioCancelled();
+          throw const StudioException('The run was removed in ComfyUI.');
+        }
+      } on StudioCancelled {
+        rethrow;
       } on StudioException {
         rethrow;
       } on Exception {
@@ -804,6 +820,15 @@ class ComfyStudioService extends GetxService {
       if (entry != null) return resultFile(entry, output);
       await Future<void>.delayed(const Duration(seconds: 1));
     }
+  }
+
+  Future<Map?> _history(String id) async =>
+      ((await _request('GET', '/history/$id')) as Map)[id] as Map?;
+
+  Future<bool> _isQueued(String id) async {
+    final queue = await _request('GET', '/queue') as Map;
+    return [...queue['queue_running'] as List, ...queue['queue_pending'] as List]
+        .any((item) => (item as List)[1] == id);
   }
 
   /// The file a finished history [entry] produced; throws its error otherwise.

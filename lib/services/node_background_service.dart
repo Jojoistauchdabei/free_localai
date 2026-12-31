@@ -90,7 +90,8 @@ class NodeBackgroundService extends GetxService {
           initialNotificationTitle: title,
           initialNotificationContent: content,
           foregroundServiceNotificationId: _notificationId,
-          foregroundServiceTypes: const [AndroidForegroundType.dataSync],
+          // Must match the manifest. dataSync would be ended after 6 hours.
+          foregroundServiceTypes: const [AndroidForegroundType.specialUse],
         ),
         iosConfiguration: IosConfiguration(autoStart: false),
       );

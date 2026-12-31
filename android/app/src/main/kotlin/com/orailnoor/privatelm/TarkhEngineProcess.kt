@@ -1,6 +1,8 @@
 package com.orailnoor.privatelm
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import java.io.File
 import java.net.InetAddress
@@ -24,6 +26,11 @@ internal object TarkhEngineProcess {
     private var port: Int? = null
     private var reader: Thread? = null
     private val output = ArrayDeque<String>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Called on the main thread with the last output when the engine dies. */
+    @Volatile
+    var onExit: ((String) -> Unit)? = null
 
     @Synchronized
     fun start(
@@ -34,9 +41,9 @@ internal object TarkhEngineProcess {
         requestedPort: Int,
         threads: Int,
     ): Map<String, Any?> {
-        require(!modelPath.isNullOrBlank()) { "modelPath fehlt" }
+        require(!modelPath.isNullOrBlank()) { "modelPath is missing" }
         val model = File(modelPath)
-        require(model.isFile) { "Modell nicht gefunden: $modelPath" }
+        require(model.isFile) { "Model not found: $modelPath" }
         stop(context, stopService = false)
 
         val libDir = File(context.applicationInfo.nativeLibraryDir)
@@ -75,6 +82,7 @@ internal object TarkhEngineProcess {
         process = started
         port = actualPort
         synchronized(output) { output.clear() }
+        val appContext = context.applicationContext
         reader = Thread {
             runCatching {
                 started.inputStream.bufferedReader().forEachLine { line ->
@@ -85,6 +93,10 @@ internal object TarkhEngineProcess {
                     }
                 }
             }
+            runCatching {
+                started.waitFor()
+                handleExit(appContext, started)
+            }
         }.apply {
             isDaemon = true
             start()
@@ -92,6 +104,22 @@ internal object TarkhEngineProcess {
         TarkhForegroundService.start(context)
         Log.i(TAG, "quanta_core started on 127.0.0.1:$actualPort")
         return mapOf("port" to actualPort, "binary" to binary.name)
+    }
+
+    /** Cleans up after an engine that ended by itself, not through [stop]. */
+    @Synchronized
+    private fun handleExit(context: Context, ended: Process) {
+        if (process !== ended) return
+        process = null
+        port = null
+        reader = null
+        Log.w(TAG, "quanta_core ended with code ${ended.exitValue()}")
+        TarkhForegroundService.stop(context)
+        val tail = synchronized(output) { output.joinToString("\n") }
+        mainHandler.post {
+            // A new engine may have been started in the meantime.
+            if (process == null) onExit?.invoke(tail)
+        }
     }
 
     @Synchronized
@@ -128,7 +156,7 @@ internal object TarkhEngineProcess {
         return listOf("libquanta_core.so", "libquanta_core_i8mm.so")
             .map { File(libDir, it) }
             .firstOrNull { it.canExecute() }
-            ?: error("quanta_core ist nicht installiert (tool/build_tarkh_android.sh).")
+            ?: error("quanta_core is not installed (tool/build_tarkh_android.sh).")
     }
 
     private fun freePort(preferred: Int): Int {

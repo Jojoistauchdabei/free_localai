@@ -12,6 +12,7 @@ import io.flutter.plugin.common.MethodChannel
  *   start  {modelPath, port?, threads?} -> {port, binary}
  *   stop                                -> true
  *   status                              -> {running, port, output}
+ * Calls Dart: exited(output) when the engine ended by itself.
  */
 class TarkhEngineChannel(
     private val context: Context,
@@ -26,6 +27,7 @@ class TarkhEngineChannel(
 
     init {
         channel.setMethodCallHandler(this)
+        TarkhEngineProcess.onExit = { output -> channel.invokeMethod("exited", output) }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -38,7 +40,7 @@ class TarkhEngineChannel(
                             call.argument<String>("modelPath"),
                             call.argument<String>("plePath"),
                             call.argument<String>("draftPath"),
-                            call.argument<Int>("port") ?: 8080,
+                            call.argument<Int>("port") ?: 18080,
                             call.argument<Int>("threads") ?: defaultThreads(),
                         ),
                     )

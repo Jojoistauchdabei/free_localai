@@ -15,7 +15,11 @@ class TarkhLocalEngineService extends GetxService {
   static const MethodChannel _channel =
       MethodChannel('com.orailnoor.privatelm/tarkh_engine');
 
+  @visibleForTesting
+  static String? debugBinary;
+
   static String get _binary {
+    if (debugBinary != null) return debugBinary!;
     const override = String.fromEnvironment('TARKH_TEST_CORE');
     if (kDebugMode && override.isNotEmpty) return override;
     return '${File(Platform.resolvedExecutable).parent.path}/quanta_core';
@@ -37,12 +41,19 @@ class TarkhLocalEngineService extends GetxService {
 
   Process? _process;
 
-  Future<int> _startLinux(String model, String? ple, int threads) async {
+  Future<int> _startLinux(
+      String model, String? ple, String? draft, int threads) async {
     await stop();
     final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final number = socket.port;
     await socket.close();
-    final proc = await Process.start(_binary, [
+    // Let the kernel end the engine when the app dies without cleaning up
+    // (crash, kill). The signal follows the spawning thread, which on desktop
+    // lives as long as the Flutter engine. setpriv execs, so the PID stays.
+    const setpriv = '/usr/bin/setpriv';
+    final guarded = File(setpriv).existsSync();
+    final proc = await Process.start(guarded ? setpriv : _binary, [
+      if (guarded) ...['--pdeathsig', 'KILL', '--', _binary],
       '--model',
       model,
       '--server',
@@ -55,7 +66,12 @@ class TarkhLocalEngineService extends GetxService {
       if (ple != null) ...['--ple-file', ple],
       '--compute-mode',
       'cpu',
-      '--no-spec',
+      if (draft == null)
+        '--no-spec'
+      else ...[
+        File(draft).uri.pathSegments.last.toLowerCase().contains('eagle3') ? '--eagle3' : '--dflash2',
+        draft,
+      ],
       '--ctx',
       '4096',
     ], environment: {
@@ -76,8 +92,9 @@ class TarkhLocalEngineService extends GetxService {
       if (_process != proc) return;
       running.value = false;
       port.value = null;
-      lastError.value = 'Tarkh beendet (Code $code)';
+      lastError.value = 'Tarkh stopped (exit code $code)';
       _process = null;
+      onExit?.call();
     }));
     running.value = true;
     lastError.value = '';
@@ -85,17 +102,38 @@ class TarkhLocalEngineService extends GetxService {
     return number;
   }
 
+  /// Called when a running engine ends by itself, not after [stop].
+  void Function()? onExit;
+
+  @override
+  void onInit() {
+    super.onInit();
+    if (defaultTargetPlatform != TargetPlatform.android || kIsWeb) return;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method != 'exited' || !running.value) return;
+      running.value = false;
+      port.value = null;
+      lastOutput.value = '${call.arguments ?? ''}';
+      lastError.value = 'Tarkh stopped unexpectedly.';
+      onExit?.call();
+    });
+    // The foreground service can outlive the previous Flutter session. This
+    // session knows nothing about that engine, so free its memory.
+    unawaited(stop());
+  }
+
   final running = false.obs;
   final port = Rxn<int>();
   final lastOutput = ''.obs;
   final lastError = ''.obs;
 
-  /// Starts quanta_core with [modelPath] and returns the actual port.
+  /// Starts quanta_core with [modelPath] and returns the actual port. The
+  /// default port stays clear of the app's own API server (8080).
   Future<int?> start({
     required String modelPath,
     String? plePath,
     String? draftPath,
-    int preferredPort = 8080,
+    int preferredPort = 18080,
     int? threads,
   }) async {
     if (!supported) return null;
@@ -104,10 +142,11 @@ class TarkhLocalEngineService extends GetxService {
         modelPath.endsWith('.tarkh') &&
         (plePath == null || !File(plePath).existsSync())) {
       throw StateError(
-          'Bitte qwen4_ple.tarkh zusammen mit dem Modell importieren.');
+          'Import qwen4_ple.tarkh together with the model.');
     }
-    if (defaultTargetPlatform == TargetPlatform.linux)
-      return _startLinux(modelPath, plePath, threadCount);
+    if (defaultTargetPlatform == TargetPlatform.linux) {
+      return _startLinux(modelPath, plePath, draftPath, threadCount);
+    }
     try {
       final result = await _channel.invokeMapMethod<String, dynamic>('start', {
         'modelPath': modelPath,
@@ -127,7 +166,7 @@ class TarkhLocalEngineService extends GetxService {
       port.value = null;
       return null;
     } on MissingPluginException {
-      lastError.value = 'Tarkh-Engine ist in diesem Build nicht enthalten.';
+      lastError.value = 'The Tarkh engine is not included in this build.';
       running.value = false;
       port.value = null;
       return null;

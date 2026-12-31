@@ -112,11 +112,8 @@ class ChatController extends GetxController {
   /// Chats that are generating right now (shown in the chat list).
   final generatingSessions = <String>{}.obs;
 
-  // These backends keep one shared conversation or render job, so chats take
-  // turns there instead of mixing their answers.
+  // Images render one at a time.
   final _imageGate = GenerationGate();
-  final _t3Gate = GenerationGate();
-  final _agentMeshGate = GenerationGate();
 
   final isLoading = false.obs;
   final inputText = ''.obs;
@@ -161,9 +158,15 @@ class ChatController extends GetxController {
   final scrollController = ScrollController();
   Timer? _scrollTimer;
   bool _followStreaming = true;
+  ScrollPosition? _lastScrollPosition;
+  double _lastScrollPixels = 0;
   bool _scrollListenerAttached = false;
   bool _batchCancelled = false;
   String? _batchSessionId;
+
+  /// Scaled copies made by the app. Only these may be deleted: on desktop the
+  /// pickers return the user's original file.
+  final _tempImages = <String>{};
 
   @override
   void onInit() {
@@ -183,6 +186,9 @@ class ChatController extends GetxController {
   /// Shows chats that arrived from (or were deleted on) another device.
   void _onChatsSynced(ChatSyncResult result) {
     for (final id in result.deleted) {
+      if (Get.isRegistered<T3AgentService>()) {
+        unawaited(Get.find<T3AgentService>().forgetChat(id));
+      }
       final run = _runs[id];
       if (run != null) _stopRun(run, keepPartial: false);
     }
@@ -207,19 +213,23 @@ class ChatController extends GetxController {
 
   Future<void> _initSpeech() async {
     try {
-      sttAvailable.value = await _speech.initialize(
-        onError: (_) => isListening.value = false,
-        onStatus: (status) {
-          if (status == 'listening') {
-            isListening.value = true;
-          } else if (status == 'done' || status == 'notListening') {
-            isListening.value = false;
-          }
-        },
-      );
+      sttAvailable.value = await _speech.initialize();
     } catch (_) {
       sttAvailable.value = false;
     }
+  }
+
+  /// The recognizer is shared with the phone agent; the last one to listen
+  /// gets its events.
+  void _receiveSpeechEvents() {
+    _speech.errorListener = (_) => isListening.value = false;
+    _speech.statusListener = (status) {
+      if (status == 'listening') {
+        isListening.value = true;
+      } else if (status == 'done' || status == 'notListening') {
+        isListening.value = false;
+      }
+    };
   }
 
   Future<void> toggleListening() async {
@@ -241,6 +251,7 @@ class ChatController extends GetxController {
             tone: ToastTone.warning);
         return;
       }
+      _receiveSpeechEvents();
       await _speech.listen(
         onResult: (result) {
           if (isClosed || session != _speechSession) return;
@@ -400,6 +411,9 @@ class ChatController extends GetxController {
     if (run != null) _stopRun(run, keepPartial: false);
     if (_batchSessionId == sessionId) _batchCancelled = true;
     _hive.deleteSession(sessionId);
+    if (Get.isRegistered<T3AgentService>()) {
+      unawaited(Get.find<T3AgentService>().forgetChat(sessionId));
+    }
     sessions.removeWhere((s) => s.id == sessionId);
     if (currentSessionId.value == sessionId) {
       cancelDictation();
@@ -438,10 +452,9 @@ class ChatController extends GetxController {
     final path = selectedImagePath.value;
     selectedImagePath.value = null;
     selectedImageBase64.value = null;
-    if (deleteFile && path != null && path.isNotEmpty) {
+    if (_tempImages.remove(path) && deleteFile) {
       try {
-        final f = File(path);
-        if (f.existsSync()) f.deleteSync();
+        File(path!).deleteSync();
       } catch (_) {}
     }
     if (selectedFileType.value == 'image') {
@@ -717,6 +730,7 @@ class ChatController extends GetxController {
         '${tempDir.path}/ai_chat_image_${DateTime.now().millisecondsSinceEpoch}_$originalName',
       );
       await failedDecodeFile.writeAsBytes(bytes, flush: false);
+      _tempImages.add(failedDecodeFile.path);
       return failedDecodeFile.path;
     }
 
@@ -731,6 +745,7 @@ class ChatController extends GetxController {
       '${tempDir.path}/ai_chat_vision_${DateTime.now().millisecondsSinceEpoch}.jpg',
     );
     await file.writeAsBytes(resized, flush: false);
+    _tempImages.add(file.path);
     return file.path;
   }
 
@@ -812,14 +827,17 @@ class ChatController extends GetxController {
         !isLoading.value && !isStreaming.value;
   }
 
-  Future<void> sendMessage() async {
+  Future<void> sendMessage() => _sendMessage();
+
+  Future<void> _sendMessage({bool cloudReady = false}) async {
     if (isLoading.value || isStreaming.value) return;
 
     final text = textController.text.trim();
     final hasAttachment =
         selectedImagePath.value != null || selectedFileName.value != null;
     if (text.isEmpty && !hasAttachment) return;
-    if (Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
+    if (!cloudReady &&
+        Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
         !await _prepareCloudChat()) return;
     final fileName = selectedFileName.value;
     final fileContent = selectedFileContent.value;
@@ -941,6 +959,9 @@ class ChatController extends GetxController {
 
       String rawResponse;
 
+      // Built once, before any wait: later another chat may be open.
+      late final systemPrompt = _effectiveSystemPrompt;
+
       // Build conversation history
       final history = messages
           .where((m) => m.role == 'user' || m.role == 'assistant')
@@ -1008,7 +1029,7 @@ class ChatController extends GetxController {
             // No model here: the mesh picks the least busy host.
             rawResponse = await mesh.generateRemote(
               prompt: effectiveText,
-              systemPrompt: _effectiveSystemPrompt,
+              systemPrompt: systemPrompt,
               conversationHistory: history,
               maxTokens: Get.find<SettingsController>().maxTokens.value,
               onToken: onToken,
@@ -1032,7 +1053,7 @@ class ChatController extends GetxController {
                   systemMode: false,
                   modelName: inference.loadedModelName.value,
                   prompt: effectiveText,
-                  systemPrompt: _effectiveSystemPrompt,
+                  systemPrompt: systemPrompt,
                   conversationHistory: history,
                   maxTokens: Get.find<SettingsController>().maxTokens.value,
                   onToken: onToken,
@@ -1045,7 +1066,7 @@ class ChatController extends GetxController {
 
             rawResponse = remote ?? await inference.generate(
               prompt: effectiveText,
-              systemPrompt: _effectiveSystemPrompt,
+              systemPrompt: systemPrompt,
               conversationHistory: history,
               source: 'chat',
               conversationId: sessionId,
@@ -1069,7 +1090,7 @@ class ChatController extends GetxController {
         final tarkh = TarkhEngine.shared;
         rawResponse = await tarkh.chat(
           prompt: effectiveText,
-          systemPrompt: _effectiveSystemPrompt,
+          systemPrompt: systemPrompt,
           history: history.take(history.length - 1).toList(),
           maxTokens: Get.find<SettingsController>().maxTokens.value,
           temperature: Get.find<SettingsController>().temperature.value,
@@ -1108,7 +1129,7 @@ class ChatController extends GetxController {
           // Same model on this device, and the other hosts are busier.
           rawResponse = await Get.find<InferenceService>().generate(
             prompt: effectiveText,
-            systemPrompt: _effectiveSystemPrompt,
+            systemPrompt: systemPrompt,
             conversationHistory: history,
             conversationId: sessionId,
             stopSequences: settings.stopSequences.toList(),
@@ -1121,7 +1142,7 @@ class ChatController extends GetxController {
             systemMode: settings.meshModelIsSystem.value,
             modelName: settings.meshModelName.value,
             prompt: effectiveText,
-            systemPrompt: _effectiveSystemPrompt,
+            systemPrompt: systemPrompt,
             conversationHistory: history,
             maxTokens: settings.maxTokens.value,
             onToken: onToken,
@@ -1142,7 +1163,7 @@ class ChatController extends GetxController {
         };
         rawResponse = await systemAi.generate(
           prompt: effectiveText,
-          systemPrompt: _effectiveSystemPrompt,
+          systemPrompt: systemPrompt,
           conversationHistory: history.take(history.length - 1).toList(),
           maxTokens: Get.find<SettingsController>().maxTokens.value,
           temperature: Get.find<SettingsController>().temperature.value,
@@ -1162,42 +1183,31 @@ class ChatController extends GetxController {
         if (!run.handle.isCancelled) {
           if (rawResponse.startsWith('ERROR:')) {
             systemAiNotifications.failed(reason: rawResponse);
-          } else if (rawResponse.trim().isNotEmpty) {
+          } else {
             systemAiNotifications.complete();
           }
         }
       } else if (inferenceMode == 't3code') {
-        final t3 = Get.find<T3AgentService>();
-        rawResponse = await _exclusive(
-              _t3Gate,
-              run,
-              () => t3.sendMessage(text: effectiveText, onToken: onToken),
-            ) ??
-            '';
+        _requireTextOnly(imagePath, fileType, 'T3 Code');
+        rawResponse = await Get.find<T3AgentService>().sendMessage(
+          text: effectiveText,
+          chatId: sessionId,
+          handle: run.handle,
+          onToken: onToken,
+        );
       } else if (inferenceMode == 'agentmesh') {
+        _requireTextOnly(imagePath, fileType, 'Agent Mesh');
         final mesh = Get.find<AgentMeshService>();
-        var agentName = mesh.activeAgentName.value ?? '';
-        if (agentName.isEmpty) {
-          final agents = await mesh.list();
-          if (agents.isEmpty) {
-            throw StateError(
-              'Agent Mesh: No agents found. Add a host in Settings > Agent Mesh.',
-            );
-          }
-          agentName = agents.first.name.isNotEmpty
-              ? agents.first.name
-              : agents.first.id;
-          await mesh.setActiveAgent(agentName);
-        }
-        rawResponse = await _exclusive(_agentMeshGate, run, () async {
-              await mesh.send(agentName, effectiveText);
-              return mesh.capture(agentName);
-            }) ??
-            '';
+        rawResponse = await mesh.ask(
+          mesh.activeAgentName.value ?? '',
+          effectiveText,
+          handle: run.handle,
+          onToken: onToken,
+        );
       } else {
         final cloud = Get.find<CloudService>();
         final apiMessages = [
-          {'role': 'system', 'content': _effectiveSystemPrompt},
+          {'role': 'system', 'content': systemPrompt},
           ...history,
         ];
         rawResponse = await cloud.sendMessage(
@@ -1215,7 +1225,13 @@ class ChatController extends GetxController {
             DateTime.now().difference(thoughtStartedAt!).inSeconds;
       }
 
-      if (run.handle.isCancelled) return;
+      if (run.handle.isCancelled) return _endCancelledRun(run);
+
+      // The error text would replace what was already streamed.
+      if (rawResponse.startsWith('ERROR:') &&
+          !run.text.toString().trimLeft().startsWith('ERROR:')) {
+        rawResponse = _afterPartial(run, rawResponse);
+      }
 
       String? outImageBase64;
       if (rawResponse.startsWith('[IMAGE_BASE64]')) {
@@ -1237,22 +1253,55 @@ class ChatController extends GetxController {
             : DateTime.now().difference(run.imageStart!).inMilliseconds,
       );
     } catch (e) {
-      if (run.handle.isCancelled) return;
+      if (run.handle.isCancelled) return _endCancelledRun(run);
       _endRun(run);
       if (run.imageNotification) {
-        await Get.find<ImageGenerationNotificationService>().failed();
+        unawaited(Get.find<ImageGenerationNotificationService>().failed());
+      }
+      if (run.systemNotification) {
+        unawaited(Get.find<SystemAiNotificationService>().cancel());
       }
       Get.find<AppLogService>().error('Chat response failed', details: e);
-      _saveAssistantMessage(sessionId: sessionId, content: '❌ Error: $e');
+      final reason = e is StateError ? e.message : e;
+      _saveAssistantMessage(
+        sessionId: sessionId,
+        content: _afterPartial(run, '❌ Error: $reason'),
+      );
     }
     if (_isOpen(run)) _scrollToBottom();
+  }
+
+  void _requireTextOnly(String? imagePath, String? fileType, String target) {
+    if (imagePath == null && fileType != 'image' && fileType != 'audio') return;
+    throw StateError('$target cannot read image or audio attachments.');
+  }
+
+  /// [error] below the text that had already arrived.
+  String _afterPartial(_ChatRun run, String error) {
+    final partial = run.text.toString().trimRight();
+    if (partial.trimLeft().isEmpty) return error;
+    final close = splitThoughtTags(partial).isThinking ? '\n</think>' : '';
+    return '$partial$close\n\n$error';
+  }
+
+  /// Unloading the model cancels answers without going through [_stopRun].
+  void _endCancelledRun(_ChatRun run) {
+    if (!identical(_runs[run.sessionId], run)) return;
+    final empty = run.text.toString().trim().isEmpty;
+    _stopRun(run);
+    if (empty) {
+      _saveAssistantMessage(
+        sessionId: run.sessionId,
+        content: '⚠️ The model was unloaded before it could answer.',
+      );
+    }
   }
 
   /// Drops the last answer (and any error turns after the last prompt) and
   /// generates it again from the same user message.
   Future<void> regenerateLast() async {
     if (isLoading.value || isStreaming.value) return;
-    final lastUser = messages.lastIndexWhere((m) => m.role == 'user');
+    var lastUser = messages.lastIndexWhere((m) => m.role == 'user');
     if (lastUser < 0) return;
     // Nothing to regenerate when no answer followed the last prompt.
     if (!messages.skip(lastUser + 1).any((m) => m.role == 'assistant')) return;
@@ -1262,27 +1311,41 @@ class ChatController extends GetxController {
       showToast('Unsent draft', 'Send or clear your draft before regenerating.');
       return;
     }
-    if (Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
-        !await _prepareCloudChat()) return;
+    if (Get.find<SettingsController>().inferenceMode.value == 'cloud') {
+      if (!await _prepareCloudChat()) return;
+      // A sync may have changed the chat meanwhile.
+      lastUser = messages.lastIndexWhere((m) => m.role == 'user');
+      if (lastUser < 0) return;
+    }
 
     final userMsg = messages[lastUser];
-    // Remove the prompt and every reply after it; sendMessage() re-adds the
-    // prompt, so the model sees exactly the same history as before.
-    while (messages.length > lastUser) {
-      final removed = messages.removeLast();
-      await _hive.deleteMessage(removed.id);
+    // Remove the prompt and every reply after it; sending re-adds the prompt,
+    // so the model sees exactly the same history as before. No waiting in
+    // between: [messages] belongs to another chat once the user switches.
+    final removed = messages.sublist(lastUser);
+    messages.removeRange(lastUser, messages.length);
+    for (final message in removed) {
+      unawaited(_hive.deleteMessage(message.id));
     }
 
-    // Restore the composer from the removed prompt. The saved content already
-    // includes an attached file's text, so only the text and the image are put
-    // back (restoring the file too would inline it twice).
-    textController.text = userMsg.content;
-    inputText.value = userMsg.content;
-    if (userMsg.imageBase64 != null || userMsg.imagePath != null) {
-      selectedImagePath.value = userMsg.imagePath;
-      selectedImageBase64.value = userMsg.imageBase64;
+    // Restore the composer. The saved content includes an attached document's
+    // text, which sending adds again.
+    var text = userMsg.content;
+    if (userMsg.fileContent?.trim().isNotEmpty ?? false) {
+      final file = text.lastIndexOf(
+          '\n\nAttached file: ${userMsg.fileName}\n```text\n${userMsg.fileContent}');
+      if (file >= 0) text = text.substring(0, file);
     }
-    await sendMessage();
+    textController.text = text;
+    inputText.value = text;
+    selectedImagePath.value = userMsg.imagePath;
+    selectedImageBase64.value = userMsg.imageBase64;
+    selectedFileName.value = userMsg.fileName;
+    selectedFileContent.value = userMsg.fileContent;
+    selectedFilePath.value = userMsg.filePath;
+    selectedFileType.value = userMsg.fileType;
+    selectedFileSize.value = userMsg.fileSize ?? 0;
+    await _sendMessage(cloudReady: true);
   }
 
   /// Runs one image generation (local or on a mesh device) with the shared
@@ -1448,28 +1511,21 @@ class ChatController extends GetxController {
     sessions[idx] = updated;
   }
 
+  /// Any way of scrolling up (finger, wheel, keys, scrollbar) stops following
+  /// the answer; coming back to the end resumes it.
   void _handleUserScroll() {
     if (!scrollController.hasClients) return;
     final position = scrollController.position;
     final distanceFromBottom = position.maxScrollExtent - position.pixels;
+    final movedUp = identical(position, _lastScrollPosition) &&
+        position.pixels < _lastScrollPixels;
+    _lastScrollPosition = position;
+    _lastScrollPixels = position.pixels;
     if (!isStreaming.value) {
       _followStreaming = distanceFromBottom <= 180;
-    } else if (distanceFromBottom <= 48) {
-      _followStreaming = true;
-    }
-  }
-
-  void pauseStreamingFollow() {
-    if (isStreaming.value) {
+    } else if (movedUp && distanceFromBottom > 1) {
       _followStreaming = false;
-    }
-  }
-
-  void resumeStreamingFollowIfNearBottom() {
-    if (!scrollController.hasClients) return;
-    final position = scrollController.position;
-    final distanceFromBottom = position.maxScrollExtent - position.pixels;
-    if (distanceFromBottom <= 48) {
+    } else if (!movedUp && distanceFromBottom <= 48) {
       _followStreaming = true;
     }
   }

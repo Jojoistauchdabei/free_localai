@@ -14,8 +14,19 @@ import '../widgets/server_monitor_panel.dart';
 import '../services/engine_turn_status.dart';
 import '../widgets/engine_turn_panel.dart';
 
-class ServerView extends GetView<ServerController> {
+class ServerView extends StatefulWidget {
   const ServerView({super.key});
+
+  @override
+  State<ServerView> createState() => _ServerViewState();
+}
+
+class _ServerViewState extends State<ServerView> {
+  ServerController get controller => Get.find<ServerController>();
+
+  /// Keeps opened requests open when a resize moves the panel between the
+  /// one- and the two-column layout.
+  final _activityKey = GlobalKey();
 
   Future<void> _setAllowNetwork(BuildContext context, bool enabled) =>
       controller.setAllowNetwork(enabled,
@@ -45,9 +56,7 @@ class ServerView extends GetView<ServerController> {
         final hasKey = controller.apiKey.value.trim().isNotEmpty;
         final error = controller.lastError.value;
 
-        return ListView(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
-          children: [
+        final status = <Widget>[
             _StatusHero(controller: controller),
             EngineTurnPanel(status: EngineTurnStatus.current),
 
@@ -56,8 +65,8 @@ class ServerView extends GetView<ServerController> {
               AppNotice(error, icon: Icons.error_outline_rounded, color: t.red),
             ],
 
-            _LiveActivity(controller),
-
+        ];
+        final setup = <Widget>[
             // ── Model ──
             const SectionHeader('Model'),
             AppGroup(children: [
@@ -142,6 +151,8 @@ class ServerView extends GetView<ServerController> {
               ),
             ),
 
+        ];
+        final api = <Widget>[
             // ── Endpoints ──
             if (isRunning) ...[
               const SectionHeader('Endpoints'),
@@ -200,8 +211,35 @@ class ServerView extends GetView<ServerController> {
                 ),
               ],
             ],
-          ],
-        );
+        ];
+        final activity = _LiveActivity(controller, key: _activityKey);
+
+        return LayoutBuilder(builder: (context, box) {
+          final wide = box.maxWidth >= kTwoColumnWidth;
+          Widget column(List<Widget> children) => Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: children));
+          return ListView(
+            padding: centredPadding(box.maxWidth,
+                max: pageMaxWidth(box.maxWidth),
+                base: const EdgeInsets.fromLTRB(16, 8, 16, 96)),
+            children: wide
+                ? [
+                    Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      column([...status, ...setup]),
+                      const SizedBox(width: 24),
+                      column([activity, ...api]),
+                    ]),
+                  ]
+                : [
+                    // One child, so the list never drops the panel off screen.
+                    Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [...status, activity, ...setup, ...api]),
+                  ],
+          );
+        });
       }),
     );
   }
@@ -310,7 +348,7 @@ class _StatusHero extends StatelessWidget {
 
 class _LiveActivity extends StatelessWidget {
   final ServerController controller;
-  const _LiveActivity(this.controller);
+  const _LiveActivity(this.controller, {super.key});
 
   @override
   Widget build(BuildContext context) => Obx(() {
@@ -527,15 +565,18 @@ class _CodeBlock extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 4, 4, 0),
           child: Row(children: [
-            Flexible(
-              child: Text(title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: t.label.copyWith(color: t.text)),
+            Expanded(
+              child: Row(children: [
+                Flexible(
+                  child: Text(title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: t.label.copyWith(color: t.text)),
+                ),
+                const SizedBox(width: 8),
+                AppTag(lang),
+              ]),
             ),
-            const SizedBox(width: 8),
-            AppTag(lang),
-            const Spacer(),
             _CopyButton(text: code, tooltip: 'Copy snippet'),
           ]),
         ),

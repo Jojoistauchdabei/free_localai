@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import '../cloud_service.dart';
+import '../generation_handle.dart';
 import 'computer_action.dart';
 
 /// A vision model that chooses the next step.
@@ -20,6 +21,7 @@ abstract class ComputerBrain {
 class CloudBrain implements ComputerBrain {
   CloudBrain(this._cloud);
   final CloudService _cloud;
+  GenerationHandle? _handle;
 
   @override
   String get label => 'Cloud model from Models';
@@ -27,7 +29,10 @@ class CloudBrain implements ComputerBrain {
   @override
   Future<String> next(
       List<Map<String, String>> messages, Uint8List image) async {
+    // Its own handle, so Stop leaves answers in the chats alone.
+    final handle = _handle = GenerationHandle();
     final reply = await _cloud.sendMessage(
+        handle: handle,
         messages: messages,
         imageBase64: base64Encode(image),
         temperature: 0,
@@ -39,7 +44,7 @@ class CloudBrain implements ComputerBrain {
   }
 
   @override
-  void cancel() => _cloud.cancel();
+  void cancel() => _handle?.cancel();
 }
 
 /// A vision model served by Ollama on this computer. Screenshots stay local.

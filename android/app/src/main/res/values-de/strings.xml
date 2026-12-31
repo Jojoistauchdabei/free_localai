@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_agent_label">PrivateLM Handy-Agent</string>
+    <string name="phone_agent_description">Damit kann PrivateLM den Bildschirm lesen und für dich tippen, schreiben und scrollen, solange eine von dir gestartete Aufgabe läuft. Der Bildschirminhalt geht an das ausgewählte Modell: Bei einem lokalen Modell bleibt er auf diesem Handy, bei einem Cloud-Modell wird er an dessen Anbieter gesendet. Schalte dies aus, um jede Steuerung zu beenden.</string>
+    <string name="phone_agent_question">Diesen Schritt erlauben?</string>
+    <string name="phone_agent_allow">Erlauben</string>
+    <string name="phone_agent_deny">Ablehnen</string>
+    <string name="phone_agent_pause">Pause</string>
+    <string name="phone_agent_resume">Weiter</string>
+    <string name="phone_agent_stop">Stopp</string>
+</resources>

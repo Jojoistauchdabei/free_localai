@@ -61,8 +61,7 @@ class AgentMeshEngine extends RuntimeEngine {
     }
     final stopwatch = Stopwatch()..start();
     try {
-      await mesh.send(name, prompt);
-      final text = await mesh.capture(name);
+      final text = await mesh.ask(name, prompt);
       stopwatch.stop();
       final seconds = stopwatch.elapsedMilliseconds / 1000.0;
       final tokens = (text.length / 4).ceil();

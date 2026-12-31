@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -33,6 +34,12 @@ class _Store extends HiveService {
   Future<void> saveMessage(String id, Map<String, dynamic> data) async =>
       messages[id] = data;
   @override
+  Future<void> deleteMessage(String id, {String? chatId, int? atMs}) async {
+    await Future<void>.delayed(Duration.zero);
+    messages.remove(id);
+  }
+
+  @override
   List<Map<dynamic, dynamic>> getMessagesForChat(String chatId) =>
       [for (final m in messages.values) if (m['chatId'] == chatId) m];
 }
@@ -44,6 +51,7 @@ class _Call {
   final void Function(String)? onToken;
   final GenerationHandle handle;
   final done = Completer<String>();
+  String? audioPath;
 }
 
 class _Inference extends InferenceService {
@@ -60,13 +68,18 @@ class _Inference extends InferenceService {
     String? imagePath,
     String? audioPath,
     int? maxTokens,
+    double? temperature,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     GenerationHandle? handle,
+    Map<String, dynamic>? jsonSchema,
   }) {
-    final call = _Call(prompt, conversationId, onToken, handle!);
+    final call = _Call(prompt, conversationId, onToken, handle!)
+      ..audioPath = audioPath;
     calls.add(call);
-    handle.onCancel(() => call.done.complete('cut'));
+    handle.onCancel(() {
+      if (!call.done.isCompleted) call.done.complete('cut');
+    });
     return call.done.future;
   }
 }
@@ -165,5 +178,89 @@ void main() {
     chat.textController.text = 'noch eine';
     await chat.sendMessage();
     expect(inference.calls, hasLength(1));
+  });
+
+  test('unloading the model ends the chat and keeps the partial answer',
+      () async {
+    final a = await ask('eins');
+    inference.call('eins').onToken!('halb');
+    final b = await ask('zwei');
+    // What InferenceService.stopGeneration() does.
+    for (final call in inference.calls) {
+      call.handle.cancel();
+    }
+    await pumpEventQueue();
+    expect(chat.isLoading.value, isFalse);
+    expect(chat.generatingSessions, isEmpty);
+    expect(stored(a), ['user: eins', 'assistant: halb']);
+    expect(stored(b).last, contains('The model was unloaded'));
+  });
+
+  test('an error keeps the text that already arrived', () async {
+    final a = await ask('eins');
+    inference.call('eins').onToken!('<think>lange');
+    inference.call('eins').done.completeError(StateError('connection lost'));
+    await pumpEventQueue();
+    expect(stored(a).last,
+        'assistant: <think>lange\n</think>\n\n❌ Error: connection lost');
+
+    final b = await ask('zwei');
+    inference.call('zwei').onToken!('halb');
+    inference.call('zwei').done.complete('ERROR: weg');
+    await pumpEventQueue();
+    expect(stored(b).last, 'assistant: halb\n\nERROR: weg');
+  });
+
+  test('regenerating never touches another chat', () async {
+    final other = await ask('alt');
+    inference.call('alt').done.complete('alte antwort');
+    await pumpEventQueue();
+    final a = await ask('eins');
+    inference.call('eins').done.complete('antwort');
+    await pumpEventQueue();
+    unawaited(chat.regenerateLast());
+    chat.openChat(other);
+    await pumpEventQueue();
+    expect(stored(other), ['user: alt', 'assistant: alte antwort']);
+    expect(inference.calls.last.conversationId, a);
+    expect(stored(a), ['user: eins']);
+  });
+
+  test('regenerating keeps the attachment', () async {
+    chat.createNewChat();
+    chat.selectedFileName.value = 'x.wav';
+    chat.selectedFilePath.value = '/x.wav';
+    chat.selectedFileType.value = 'audio';
+    unawaited(chat.sendMessage());
+    await pumpEventQueue();
+    inference.calls.first.done.complete('text');
+    await pumpEventQueue();
+    unawaited(chat.regenerateLast());
+    await pumpEventQueue();
+    expect(inference.calls.map((c) => c.audioPath), ['/x.wav', '/x.wav']);
+
+    chat.createNewChat();
+    chat.textController.text = 'lies';
+    chat.selectedFileName.value = 'a.txt';
+    chat.selectedFileType.value = 'text';
+    chat.selectedFileContent.value = 'inhalt';
+    unawaited(chat.sendMessage());
+    await pumpEventQueue();
+    inference.calls.last.done.complete('ok');
+    await pumpEventQueue();
+    unawaited(chat.regenerateLast());
+    await pumpEventQueue();
+    final prompts = inference.calls.skip(2).map((c) => c.prompt).toList();
+    expect(prompts, hasLength(2));
+    expect(prompts.first, prompts.last);
+  });
+
+  test("removing an image keeps the user's file", () async {
+    final dir = Directory.systemTemp.createTempSync('chat_image');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File('${dir.path}/photo.png')..writeAsBytesSync([1]);
+    chat.selectedImagePath.value = file.path;
+    chat.clearImage();
+    expect(file.existsSync(), isTrue);
   });
 }

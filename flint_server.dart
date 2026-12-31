@@ -22,6 +22,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'lib/services/think_filter.dart';
 import 'tool/flint_cli.dart';
 
 typedef NativeProgress = NativeFunction<Void Function(Float)>;
@@ -253,14 +254,15 @@ Future<GenResult> generate(List<Map<String, String>> msgs, int maxTokens,
     return GenResult(false, '', 0, 0, s(bridge.genError()));
   }
   final out = calloc<Uint8>(8192);
-  final pieces = <String>[];
+  // One character can be split across tokens, so decode only the whole answer.
+  final pieces = BytesBuilder();
   // FIX: never spin forever if the native generation stalls; hard timeout.
   const maxGenMs = 120000;
   final sw = Stopwatch()..start();
   while (true) {
     final len = bridge.genTake(out.cast<Utf8>(), 8192);
     if (len > 0) {
-      pieces.add(utf8.decode(out.asTypedList(len), allowMalformed: true));
+      pieces.add(out.asTypedList(len));
       continue;
     }
     if (len < 0) break;
@@ -272,15 +274,18 @@ Future<GenResult> generate(List<Map<String, String>> msgs, int maxTokens,
     await Future.delayed(const Duration(milliseconds: 10));
   }
   calloc.free(out);
+  final text = ThinkFilter.split(
+          utf8.decode(pieces.takeBytes(), allowMalformed: true))
+      .answer;
   final genTokens = bridge.genTokens();
   final st = bridge.genState();
   final err = s(bridge.genError());
   final used = bridge.tokensUsed();
   final prompt = used - genTokens;
   if (st == 3) {
-    return GenResult(false, pieces.join(), 0, genTokens, err);
+    return GenResult(false, text, 0, genTokens, err);
   }
-  return GenResult(true, pieces.join(), prompt < 0 ? 0 : prompt, genTokens, '');
+  return GenResult(true, text, prompt < 0 ? 0 : prompt, genTokens, '');
 }
 
 /// generate + on failure: recover() once + retry. Self-healing.
@@ -297,7 +302,8 @@ Future<GenResult> generateWithRecovery(
       topK: topK,
       minP: minP,
       repeatPenalty: repeatPenalty);
-  if (!r.ok) {
+  // Reloading can't make a prompt fit that is too long.
+  if (!r.ok && !r.error.contains('context full')) {
     stderr
         .writeln('[flint-server] generation failed (${r.error}); recovering…');
     final ok = await recover();

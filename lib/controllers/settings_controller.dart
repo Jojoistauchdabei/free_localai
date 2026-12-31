@@ -91,7 +91,13 @@ class SettingsController extends GetxController {
   void _bindAgentMesh() {
     if (!Get.isRegistered<AgentMeshService>()) return;
     refreshAgentMesh();
+    // The connection can also change without a call from here.
+    final mesh = Get.find<AgentMeshService>();
+    _agentMeshWorkers = everAll(
+        [mesh.isConnected, mesh.status], (_) => refreshAgentMesh());
   }
+
+  Worker? _agentMeshWorkers;
 
   // Persistent text controllers for settings fields
   final openaiKeyController = TextEditingController();
@@ -143,6 +149,7 @@ class SettingsController extends GetxController {
 
   @override
   void onClose() {
+    _agentMeshWorkers?.dispose();
     openaiKeyController.dispose();
     anthropicKeyController.dispose();
     googleKeyController.dispose();
@@ -300,7 +307,7 @@ class SettingsController extends GetxController {
             const [])
         .whereType<String>()
         .toList();
-    stopSequencesController.text = stopSequences.join('\n');
+    stopSequencesController.text = stopSequenceLines(stopSequences);
 
     openaiModelController.text = openaiModel.value;
     anthropicModelController.text = anthropicModel.value;
@@ -416,33 +423,51 @@ class SettingsController extends GetxController {
   // ─── Agent Mesh ──────────────────────────────────
 
   Future<void> addAgentMeshHost({required AgentMeshHost host}) async {
-    await Get.find<AgentMeshService>().addHost(host: host);
-    refreshAgentMesh();
+    try {
+      await Get.find<AgentMeshService>().addHost(host: host);
+    } finally {
+      refreshAgentMesh();
+    }
   }
 
   Future<void> removeAgentMeshHost(String id) async {
-    await Get.find<AgentMeshService>().removeHost(id);
-    refreshAgentMesh();
+    try {
+      await Get.find<AgentMeshService>().removeHost(id);
+    } finally {
+      refreshAgentMesh();
+    }
   }
 
   Future<void> connectAgentMeshHost(String id) async {
-    await Get.find<AgentMeshService>().connect(id);
-    refreshAgentMesh();
+    try {
+      await Get.find<AgentMeshService>().connect(id);
+    } finally {
+      refreshAgentMesh();
+    }
   }
 
   Future<void> disconnectAgentMesh() async {
-    await Get.find<AgentMeshService>().disconnect();
-    refreshAgentMesh();
+    try {
+      await Get.find<AgentMeshService>().disconnect();
+    } finally {
+      refreshAgentMesh();
+    }
   }
 
   Future<void> reconnectAgentMesh() async {
-    await Get.find<AgentMeshService>().reconnect();
-    refreshAgentMesh();
+    try {
+      await Get.find<AgentMeshService>().reconnect();
+    } finally {
+      refreshAgentMesh();
+    }
   }
 
   Future<void> setActiveAgentMesh(String? name) async {
-    await Get.find<AgentMeshService>().setActiveAgent(name);
-    refreshAgentMesh();
+    try {
+      await Get.find<AgentMeshService>().setActiveAgent(name);
+    } finally {
+      refreshAgentMesh();
+    }
   }
 
   Future<void> setCloudProvider(String provider) async {
@@ -693,14 +718,19 @@ class SettingsController extends GetxController {
     });
   }
 
+  /// The text form that [setStopSequences] reads back unchanged.
+  static String stopSequenceLines(Iterable<String> sequences) => sequences
+      .map((s) => s.replaceAll('\n', r'\n').replaceAll('\t', r'\t'))
+      .join('\n');
+
   /// One stop sequence per line. Escapes like `\n` are allowed so a stop
   /// string can include a newline (e.g. `\nUser:`). [quiet] suppresses the
   /// confirmation toast (used when a mesh peer changed the setting remotely).
   Future<void> setStopSequences(String text, {bool quiet = false}) async {
     final list = text
         .split('\n')
-        .map((l) => l.replaceAll(r'\n', '\n').replaceAll(r'\t', '\t'))
         .where((l) => l.trim().isNotEmpty)
+        .map((l) => l.replaceAll(r'\n', '\n').replaceAll(r'\t', '\t'))
         .take(8)
         .toList();
     stopSequences.value = list;

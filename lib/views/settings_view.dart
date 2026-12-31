@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../controllers/settings_controller.dart';
 import '../core/constants.dart';
+import '../services/phone_agent/phone_agent_service.dart';
+import 'phone_agent_view.dart';
 import '../services/local_network_access.dart';
 import '../core/platform_caps.dart';
 import '../core/ui.dart';
@@ -21,6 +23,7 @@ import '../services/agent_mesh_service.dart';
 import '../services/node_background_service.dart';
 import '../services/shizuku_service.dart';
 import '../models/agent_mesh_host.dart';
+import '../models/agent_session.dart';
 import '../services/t3_agent_service.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
 import '../widgets/hardware_selector.dart';
@@ -48,7 +51,8 @@ class SettingsView extends GetView<SettingsController> {
         final showUpdates =
             UpdateService.isSupported && Get.isRegistered<UpdateService>();
         return ListView(
-          padding: kPagePadding,
+          padding: centredPadding(MediaQuery.sizeOf(context).width,
+              base: kPagePadding),
           children: [
             const SectionHeader('General',
                 padding: EdgeInsets.fromLTRB(4, 8, 4, 8)),
@@ -188,6 +192,18 @@ class SettingsView extends GetView<SettingsController> {
                   onTap: () => Get.to(() => const ResourcesView()),
                 ),
             ]),
+            if (PhoneAgentService.isSupported) ...[
+              const SectionHeader('Phone agent'),
+              AppGroup(children: [
+                AppRow(
+                  icon: Icons.touch_app_outlined,
+                  title: 'Phone agent',
+                  subtitle: 'Let a model use apps for you',
+                  chevron: true,
+                  onTap: () => Get.to(() => const PhoneAgentView()),
+                ),
+              ]),
+            ],
             if (ShizukuService.isSupported) ...[
               const SectionHeader('Background & Shizuku'),
               _buildBackgroundGroup(context),
@@ -218,8 +234,8 @@ class SettingsView extends GetView<SettingsController> {
               ),
               AppRow(
                 icon: Icons.dashboard_outlined,
-                title: 'Debug-Dashboard',
-                subtitle: 'Runtime-Manager: Speed, Verkehr, Hosts',
+                title: 'Debug dashboard',
+                subtitle: 'Engines: speed, network and hosts',
                 chevron: true,
                 onTap: () => Get.to(() => const DebugDashboardView()),
               ),
@@ -349,6 +365,7 @@ class SettingsView extends GetView<SettingsController> {
         icon: Icons.link_rounded,
         title: 'Agent Mesh',
         subtitle: _agentMeshSubtitle(),
+        selected: controller.inferenceMode.value == 'agentmesh',
         chevron: true,
         onTap: () => _showAgentMeshSheet(context),
       ),
@@ -360,9 +377,12 @@ class SettingsView extends GetView<SettingsController> {
     final mesh = Get.find<AgentMeshService>();
     final host = mesh.currentHost;
     if (mesh.isConnected.value) {
-      return host == null
-          ? 'Connected'
-          : 'Connected · ${host.host}:${host.port}';
+      final agent = mesh.activeAgentName.value ?? '';
+      return [
+        'Connected',
+        if (host != null) '${host.host}:${host.port}',
+        if (agent.isNotEmpty) agent,
+      ].join(' · ');
     }
     return mesh.status.value == 'connecting'
         ? 'Connecting…'
@@ -415,7 +435,7 @@ class SettingsView extends GetView<SettingsController> {
   void _showAgentMeshSheet(BuildContext context) {
     Haptics.selectionClick();
     showAppSheet(context,
-        title: 'Agent Mesh', builder: (ctx) => _AgentMeshSheet());
+        title: 'Agent Mesh', builder: (_) => const AgentMeshSheet());
   }
 
   Widget _buildSystemPromptGroup(BuildContext context) {
@@ -1030,7 +1050,7 @@ class SettingsView extends GetView<SettingsController> {
   Widget _buildImageGenerationGroup(BuildContext context) {
     final t = AppTokens.of(context);
     final stepsValue = controller.imageSteps.value.toDouble();
-    const safeMax = 8.0;
+    const safeMax = 20.0;
     final isOver = stepsValue > safeMax;
     final selectedBackend = controller.imageGenBackend.value;
     final gpuBackend = controller.recommendedImageGpuBackend();
@@ -1049,12 +1069,12 @@ class SettingsView extends GetView<SettingsController> {
         max: 50,
         divisions: 49,
         color: isOver ? t.orange : null,
-        caption: 'Recommended: 15-20 steps',
+        caption: 'Turbo models: 1 to 8. Other models: 15 to 20.',
         onChanged: (v) => controller.setImageSteps(v.toInt()),
         below: [
           if (isOver)
-            AppNotice('More steps = better quality but MUCH slower!',
-                icon: Icons.warning_amber_rounded, color: t.orange),
+            const AppNotice('More than 20 steps is much slower and rarely looks better.',
+                icon: Icons.warning_amber_rounded),
         ],
       ),
 
@@ -1941,7 +1961,8 @@ class _SettingsPage extends StatelessWidget {
   }
 
   Widget _list(BuildContext context) => ListView(
-        padding: kPagePadding,
+        padding: centredPadding(MediaQuery.sizeOf(context).width,
+            base: kPagePadding),
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         children: [const SizedBox(height: 8), builder(context)],
       );
@@ -1949,19 +1970,31 @@ class _SettingsPage extends StatelessWidget {
 
 // ── Agent Mesh Sheet ────────────────────────────────────────────────────────
 
-class _AgentMeshSheet extends StatefulWidget {
-  const _AgentMeshSheet();
+class AgentMeshSheet extends StatefulWidget {
+  const AgentMeshSheet({super.key});
 
   @override
-  State<_AgentMeshSheet> createState() => _AgentMeshSheetState();
+  State<AgentMeshSheet> createState() => _AgentMeshSheetState();
 }
 
-class _AgentMeshSheetState extends State<_AgentMeshSheet> {
+class _AgentMeshSheetState extends State<AgentMeshSheet> {
   final _hostController = TextEditingController();
   final _portController = TextEditingController(text: '22');
   final _userController = TextEditingController();
   final _passwordController = TextEditingController();
   final _showPassword = false.obs;
+  String? _connecting;
+  List<AgentSession>? _agents;
+  String? _agentsError;
+  int _agentsLoad = 0;
+
+  AgentMeshService get _mesh => Get.find<AgentMeshService>();
+
+  @override
+  void initState() {
+    super.initState();
+    if (_mesh.isConnected.value) unawaited(_loadAgents());
+  }
 
   @override
   void dispose() {
@@ -1997,13 +2030,87 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
   }
 
   Future<void> _connect(String id) async {
-    await Get.find<SettingsController>().connectAgentMeshHost(id);
-    showToast('Connected', 'Connected.', tone: ToastTone.success);
+    if (_connecting != null) return;
+    setState(() {
+      _connecting = id;
+      _agents = null;
+      _agentsError = null;
+    });
+    try {
+      await Get.find<SettingsController>().connectAgentMeshHost(id);
+      // A later connect or disconnect may have replaced this one.
+      if (_mesh.isConnected.value && _mesh.currentHostId.value == id) {
+        if (mounted) unawaited(_loadAgents());
+      }
+    } catch (e) {
+      showToast('Could not connect', '$e', tone: ToastTone.error);
+    } finally {
+      if (mounted) setState(() => _connecting = null);
+    }
+  }
+
+  Future<void> _loadAgents() async {
+    final load = ++_agentsLoad;
+    setState(() {
+      _agents = null;
+      _agentsError = null;
+    });
+    try {
+      final agents = await _mesh.list();
+      if (mounted && load == _agentsLoad) setState(() => _agents = agents);
+    } catch (e) {
+      if (mounted && load == _agentsLoad) setState(() => _agentsError = '$e');
+    }
+  }
+
+  Future<void> _use(String agent) async {
+    try {
+      final settings = Get.find<SettingsController>();
+      await settings.setActiveAgentMesh(agent);
+      await settings.setInferenceMode('agentmesh');
+      showToast('Agent Mesh', 'Your chats now go to $agent.',
+          tone: ToastTone.success);
+    } catch (e) {
+      showToast('Could not select the agent', '$e', tone: ToastTone.error);
+    }
   }
 
   Future<void> _remove(String id) async {
-    await Get.find<SettingsController>().removeAgentMeshHost(id);
-    showToast('Removed', 'Host removed.', tone: ToastTone.success);
+    try {
+      await Get.find<SettingsController>().removeAgentMeshHost(id);
+      showToast('Removed', 'Host removed.', tone: ToastTone.success);
+    } catch (e) {
+      showToast('Could not remove the host', '$e', tone: ToastTone.error);
+    }
+  }
+
+  Widget _agentPicker(AppTokens t, bool inChat) {
+    final agents = _agents;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      SectionHeader('Agent for the chat',
+          trailing: IconButton(
+            tooltip: 'Refresh agents',
+            icon: const Icon(Icons.refresh_rounded, size: 20),
+            onPressed: _loadAgents,
+          )),
+      if (_agentsError != null)
+        AppNotice(_agentsError!,
+            icon: Icons.error_outline_rounded, color: t.red)
+      else if (agents == null)
+        const LinearProgressIndicator()
+      else if (agents.isEmpty)
+        Text('No agent is running on this host.', style: t.small)
+      else
+        AppGroup(children: [
+          for (final agent in agents)
+            AppRow(
+              title: agent.name,
+              subtitle: agent.status,
+              selected: inChat && _mesh.activeAgentName.value == agent.name,
+              onTap: () => _use(agent.name),
+            ),
+        ]),
+    ]);
   }
 
   @override
@@ -2011,10 +2118,13 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
     final t = AppTokens.of(context);
     final controller = Get.find<SettingsController>();
     return Obx(() {
-      final mesh = Get.find<AgentMeshService>();
+      final mesh = _mesh;
+      final inChat = controller.inferenceMode.value == 'agentmesh';
+      // Read here so that the Obx also follows the agent.
+      mesh.activeAgentName.value;
       final hosts = controller.agentMeshHosts.toList();
       final currentId = mesh.currentHostId.value;
-      final connected = controller.agentMeshConnected.value;
+      final connected = mesh.isConnected.value;
       final host = mesh.currentHost;
       return Column(
         mainAxisSize: MainAxisSize.min,
@@ -2042,7 +2152,7 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
                         size: 18, color: t.red),
                     onPressed: () => _remove(h.id),
                   ),
-                  onTap: () => _connect(h.id),
+                  onTap: _connecting == null ? () => _connect(h.id) : null,
                 ),
             ]),
           Padding(
@@ -2050,9 +2160,11 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
             child: Row(children: [
               Expanded(
                 child: Text(
-                  connected && host != null
-                      ? 'Connected to ${host.host}:${host.port}'
-                      : 'No host connected',
+                  _connecting != null
+                      ? 'Connecting…'
+                      : connected && host != null
+                          ? 'Connected to ${host.host}:${host.port}'
+                          : 'No host connected',
                   style: t.caption,
                 ),
               ),
@@ -2060,14 +2172,15 @@ class _AgentMeshSheetState extends State<_AgentMeshSheet> {
                 PillButton(
                     label: 'Disconnect',
                     onPressed: controller.disconnectAgentMesh),
-              const SizedBox(width: 8),
-              if (currentId != null && currentId.isNotEmpty)
+              if (!connected && currentId != null && currentId.isNotEmpty)
                 PillButton(
                     label: 'Connect',
                     primary: true,
-                    onPressed: () => _connect(currentId)),
+                    onPressed:
+                        _connecting == null ? () => _connect(currentId) : null),
             ]),
           ),
+          if (connected) _agentPicker(t, inChat),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
             child: Column(

@@ -9,7 +9,10 @@ import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
+import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 
 class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
@@ -21,7 +24,9 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
     private val isStopping = AtomicBoolean(false)
     private var currentModelPath: String? = null
     private var nativeLoadError: Throwable? = null
+    private var nativeReady = false
     private var clusterChannel: ClusterChannel? = null
+    private var toolsChannel: MethodChannel? = null
 
     companion object {
         private const val TAG = "LlamaFlutterPlugin"
@@ -29,6 +34,14 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
         private const val MEDIA_MARKER = "<__media__>"
         /** Error prefix: text model loaded, but its vision file did not. */
         const val VISION_LOAD_FAILED = "VISION_LOAD_FAILED:"
+
+        /**
+         * Held by whoever uses the native model: load, generate, speed test,
+         * clear and free. The native side has one global context, so using it
+         * from two threads, or freeing it mid-answer, crashes the app. Shared
+         * by all plugin instances, because the native state is too.
+         */
+        private val nativeLock = Mutex()
     }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -37,16 +50,36 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
         flutterApi = LlamaFlutterApi(binding.binaryMessenger)
         LlamaHostApi.setUp(binding.binaryMessenger, this)
         clusterChannel = ClusterChannel(context, binding.binaryMessenger, scope)
+        toolsChannel = MethodChannel(binding.binaryMessenger, "llama_flutter_android/engine").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "bench" -> bench(call.argument<Int>("threads") ?: 1, result)
+                    "progress" -> result.success(
+                        if (isModelLoaded.get()) nativeProgress() else LongArray(3))
+                    else -> result.notImplemented()
+                }
+            }
+        }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         clusterChannel?.dispose()
         clusterChannel = null
-        scope.cancel()
-        if (isModelLoaded.get()) {
-            nativeFreeModel()
-        }
+        toolsChannel?.setMethodCallHandler(null)
+        toolsChannel = null
         LlamaHostApi.setUp(binding.binaryMessenger, null)
+        if (nativeReady) nativeStop()
+        scope.cancel()
+        // The running call needs a moment to end; waiting here would freeze
+        // the main thread.
+        CoroutineScope(Dispatchers.Default).launch {
+            nativeLock.withLock {
+                if (isModelLoaded.getAndSet(false)) {
+                    nativeFreeModel()
+                    stopInferenceService()
+                }
+            }
+        }
     }
 
     // The cluster channel needs the window (keep the screen on while sharing).
@@ -70,45 +103,46 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
         }
 
         scope.launch {
+            var serviceStarted = false
             try {
-                // Start foreground service for long-running task
-                val intent = Intent(context, InferenceService::class.java)
-                ContextCompat.startForegroundService(context, intent)
-
-                // Load model with progress callback
-                nativeLoadModel(
-                    config.modelPath,
-                    config.nThreads,
-                    config.nThreadsBatch ?: 0L,
-                    config.contextSize,
-                    config.nGpuLayers ?: 0L,
-                    config.nBatch ?: 0L,
-                    config.nUbatch ?: 0L,
-                    config.flashAttn ?: -1L,
-                    config.kvTypeK ?: "",
-                    config.kvTypeV ?: ""
-                ) { progress ->
-                    scope.launch {
-                        withContext(Dispatchers.Main) {
-                            flutterApi.onLoadProgress(progress) { result ->
-                                // Handle result if needed
-                            }
-                        }
+                nativeLock.withLock {
+                    // Start foreground service for long-running task. Android
+                    // refuses that while the app is in the background; the
+                    // model still works then.
+                    try {
+                        ContextCompat.startForegroundService(
+                            context, Intent(context, InferenceService::class.java))
+                        serviceStarted = true
+                    } catch (e: IllegalStateException) {
+                        Log.w(TAG, "Loading without a foreground service", e)
                     }
-                }
 
-                currentModelPath = config.modelPath
-                isModelLoaded.set(true)
+                    nativeLoadModel(
+                        config.modelPath,
+                        config.nThreads,
+                        config.nThreadsBatch ?: 0L,
+                        config.contextSize,
+                        config.nGpuLayers ?: 0L,
+                        config.nBatch ?: 0L,
+                        config.nUbatch ?: 0L,
+                        config.flashAttn ?: -1L,
+                        config.kvTypeK ?: "",
+                        config.kvTypeV ?: ""
+                    ) { progress -> onMain { flutterApi.onLoadProgress(progress) {} } }
+
+                    currentModelPath = config.modelPath
+                    isModelLoaded.set(true)
+                }
 
                 // Vision projector for multimodal models. If it fails the text
                 // model stays loaded; Dart sees VISION_LOAD_FAILED and carries
                 // on text-only instead of reloading.
                 val mmproj = config.mmprojPath
                 val visionError = if (!mmproj.isNullOrBlank()) {
-                    nativeLoadMmproj(mmproj, config.nThreads)
+                    nativeLock.withLock { nativeLoadMmproj(mmproj, config.nThreads) }
                 } else null
 
-                withContext(Dispatchers.Main) {
+                onMain {
                     if (visionError != null) {
                         callback(Result.failure(
                             RuntimeException("$VISION_LOAD_FAILED $visionError")))
@@ -117,14 +151,93 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
                     }
                 }
             } catch (e: Exception) {
-                scope.launch {
-                    withContext(Dispatchers.Main) {
-                        flutterApi.onError(e.message ?: "Failed to load model") { result ->
-                            // Handle result if needed
+                // Otherwise its notification stays although nothing runs.
+                if (serviceStarted && !isModelLoaded.get()) stopInferenceService()
+                onMain {
+                    flutterApi.onError(e.message ?: "Failed to load model") {}
+                    callback(Result.failure(e))
+                }
+            }
+        }
+    }
+
+    /** Posts to the main thread, in the order of the calls. */
+    private fun onMain(block: () -> Unit) {
+        scope.launch(Dispatchers.Main) { block() }
+    }
+
+    /**
+     * Asks the service to stop itself. Calling stopService before it reached
+     * startForeground (a load that fails at once) would crash the app.
+     */
+    private fun stopInferenceService() {
+        try {
+            context.startService(Intent(context, InferenceService::class.java)
+                .setAction(InferenceService.ACTION_STOP))
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Inference service is not running", e)
+        }
+    }
+
+    /**
+     * Runs [native] as the only user of the model and reports its end. A
+     * client that hangs up mid-stream (API server) or a quick stop and resend
+     * leaves the previous answer still stopping; this one waits for it.
+     */
+    private fun runGeneration(
+        callback: (Result<Unit>) -> Unit,
+        native: (onToken: (String) -> Unit) -> Unit,
+    ) {
+        generationJob?.let {
+            it.cancel()
+            nativeStop()
+        }
+        generationJob = scope.launch {
+            try {
+                nativeLock.withLock {
+                    // In this order: a stop from here on either cancelled this
+                    // job already or its native flag survives.
+                    nativeResetStop()
+                    isStopping.set(false)
+                    ensureActive()
+                    check(isModelLoaded.get()) { "Model not loaded" }
+                    val job = coroutineContext.job
+                    native { token ->
+                        if (job.isActive && !isStopping.get()) {
+                            onMain { flutterApi.onToken(token) {} }
                         }
+                    }
+                    ensureActive()
+                    if (!isStopping.get()) onMain { flutterApi.onDone {} }
+                }
+                onMain { callback(Result.success(Unit)) }
+            } catch (e: CancellationException) {
+                // Stopped or replaced by a newer answer.
+                onMain { callback(Result.success(Unit)) }
+            } catch (e: Exception) {
+                val stopped = isStopping.get()
+                onMain {
+                    if (stopped) {
+                        callback(Result.success(Unit))
+                    } else {
+                        flutterApi.onError(e.message ?: "Generation failed") {}
                         callback(Result.failure(e))
                     }
                 }
+            }
+        }
+    }
+
+    private fun bench(threads: Int, result: MethodChannel.Result) {
+        scope.launch {
+            try {
+                val speeds = nativeLock.withLock {
+                    check(isModelLoaded.get()) { "Model not loaded" }
+                    nativeBench(threads)
+                }
+                onMain { result.success(speeds) }
+            } catch (e: Exception) {
+                onMain { result.error("BENCH_FAILED", e.message, null) }
             }
         }
     }
@@ -140,103 +253,52 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
             return
         }
 
-        val previous = generationJob
-        generationJob = scope.launch {
-            // One generation at a time on the native context. A client that
-            // hangs up mid-stream (API server) leaves the previous one still
-            // stopping; starting another meanwhile crashed llama.cpp. Wait for
-            // it to return, and only then accept tokens again, so its last
-            // token or "done" can't leak into this reply.
-            previous?.let { nativeStop(); it.join() }
-            isStopping.set(false)
-            try {
-                nativeGenerate(
-                    request.prompt,
-                    null,
-                    request.maxTokens,
-                    request.temperature,
-                    request.topP,
-                    request.topK,
-                    request.minP,
-                    request.typicalP,
-                    request.repeatPenalty,
-                    request.frequencyPenalty,
-                    request.presencePenalty,
-                    request.repeatLastN,
-                    request.mirostat,
-                    request.mirostatTau,
-                    request.mirostatEta,
-                    request.seed ?: -1L,  // Use -1 for random seed
-                    request.penalizeNewline
-                ) { token ->
-                    if (!isStopping.get()) {
-                        scope.launch {
-                            withContext(Dispatchers.Main) {
-                                flutterApi.onToken(token) { result ->
-                                    // Handle result if needed
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (!isStopping.get()) {
-                    scope.launch {
-                        withContext(Dispatchers.Main) {
-                            flutterApi.onDone { result ->
-                                // Handle result if needed
-                            }
-                        }
-                    }
-                }
-
-                withContext(Dispatchers.Main) {
-                    callback(Result.success(Unit))
-                }
-            } catch (e: Exception) {
-                if (!isStopping.get()) {
-                    scope.launch {
-                        withContext(Dispatchers.Main) {
-                            flutterApi.onError(e.message ?: "Generation failed") { result ->
-                                // Handle result if needed
-                            }
-                            callback(Result.failure(e))
-                        }
-                    }
-                }
-            }
+        runGeneration(callback) { onToken ->
+            nativeGenerate(
+                request.prompt,
+                null,
+                request.maxTokens,
+                request.temperature,
+                request.topP,
+                request.topK,
+                request.minP,
+                request.typicalP,
+                request.repeatPenalty,
+                request.frequencyPenalty,
+                request.presencePenalty,
+                request.repeatLastN,
+                request.mirostat,
+                request.mirostatTau,
+                request.mirostatEta,
+                request.seed ?: -1L,  // Use -1 for random seed
+                request.penalizeNewline,
+                onToken
+            )
         }
     }
 
     override fun stop(callback: (Result<Unit>) -> Unit) {
         isStopping.set(true)
         generationJob?.cancel()
-        if (nativeLoadError == null) {
+        if (nativeReady) {
             nativeStop()
         }
         callback(Result.success(Unit))
     }
 
     override fun dispose(callback: (Result<Unit>) -> Unit) {
+        stop { }
         scope.launch {
             try {
-                stop { }
-                if (isModelLoaded.get()) {
-                    nativeFreeModel()
-                    isModelLoaded.set(false)
+                nativeLock.withLock {
+                    if (isModelLoaded.getAndSet(false)) {
+                        nativeFreeModel()
+                        stopInferenceService()
+                    }
                 }
-                
-                // Stop foreground service
-                val intent = Intent(context, InferenceService::class.java)
-                context.stopService(intent)
-                
-                withContext(Dispatchers.Main) {
-                    callback(Result.success(Unit))
-                }
+                onMain { callback(Result.success(Unit)) }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    callback(Result.failure(e))
-                }
+                onMain { callback(Result.failure(e)) }
             }
         }
     }
@@ -252,91 +314,47 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
             return
         }
 
-        val previous = generationJob
-        generationJob = scope.launch {
-            // One generation at a time on the native context. A client that
-            // hangs up mid-stream (API server) leaves the previous one still
-            // stopping; starting another meanwhile crashed llama.cpp. Wait for
-            // it to return, and only then accept tokens again, so its last
-            // token or "done" can't leak into this reply.
-            previous?.let { nativeStop(); it.join() }
-            isStopping.set(false)
-            try {
-                // Only the newest image is sent (earlier ones stay as text).
-                // Its message gets llama.cpp's media marker, which the native
-                // side replaces with the encoded image.
-                val imageIndex = request.messages.indexOfLast { !it.imagePath.isNullOrBlank() }
-                val imagePath = if (imageIndex >= 0) request.messages[imageIndex].imagePath else null
+        runGeneration(callback) { onToken ->
+            // Only the newest image is sent (earlier ones stay as text).
+            // Its message gets llama.cpp's media marker, which the native
+            // side replaces with the encoded image.
+            val imageIndex = request.messages.indexOfLast { !it.imagePath.isNullOrBlank() }
+            val imagePath = if (imageIndex >= 0) request.messages[imageIndex].imagePath else null
 
-                // Format the chat messages using the template manager
-                val formattedPrompt = ChatTemplateManager.formatMessages(
-                    request.messages.mapIndexed { i, msg ->
-                        val content = if (i == imageIndex) "$MEDIA_MARKER\n${msg.content}" else msg.content
-                        TemplateChatMessage(msg.role, content)
-                    },
-                    request.template,
-                    currentModelPath
-                )
+            // Format the chat messages using the template manager
+            val formattedPrompt = ChatTemplateManager.formatMessages(
+                request.messages.mapIndexed { i, msg ->
+                    val content = if (i == imageIndex) "$MEDIA_MARKER\n${msg.content}" else msg.content
+                    TemplateChatMessage(msg.role, content)
+                },
+                request.template,
+                currentModelPath
+            )
 
-                if (imagePath != null) {
-                    android.util.Log.i(TAG, "Image turn: message $imageIndex of ${request.messages.size}, " +
-                        "marker in prompt=${formattedPrompt.contains(MEDIA_MARKER)}")
-                }
-                nativeGenerate(
-                    formattedPrompt,
-                    imagePath,
-                    request.maxTokens.toLong(),
-                    request.temperature.toDouble(),
-                    request.topP.toDouble(),
-                    request.topK.toLong(),
-                    request.minP.toDouble(),
-                    request.typicalP.toDouble(),
-                    request.repeatPenalty.toDouble(),
-                    request.frequencyPenalty.toDouble(),
-                    request.presencePenalty.toDouble(),
-                    request.repeatLastN.toLong(),
-                    request.mirostat.toLong(),
-                    request.mirostatTau.toDouble(),
-                    request.mirostatEta.toDouble(),
-                    request.seed ?: -1L,  // Use -1 for random seed
-                    request.penalizeNewline
-                ) { token ->
-                    if (!isStopping.get()) {
-                        scope.launch {
-                            withContext(Dispatchers.Main) {
-                                flutterApi.onToken(token) { result ->
-                                    // Handle result if needed
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (!isStopping.get()) {
-                    scope.launch {
-                        withContext(Dispatchers.Main) {
-                            flutterApi.onDone { result ->
-                                // Handle result if needed
-                            }
-                        }
-                    }
-                }
-
-                withContext(Dispatchers.Main) {
-                    callback(Result.success(Unit))
-                }
-            } catch (e: Exception) {
-                if (!isStopping.get()) {
-                    scope.launch {
-                        withContext(Dispatchers.Main) {
-                            flutterApi.onError(e.message ?: "Generation failed") { result ->
-                                // Handle result if needed
-                            }
-                            callback(Result.failure(e))
-                        }
-                    }
-                }
+            if (imagePath != null) {
+                Log.i(TAG, "Image turn: message $imageIndex of ${request.messages.size}, " +
+                    "marker in prompt=${formattedPrompt.contains(MEDIA_MARKER)}")
             }
+            nativeGenerate(
+                formattedPrompt,
+                imagePath,
+                request.maxTokens.toLong(),
+                request.temperature.toDouble(),
+                request.topP.toDouble(),
+                request.topK.toLong(),
+                request.minP.toDouble(),
+                request.typicalP.toDouble(),
+                request.repeatPenalty.toDouble(),
+                request.frequencyPenalty.toDouble(),
+                request.presencePenalty.toDouble(),
+                request.repeatLastN.toLong(),
+                request.mirostat.toLong(),
+                request.mirostatTau.toDouble(),
+                request.mirostatEta.toDouble(),
+                request.seed ?: -1L,  // Use -1 for random seed
+                request.penalizeNewline,
+                onToken
+            )
         }
     }
 
@@ -374,7 +392,7 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
 
         scope.launch {
             try {
-                nativeClearContext()
+                nativeLock.withLock { nativeClearContext() }
                 withContext(Dispatchers.Main) {
                     callback(Result.success(Unit))
                 }
@@ -473,6 +491,7 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
             // Load the CPU backend now; the GPU backend is only loaded on
             // request by detectGpu() for eligible devices.
             nativeInitBackends(context.applicationInfo.nativeLibraryDir, false)
+            nativeReady = true
             null
         } catch (t: Throwable) {
             nativeLoadError = t
@@ -576,6 +595,11 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
     /** Returns null on success, otherwise why the vision file didn't load. */
     private external fun nativeLoadMmproj(path: String, nThreads: Long): String?
     private external fun nativeStop()
+    private external fun nativeResetStop()
+    /** {prompt tokens/s, generated tokens/s} with this many CPU threads. */
+    private external fun nativeBench(nThreads: Int): DoubleArray
+    /** {finished work counter, prompt tokens read, prompt tokens in total} */
+    private external fun nativeProgress(): LongArray
     private external fun nativeFreeModel()
     private external fun nativeGetTokensUsed(): Int
     private external fun nativeGetContextSize(): Int

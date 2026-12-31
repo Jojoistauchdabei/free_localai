@@ -46,7 +46,7 @@ class BitNetCppEngine extends LlamaCppEngine {
     }
     if (!await File(path).exists()) {
       return RuntimeAvailability.unavailable(
-          'BitNet-Modelldatei nicht gefunden: $path');
+          'BitNet model file not found: $path');
     }
     return const RuntimeAvailability.available();
   }

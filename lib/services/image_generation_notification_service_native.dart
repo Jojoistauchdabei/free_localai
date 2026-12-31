@@ -50,7 +50,7 @@ class ImageGenerationNotificationService {
         initialNotificationContent:
             'You can leave the app. We will notify you when it finishes.',
         foregroundServiceNotificationId: _foregroundNotificationId,
-        foregroundServiceTypes: const [AndroidForegroundType.dataSync],
+        foregroundServiceTypes: const [AndroidForegroundType.specialUse],
       ),
       iosConfiguration: IosConfiguration(autoStart: false),
     );

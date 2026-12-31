@@ -20,8 +20,21 @@ class AppsController extends GetxController {
   /// Entering code mode only reloads from disk when this is not the selected
   /// app, so unsaved edits survive a Preview/Code toggle.
   String? loadedDraftName;
+  String _loadedHtml = '';
+  DateTime? _loadedAt;
 
   int _draftLoad = 0;
+
+  /// The editor holds changes that are not saved yet.
+  bool get draftEdited =>
+      loadedDraftName != null && editorController.text != _loadedHtml;
+
+  /// The app file changed (e.g. by the agent) after the editor loaded it.
+  bool get draftOutdated {
+    final name = loadedDraftName;
+    final entry = name == null ? null : service.byName(name);
+    return entry != null && entry.updatedAt != _loadedAt;
+  }
 
   @override
   void onInit() {
@@ -52,10 +65,15 @@ class AppsController extends GetxController {
 
   Future<void> loadDraft(AppEntry app) async {
     final request = ++_draftLoad;
+    // Without this the UI follows the newest app, which changes whenever
+    // something else is saved.
+    selected.value = app;
     final html = await service.read(app.name) ?? '';
     // A slower read for an older selection must not overwrite a newer one.
     if (request != _draftLoad) return;
     loadedDraftName = app.name;
+    _loadedHtml = html;
+    _loadedAt = app.updatedAt;
     editorController.text = html;
   }
 
@@ -75,15 +93,20 @@ class AppsController extends GetxController {
   }
 
   Future<void> saveDraft() async {
-    final app = current;
-    if (app == null) return;
-    final error = await service.save(app.name, editorController.text);
+    // The editor's own app, which is not always the one shown as current.
+    final name = loadedDraftName;
+    if (name == null) return;
+    final html = editorController.text;
+    final error = await service.save(name, html);
     if (error != null) {
       _error(error);
       return;
     }
-    selected.value = service.byName(app.name) ?? app;
-    showToast('App saved', '"${app.name}" was updated.',
+    if (loadedDraftName == name) {
+      _loadedHtml = html;
+      _loadedAt = service.byName(name)?.updatedAt;
+    }
+    showToast('App saved', '"$name" was updated.',
         tone: ToastTone.success);
   }
 
@@ -96,7 +119,10 @@ class AppsController extends GetxController {
       return;
     }
     final entry = service.byName(newName);
-    if (entry != null) await select(entry);
+    if (entry == null) return;
+    selected.value = entry;
+    // Keep unsaved edits: only the name changed.
+    if (loadedDraftName == app.name) loadedDraftName = entry.name;
   }
 
   Future<void> deleteCurrent() async {
@@ -108,6 +134,8 @@ class AppsController extends GetxController {
       return;
     }
     selected.value = null;
+    codeMode.value = false;
+    _draftLoad++;
     loadedDraftName = null;
     editorController.clear();
     showToast('App deleted', '"${app.name}" was removed.',

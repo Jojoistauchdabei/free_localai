@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import '../services/download_service.dart';
 import '../services/gguf_metadata.dart';
+import '../services/model_finder.dart';
 import '../services/inference_service.dart';
 import '../services/local_image_service.dart';
 import '../services/hive_service.dart';
@@ -77,6 +78,8 @@ class ModelController extends GetxController {
         request,
         _cancelLoad.future.then<T?>((_) => null),
       ]);
+
+  Worker? _finderWatcher;
 
   int _tarkhActivationSerial = 0;
   final loadingTarkhModelName = ''.obs;
@@ -185,6 +188,29 @@ class ModelController extends GetxController {
         .toList()
       ..addAll(customModels);
     refreshDownloaded();
+    if (Get.isRegistered<ModelFinder>()) {
+      // A scan reports its finds one by one.
+      _finderWatcher = debounce(
+          Get.find<ModelFinder>().models, (_) => refreshDownloaded(),
+          time: const Duration(milliseconds: 500));
+    }
+  }
+
+  @override
+  void onClose() {
+    _finderWatcher?.dispose();
+    super.onClose();
+  }
+
+  /// The local Tarkh process can die on its own (crash, out of memory). Don't
+  /// keep showing its model as loaded.
+  Future<void> _onTarkhExit() async {
+    // Empty while a load is still waiting; that load reports the failure.
+    if (TarkhEngine.localServerUrl.value.isEmpty) return;
+    final name = TarkhEngine.loadedModelName.value;
+    await _stopTarkhEngine();
+    showToast('Tarkh stopped', '$name is no longer loaded. Load it again.',
+        tone: ToastTone.error);
   }
 
   void _loadCustomModels() {
@@ -206,15 +232,30 @@ class ModelController extends GetxController {
   Future<void> refreshDownloaded() async {
     await _deletePartialImports();
     final allFiles = await _download.getDownloadedModels();
+    final hidden = _hiddenFoundPaths;
+    final found = <String, FoundModel>{
+      if (Get.isRegistered<ModelFinder>())
+        for (final m in Get.find<ModelFinder>().models)
+          if (!hidden.contains(m.path) && !allFiles.contains(m.name)) m.name: m,
+    };
+    foundModels.assignAll(found);
+    _download.externalPaths
+      ..clear()
+      ..addAll(found.map((name, m) => MapEntry(name, m.path)));
     visionFiles
       ..clear()
       ..addAll(allFiles.where(_isVisionProjectorFile));
     final files =
         allFiles.where((file) => !_isAuxiliaryImageFile(file)).toList();
-    downloadedFiles.value = files;
-    for (final file in files) {
+    for (final file in List.of(files)) {
       fileSizes[file] = await _download.getModelSize(file);
     }
+    for (final m in found.values) {
+      if (_isAuxiliaryImageFile(m.name)) continue;
+      files.add(m.name);
+      fileSizes[m.name] = m.size;
+    }
+    downloadedFiles.value = files;
 
     // Add any downloaded files that are not in availableModels
     final existingFilenames = availableModels.map((m) {
@@ -254,7 +295,9 @@ class ModelController extends GetxController {
           filename: file,
           url: '',
           size: _formatModelSize(file),
-          description: 'Imported from local storage',
+          description: foundModels.containsKey(file)
+              ? 'Found on this device or network'
+              : 'Imported from local storage',
           template: isLiteRt ? 'litert' : 'chatml',
           runtime: runtime,
           isImported: true,
@@ -286,6 +329,25 @@ class ModelController extends GetxController {
     if (localFilter.value.isEmpty) {
       localFilter.value = defaultLocalFilter;
     }
+  }
+
+  static const _hiddenFoundKey = 'hidden_found_models';
+
+  /// Models outside the app's own folder, by display name.
+  final foundModels = <String, FoundModel>{}.obs;
+
+  FoundModel? foundModel(String filename) => foundModels[filename];
+
+  Set<String> get _hiddenFoundPaths =>
+      (_hive.getSetting<List>(_hiddenFoundKey) ?? const [])
+          .whereType<String>()
+          .toSet();
+
+  int get hiddenFoundCount => _hiddenFoundPaths.length;
+
+  Future<void> showHiddenModels() async {
+    await _hive.setSetting(_hiddenFoundKey, <String>[]);
+    await refreshDownloaded();
   }
 
   bool isDownloaded(String filename) {
@@ -394,6 +456,7 @@ class ModelController extends GetxController {
   /// vision projector (mmproj) file.
   bool isVisionModel(AiModel model) {
     if (model.hasVisionProjector) return true;
+    if (foundModels[model.filename]?.mmprojPath != null) return true;
     if (!isLiteRtModel(model)) return false;
     final lower =
         '${model.name} ${model.filename} ${model.description}'.toLowerCase();
@@ -548,6 +611,7 @@ class ModelController extends GetxController {
     } catch (e) {
       Get.find<AppLogService>()
           .error('Vision file download failed', details: e);
+      showToast('Vision file not downloaded', '$e', tone: ToastTone.error);
     }
   }
 
@@ -666,6 +730,14 @@ class ModelController extends GetxController {
     if (_inference.loadedModelName.value == filename) {
       await _inference.unloadModel();
     }
+    final found = foundModels[filename];
+    if (found != null) {
+      // The file belongs to the user or another program: only hide it.
+      await _hive.setSetting(
+          _hiddenFoundKey, {..._hiddenFoundPaths, found.path}.toList());
+      await refreshDownloaded();
+      return;
+    }
     final model = availableModels.firstWhereOrNull(
       (m) => m.filename == filename,
     );
@@ -678,7 +750,9 @@ class ModelController extends GetxController {
     await refreshDownloaded();
   }
 
-  Future<void> loadModel(String filename) async {
+  /// [askEngine] false reuses the engine chosen for this model last time, if
+  /// it is still available.
+  Future<void> loadModel(String filename, {bool askEngine = true}) async {
     if (_loadInProgress ||
         _inference.isLoadingModel.value ||
         _localImage.isLoadingModel.value) {
@@ -691,14 +765,21 @@ class ModelController extends GetxController {
     }
     _loadInProgress = true;
     try {
-      await _loadModel(filename);
+      await _loadModel(filename, askEngine);
     } finally {
       _loadInProgress = false;
     }
   }
 
-  Future<void> _loadModel(String filename) async {
+  Future<void> _loadModel(String filename, bool askEngine) async {
     final path = await _download.modelPath(filename);
+    final found = foundModels[filename];
+    if (found != null && !await _reachable(found)) {
+      showToast('Model not available',
+          '$filename is on ${found.location}, which cannot be reached right now.',
+          tone: ToastTone.warning);
+      return;
+    }
     final model = availableModels.firstWhereOrNull(
       (m) => m.filename == filename,
     );
@@ -727,9 +808,22 @@ class ModelController extends GetxController {
       );
       return;
     }
+    if (found != null && !found.complete) {
+      showToast('Parts are missing',
+          '$filename is split into several files and some of them were not found.',
+          tone: ToastTone.warning);
+      return;
+    }
+    final engineChoice =
+        imageModel ? 'sd' : await _chooseEngineFor(filename, path, askEngine);
+    if (engineChoice == 'cancel') return;
+    final localMaxxer = engineChoice == 'localmaxxer';
     String? extraShardPath;
-    if (model != null && model.extraShardFilename.isNotEmpty) {
-      if (!await _download.isModelDownloaded(model.extraShardFilename)) {
+    // LocalMaxxer finds its second file by itself.
+    if (!localMaxxer &&
+        model != null && model.extraShardFilename.isNotEmpty) {
+      extraShardPath = await _companionPath(path, model.extraShardFilename);
+      if (extraShardPath == null) {
         showToast(
           'Required model file missing',
           'Import ${model.extraShardFilename} into the model folder, then load DeepSeek again.',
@@ -738,11 +832,7 @@ class ModelController extends GetxController {
         );
         return;
       }
-      extraShardPath = await _download.modelPath(model.extraShardFilename);
     }
-    final engineChoice =
-        imageModel ? 'sd' : await _chooseEngineFor(filename);
-    if (engineChoice == 'cancel') return;
     if (engineChoice == 'tarkh') {
       _cancelLoad = Completer<void>();
       tarkhLoadPhase.value = TarkhLoadPhase.preparing;
@@ -774,7 +864,8 @@ class ModelController extends GetxController {
     }
     // Switching runtimes (LiteRT <-> GGUF) only needs the current engine
     // unloaded first; the load sheet below offers "Unload & continue".
-    final fileBytes = await _modelFileBytes(filename, path, model);
+    final fileBytes =
+        found?.size ?? await _modelFileBytes(filename, path, model);
     if (model != null && _isIncompleteCatalogFile(model, fileBytes)) {
       final actual = DownloadService.formatBytes(fileBytes);
       Get.find<AppLogService>().error(
@@ -829,13 +920,16 @@ class ModelController extends GetxController {
       path: path,
       fileBytes: fileBytes,
       isLiteRt: isLiteRt,
+      isLocalMaxxer: engineChoice == 'localmaxxer',
     );
     if (loadAction == _ModelLoadAction.cancel) return;
     if (isLiteRt && !await _confirmLiteRtGpuWarning()) return;
     // Keep the current engine until the user has confirmed every prompt.
     if (loadAction == _ModelLoadAction.unloadAndContinue) {
+      if (!await _unloadImageModel()) return;
       await unloadModel();
     } else {
+      if (!await _unloadImageModel()) return;
       await _stopTarkhEngine();
     }
 
@@ -895,7 +989,10 @@ class ModelController extends GetxController {
       // and load text-only for now.
       String? mmprojPath;
       var visionNote = '';
-      if (model != null && model.hasVisionProjector && !isLiteRt) {
+      if (model != null &&
+          model.hasVisionProjector &&
+          !isLiteRt &&
+          !localMaxxer) {
         if (await _download.isModelDownloaded(model.mmprojFilename)) {
           mmprojPath = await _download.modelPath(model.mmprojFilename);
         } else {
@@ -907,10 +1004,19 @@ class ModelController extends GetxController {
           }
         }
       }
+      if (!localMaxxer) {
+        mmprojPath ??= found?.mmprojPath;
+        extraShardPath ??= found?.engramPath;
+      }
       final result = await _inference.loadModel(
         path,
         modelName: filename,
-        modelRuntime: model?.runtime,
+        modelRuntime: localMaxxer || engineChoice == 'llama'
+            ? engineChoice
+            // null lets the Turbo profile use its own engine.
+            : LocalMaxxerEngine.handles(path)
+                ? null
+                : model?.runtime,
         enableLiteRtVision: model != null && isLiteRt && isVisionModel(model),
         mmprojPath: mmprojPath,
         extraShardPath: extraShardPath,
@@ -934,10 +1040,36 @@ class ModelController extends GetxController {
     }
   }
 
+  /// A disconnected network drive can block file access for minutes.
+  Future<bool> _reachable(FoundModel found) async {
+    try {
+      return await File(found.path)
+          .exists()
+          .timeout(const Duration(seconds: 5), onTimeout: () => false);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// A second file of a model: in the app's folder or next to the model.
+  Future<String?> _companionPath(String modelPath, String name) async {
+    for (final path in [
+      await _download.ownPath(name),
+      '${File(modelPath).parent.path}/$name',
+      if (_download.externalPaths[name] case final found?) found,
+    ]) {
+      if (await File(path).exists()) return path;
+    }
+    return null;
+  }
+
+  static const _engineChoiceKey = 'engine_choice';
+
   /// Wählt die Engine: `.tarkh` läuft ausschließlich über Tarkh (keine
   /// Auswahl), GGUF kann llama.cpp oder Tarkh nutzen – dann entscheidet
   /// der Nutzer.
-  Future<String?> _chooseEngineFor(String filename) async {
+  Future<String?> _chooseEngineFor(
+      String filename, String path, bool ask) async {
     final lower = filename.toLowerCase();
     if (lower.endsWith('.tarkh')) return 'tarkh';
     if (!lower.endsWith('.gguf')) return 'continue';
@@ -947,9 +1079,22 @@ class ModelController extends GetxController {
         ((_hive.getSetting<String>(AppConstants.keyTarkhServerUrl) ?? '')
             .trim()
             .isNotEmpty);
-    if (!canTarkh) return 'llama';
+    final canLmx = await LocalMaxxerEngine.available(path);
+    if (!canTarkh && !canLmx) return 'default';
+    final options = [
+      'llama',
+      if (canLmx) 'localmaxxer',
+      if (canTarkh) 'tarkh',
+    ];
+    final choices = Map<String, dynamic>.from(
+        _hive.getSetting<Map>(_engineChoiceKey) ?? const {});
+    final saved = options.contains(choices[filename])
+        ? choices[filename] as String
+        : null;
+    if (!ask && saved != null) return saved;
     final context = Get.context;
-    if (context == null) return 'llama';
+    if (context == null) return saved ?? 'default';
+    if (!context.mounted) return 'cancel';
     final choice = await showAppSheet<String>(
       context,
       title: 'Choose engine',
@@ -957,23 +1102,37 @@ class ModelController extends GetxController {
       builder: (ctx) => Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          ListTile(
-            leading: const Icon(Icons.terminal_rounded),
-            title: const Text('llama.cpp'),
-            subtitle: const Text('GGUF on-device engine'),
-            onTap: () => Navigator.of(ctx).pop('llama'),
-          ),
-          ListTile(
-            leading: const Icon(Icons.hub_rounded),
-            title: const Text('Tarkh'),
-            subtitle: Text(localEngine ? 'On this device' : 'Remote server'),
-            onTap: () => Navigator.of(ctx).pop('tarkh'),
-          ),
+          for (final option in options)
+            ListTile(
+              leading: Icon(switch (option) {
+                'llama' => Icons.terminal_rounded,
+                'localmaxxer' => Icons.bolt_rounded,
+                _ => Icons.hub_rounded,
+              }),
+              title: Text(switch (option) {
+                'llama' => 'llama.cpp',
+                'localmaxxer' => 'LocalMaxxer Turbo',
+                _ => 'Tarkh',
+              }),
+              subtitle: Text([
+                switch (option) {
+                  'llama' => 'GGUF on-device engine',
+                  'localmaxxer' =>
+                    'Fast, text only, approximate (experimental)',
+                  _ => localEngine ? 'On this device' : 'Remote server',
+                },
+                if (option == saved) 'last used',
+              ].join(' · ')),
+              onTap: () => Navigator.of(ctx).pop(option),
+            ),
           const SizedBox(height: 8),
         ],
       ),
     );
-    return choice ?? 'cancel';
+    if (choice == null) return 'cancel';
+    choices[filename] = choice;
+    await _hive.setSetting(_engineChoiceKey, choices);
+    return choice;
   }
 
   /// Lädt ein Modell über die Tarkh-Engine. Auf Android/iPad läuft
@@ -1017,7 +1176,7 @@ class ModelController extends GetxController {
       }
       if (_inference.isModelLoaded.value) await _inference.unloadModel();
       if (_cancelLoad.isCompleted) return;
-      if (_localImage.isModelLoaded.value) await _localImage.unloadModel();
+      if (!await _unloadImageModel()) return;
       if (_cancelLoad.isCompleted) return;
       await _stopTarkhEngine();
       if (_cancelLoad.isCompleted) return;
@@ -1039,6 +1198,7 @@ class ModelController extends GetxController {
     String? startError;
     if (TarkhLocalEngineService.supported) {
       final local = Get.find<TarkhLocalEngineService>();
+      local.onExit = () => unawaited(_onTarkhExit());
       port = await local.start(
         modelPath: path,
         plePath: resolved.plePath,
@@ -1427,7 +1587,16 @@ class ModelController extends GetxController {
     required String path,
     required int fileBytes,
     required bool isLiteRt,
+    bool isLocalMaxxer = false,
   }) async {
+    // LocalMaxxer reads most of the model from the drive and checks the
+    // hardware itself; the estimate below would call every model too large.
+    if (isLocalMaxxer) {
+      return _inference.isModelLoaded.value || _localImage.isModelLoaded.value
+          ? _ModelLoadAction.unloadAndContinue
+          : _ModelLoadAction.continueLoad;
+    }
+
     // Phone cluster: the model is split across phones, so this phone's free
     // memory alone says little. ClusterService checks the whole cluster's
     // memory (and offers this-phone-only when it fits) right before loading.
@@ -1494,13 +1663,13 @@ class ModelController extends GetxController {
               '$contextTokens tokens. A context of $fittingContext tokens '
               'should fit.'
           : 'This model is probably too large for the free memory on this '
-              'phone, even with a small context. Try a smaller model.';
+              'device, even with a small context. Try a smaller model.';
     } else if (isCriticallyLow) {
       warning =
-          'Available RAM is lower than recommended. This can crash the app if Android cannot reserve enough memory.';
+          'Available RAM is lower than recommended. This can crash the app if the system cannot reserve enough memory.';
     } else if (isLargeForRam || isLowRam || isLiteRt) {
       warning =
-          'This can crash the app if Android cannot reserve enough memory for the model.';
+          'This can crash the app if the system cannot reserve enough memory for the model.';
     } else {
       warning = 'Loading local models can use more memory than the file size.';
     }
@@ -1677,10 +1846,20 @@ class ModelController extends GetxController {
     }
   }
 
-  Future<void> unloadModel() async {
+  /// Returns false when an image model is still loaded because its running
+  /// image can't be stopped.
+  Future<bool> unloadModel() async {
     await _inference.unloadModel();
-    await _localImage.unloadModel();
+    final imageUnloaded = await _unloadImageModel();
     await _stopTarkhEngine();
+    return imageUnloaded;
+  }
+
+  /// The image service refuses (and tells the user) while it still renders;
+  /// loading another model beside it can exhaust memory.
+  Future<bool> _unloadImageModel() async {
+    if (_localImage.isModelLoaded.value) await _localImage.unloadModel();
+    return !_localImage.isModelLoaded.value;
   }
 
   Future<void> _stopTarkhEngine() async {
@@ -1697,8 +1876,10 @@ class ModelController extends GetxController {
           _settings.inferenceMode.value = 'local';
         }
       }
-      await _stopTarkhNativeServices();
     }
+    // The native engine can outlive the Dart state (app restarted, start
+    // still pending), so stop it even when no local URL is known.
+    await _stopTarkhNativeServices();
     TarkhEngine.localServerUrl.value = '';
     TarkhEngine.localModelId.value = '';
     TarkhEngine.loadedModelName.value = '';

@@ -18,6 +18,10 @@ class SystemAiNotificationService {
       FlutterLocalNotificationsPlugin();
   bool _initialized = false;
 
+  /// Raised by every start and end, so a [start] that waited for the
+  /// permission dialog does not show a notification for a finished answer.
+  int _serial = 0;
+
   Future<void> init() async {
     if (_initialized) return;
     const android = AndroidInitializationSettings('@mipmap/ic_launcher');
@@ -72,8 +76,10 @@ class SystemAiNotificationService {
         defaultTargetPlatform != TargetPlatform.iOS) {
       return;
     }
+    final serial = ++_serial;
     await init();
     await ensurePermission();
+    if (serial != _serial) return;
     await _show(
       title: '$engineName · generating',
       body: 'On-device generation started…',
@@ -109,7 +115,9 @@ class SystemAiNotificationService {
         defaultTargetPlatform != TargetPlatform.iOS) {
       return;
     }
+    _serial++;
     await _show(
+      ongoing: false,
       title: 'System AI · generation failed',
       body: 'On-device AI failed: $reason',
       interruptionLevel: InterruptionLevel.passive,
@@ -123,6 +131,7 @@ class SystemAiNotificationService {
         defaultTargetPlatform != TargetPlatform.iOS) {
       return;
     }
+    _serial++;
     await _notifications.cancel(_progressNotificationId);
   }
 
@@ -130,6 +139,7 @@ class SystemAiNotificationService {
     required String title,
     required String body,
     InterruptionLevel? interruptionLevel,
+    bool ongoing = true,
   }) async {
     try {
       await _notifications.show(
@@ -143,8 +153,8 @@ class SystemAiNotificationService {
             channelDescription: 'Live progress updates for on-device system AI',
             importance: Importance.low,
             priority: Priority.low,
-            ongoing: true,
-            autoCancel: false,
+            ongoing: ongoing,
+            autoCancel: !ongoing,
             onlyAlertOnce: true,
           ),
           iOS: DarwinNotificationDetails(

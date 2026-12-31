@@ -10,7 +10,8 @@ import '../core/ui.dart';
 import 'hive_service.dart';
 import 'lan_model_share_service.dart';
 import 'storage/chunk_source.dart';
-import 'storage/multi_source_downloader.dart' show MultiSourceDownloader, sha256File;
+import 'storage/multi_source_downloader.dart' 
+    show MultiSourceCancelled, MultiSourceDownloader, sha256File;
 import 'storage/model_integrity.dart';
 import 'update_service.dart';
 
@@ -30,6 +31,9 @@ class DownloadProgress {
   /// "Paused: waiting for network", ...); empty while simply downloading.
   final RxString status = ''.obs;
   DateTime startedAt = DateTime.now();
+
+  /// Pause/cancel pressed; honoured even before a transfer has started.
+  bool stopRequested = false;
 
   DownloadProgress({required this.filename});
 
@@ -79,13 +83,27 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
 
   Future<String> get modelsDir async => await platform_dl.getModelsDir();
 
+  /// Models found outside the app's folder: display name → real path. They are
+  /// only ever read; downloads and deletes use [ownPath].
+  final externalPaths = <String, String>{};
+
+  /// Where the app itself keeps [filename].
+  Future<String> ownPath(String filename) async =>
+      '${await modelsDir}/$filename';
+
+  /// Where to load [filename] from.
   Future<String> modelPath(String filename) async {
-    return '${await modelsDir}/$filename';
+    final own = await ownPath(filename);
+    final external = externalPaths[filename];
+    return external == null || await FileSystemEntity.type(own) !=
+            FileSystemEntityType.notFound
+        ? own
+        : external;
   }
 
   Future<bool> isModelDownloaded(String filename) async {
     if (kIsWeb) return false;
-    return await platform_dl.isModelDownloaded(await modelPath(filename));
+    return await platform_dl.isModelDownloaded(await ownPath(filename));
   }
 
   Future<List<String>> getDownloadedModels() async {
@@ -95,7 +113,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
 
   Future<int> getModelSize(String filename) async {
     if (kIsWeb) return 0;
-    return await platform_dl.getModelSize(await modelPath(filename));
+    return await platform_dl.getModelSize(await ownPath(filename));
   }
 
   Future<int> getRemoteFileSize(String url, {String? authToken}) async {
@@ -169,7 +187,9 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
                 Get.find<ModelController>().refreshDownloaded();
               } catch (_) {}
               // Verify the finished file against the Hugging Face hash once.
-              unawaited(_verifyAfterDownload(filename));
+              unawaited(_verifyAfterDownload(filename).then((error) {
+                if (error != null) _notifyFailure(filename, error);
+              }));
             } else if (status == 'Download stalled') {
               // The system downloader never started (common on some OEM
               // ROMs); retry with the app's own resumable downloader.
@@ -194,7 +214,11 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
           // Also update ModelController import state in real-time if it is currently importing
           try {
             final modelCtrl = Get.find<ModelController>();
-            if (modelCtrl.isImporting.value) {
+            // Other downloads report here too; only this import's own events
+            // may change its card.
+            if (modelCtrl.isImporting.value &&
+                (filename == modelCtrl.importFileName.value ||
+                    status.startsWith('Copying'))) {
               final isPhoneDownload =
                   modelCtrl.importStatus.value.contains('phone') ||
                       modelCtrl.importStatus.value.contains('Starting');
@@ -208,6 +232,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
               if (status == 'Download complete' ||
                   status.startsWith('Download failed') ||
                   status == 'Download cancelled') {
+                // Cancelling a finished download would delete its file.
+                modelCtrl.externalDownloadId.value = null;
                 if (status == 'Download complete' && isPhoneDownload) {
                   showToast(
                     'Saved to Downloads',
@@ -250,6 +276,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   Future<void> reconcileActiveDownloads() async {
     if (kIsWeb || !Platform.isAndroid) return;
     try {
+      final knownBefore = _nativeDownloadIds.keys.toSet();
       final list = await platform_dl.getActiveNativeDownloads();
       final recoveredFilenames = <String>{};
       for (final item in list) {
@@ -275,7 +302,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       }
 
       // Remove UI entries whose native DownloadManager jobs no longer exist.
-      final staleFilenames = _nativeDownloadIds.keys
+      // Downloads started while the list was being read aren't stale.
+      final staleFilenames = knownBefore
           .where((filename) => !recoveredFilenames.contains(filename))
           .toList();
       for (final filename in staleFilenames) {
@@ -300,7 +328,12 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     // Fetch the file hash Hugging Face publishes for this file once, so the
     // finished download can be verified before the model is ever loaded.
     final expected = await _expectedHashFor(url, filename, authToken: authToken);
-    if (expected != null) _expectedSha[filename] = expected;
+    if (expected != null) {
+      _expectedSha[filename] = expected;
+    } else {
+      _expectedSha.remove(filename);
+    }
+    if (downloadProgress.stopRequested) return _stopped(filename);
 
     // If another device in the LAN already has this model, pull from it in
     // parallel with the internet source instead of making the user choose.
@@ -310,7 +343,10 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
         return await _multiSourceDownload(
             url, filename, downloadProgress, peers,
             authToken: authToken);
+      } on MultiSourceCancelled {
+        return _stopped(filename);
       } catch (e) {
+        if (downloadProgress.stopRequested) return _stopped(filename);
         print('[DownloadService] Multi-source download failed, falling '
             'back to the normal downloader: $e');
         activeDownloads[filename] = downloadProgress;
@@ -329,6 +365,10 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
           final id = result['downloadId'] as int;
           _nativeDownloadIds[filename] = id;
           _nativeDownloadUrls[filename] = url;
+          if (downloadProgress.stopRequested) {
+            pauseDownload(filename);
+            return 'PAUSED';
+          }
           return 'NATIVE_BACKGROUND_STARTED';
         }
         throw Exception('Native download failed to start.');
@@ -343,23 +383,26 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     }
   }
 
-  /// Expected SHA-256 for [filename]: already verified, already expected, or
-  /// fetched once from Hugging Face.
+  String _stopped(String filename) {
+    activeDownloads.remove(filename);
+    return 'PAUSED';
+  }
+
+  /// Expected SHA-256 for [filename]. The published hash comes first: the
+  /// file behind a URL can change, and an old hash would reject every new
+  /// download. Stored hashes are the fallback.
   Future<String?> _expectedHashFor(String url, String filename,
       {String? authToken}) async {
-    final verified = _verifiedHashes[filename];
-    if (verified is Map && verified['sha256'] is String) {
-      return verified['sha256'] as String;
-    }
-    final known = _persistedExpected()[filename];
-    if (known is String && known.isNotEmpty) return known;
     final fetched = await fetchHfSha256(url, authToken: authToken);
     if (fetched != null) {
       final map = _persistedExpected();
       map[filename] = fetched;
       await _hive.setSetting('model_sha_expected', map);
+      return fetched;
     }
-    return fetched;
+    final known = _persistedExpected()[filename];
+    if (known is String && known.isNotEmpty) return known;
+    return verifiedHashFor(filename);
   }
 
   Map<String, dynamic> _persistedExpected() {
@@ -401,7 +444,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     List<LanModelPeer> peers, {
     String? authToken,
   }) async {
-    final savePath = await modelPath(filename);
+    final savePath = await ownPath(filename);
     var total = await getRemoteFileSize(url, authToken: authToken);
     if (total <= 0) {
       for (final peer in peers) {
@@ -436,6 +479,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       totalSize: total,
       target: File(savePath),
       expectedSha256: _expectedSha[filename],
+      isCancelled: () => progress.stopRequested,
       onProgress: (p) {
         progress.downloadedBytes.value = p.bytesDone;
         progress.totalBytes.value = p.bytesTotal;
@@ -464,37 +508,43 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     final expected = _persistedExpected()..remove(filename);
     await _hive.setSetting('model_sha_expected', expected);
     try {
-      final path = await modelPath(filename);
+      final path = await ownPath(filename);
       await File('$path.sha256')
           .writeAsString('{"sha256":"$sha256","size":$size}');
     } catch (_) {}
   }
 
   /// Verifies a finished download once. A mismatch (truncated file, bad peer,
-  /// tampering) deletes it instead of letting the app load it.
-  Future<void> _verifyAfterDownload(String filename) async {
+  /// tampering) deletes it instead of letting the app load it and returns
+  /// the reason.
+  Future<String?> _verifyAfterDownload(String filename) async {
     final expected =
         _expectedSha[filename] ?? _persistedExpected()[filename];
-    if (expected is! String || expected.isEmpty) return;
-    final path = await modelPath(filename);
+    if (expected is! String || expected.isEmpty) return null;
+    final path = await ownPath(filename);
     final file = File(path);
-    if (!await file.exists()) return;
+    if (!await file.exists()) return null;
     final size = await file.length();
     final actual = await Isolate.run(() => sha256File(File(path)));
     if (actual.toLowerCase() != expected.toLowerCase()) {
       try {
         await file.delete();
       } catch (_) {}
+      // Forget the stored hashes, so one that is out of date can't reject
+      // the next download as well.
       _expectedSha.remove(filename);
-      _notifyFailure(filename,
-          'SHA-256 mismatch: the file was incomplete or tampered with and '
-          'has been deleted.');
+      await _hive.setSetting(
+          'model_sha256', _verifiedHashes..remove(filename));
+      await _hive.setSetting(
+          'model_sha_expected', _persistedExpected()..remove(filename));
       try {
         await Get.find<ModelController>().refreshDownloaded();
       } catch (_) {}
-      return;
+      return 'SHA-256 mismatch: the file was incomplete or tampered with and '
+          'has been deleted.';
     }
     await _recordVerified(filename, actual, size);
+    return null;
   }
 
   Future<String> _directDownload(
@@ -503,7 +553,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     DownloadProgress downloadProgress, {
     String? authToken,
   }) async {
-    final savePath = await modelPath(filename);
+    final savePath = await ownPath(filename);
+    if (downloadProgress.stopRequested) return _stopped(filename);
     downloadProgress.startedAt = DateTime.now();
     try {
       final result = await platform_dl.downloadModel(
@@ -527,7 +578,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       );
       activeDownloads.remove(filename);
       if (result != 'PAUSED') {
-        await _verifyAfterDownload(filename);
+        final error = await _verifyAfterDownload(filename);
+        if (error != null) throw Exception(error);
       }
       return result;
     } catch (e) {
@@ -561,6 +613,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   }
 
   void pauseDownload(String filename) {
+    activeDownloads[filename]?.stopRequested = true;
     final nativeId = _nativeDownloadIds[filename];
     if (nativeId != null && Platform.isAndroid) {
       platform_dl.cancelNativeDownload(
@@ -582,7 +635,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
           downloadId: nativeId, filename: filename);
       _nativeDownloadIds.remove(filename);
     }
-    await platform_dl.deleteModel(await modelPath(filename));
+    await platform_dl.deleteModel(await ownPath(filename));
   }
 
   static String formatBytes(int bytes) {

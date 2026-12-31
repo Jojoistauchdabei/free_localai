@@ -92,15 +92,22 @@ Future<String?> fetchHfSha256(String url, {String? authToken}) async {
   return sha256FromEtag(await _headEtag(url, authToken: authToken));
 }
 
+/// The lookup runs before a download starts, so a silent server must not
+/// block it.
+Duration hashLookupTimeout = const Duration(seconds: 10);
+
 Future<String?> _get(Uri uri, {String? authToken}) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
   try {
-    final request = await client.getUrl(uri);
+    final request = await client.getUrl(uri).timeout(hashLookupTimeout);
     if (authToken != null && authToken.isNotEmpty) {
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $authToken');
     }
-    final response = await request.close();
-    final body = await response.transform(utf8.decoder).join();
+    final response = await request.close().timeout(hashLookupTimeout);
+    final body = await response
+        .transform(utf8.decoder)
+        .join()
+        .timeout(hashLookupTimeout);
     if (response.statusCode != HttpStatus.ok) return null;
     return body;
   } catch (_) {
@@ -113,12 +120,12 @@ Future<String?> _get(Uri uri, {String? authToken}) async {
 Future<String?> _headEtag(String url, {String? authToken}) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
   try {
-    final request = await client.headUrl(Uri.parse(url));
+    final request = await client.headUrl(Uri.parse(url)).timeout(hashLookupTimeout);
     if (authToken != null && authToken.isNotEmpty) {
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $authToken');
     }
-    final response = await request.close();
-    await response.drain<void>();
+    final response = await request.close().timeout(hashLookupTimeout);
+    await response.drain<void>().timeout(hashLookupTimeout);
     return response.headers.value('x-linked-etag') ??
         response.headers.value(HttpHeaders.etagHeader);
   } catch (_) {

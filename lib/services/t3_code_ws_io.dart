@@ -17,9 +17,11 @@ class RealT3WsChannel implements T3WsChannel {
         return;
       }
       if (!_ready!.isCompleted) _ready!.complete();
-      socket.cast<String>().listen((message) {
-        if (!_controller!.isClosed) _controller!.add(message);
-      }, onDone: _closed);
+      socket.listen((message) {
+        if (message is String && !_controller!.isClosed) {
+          _controller!.add(message);
+        }
+      }, onError: (Object _) => _closed(), onDone: _closed);
     }, onError: (Object e) {
       if (!_ready!.isCompleted) _ready!.completeError(e);
       _closed();

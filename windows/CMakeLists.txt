@@ -73,7 +73,9 @@ set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
-set(LLAMA_BUILD_MTMD OFF CACHE BOOL "" FORCE)
+# Image input. The video part would start ffmpeg as a subprocess.
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(GGML_RPC ON CACHE BOOL "" FORCE)
@@ -92,9 +94,10 @@ add_library(plm_bridge SHARED "${CMAKE_CURRENT_SOURCE_DIR}/../bridge/plm_bridge.
 target_include_directories(plm_bridge PRIVATE
   ${LLAMA_DIR}/include
   ${LLAMA_DIR}/common
-  ${LLAMA_DIR}/ggml/include)
+  ${LLAMA_DIR}/ggml/include
+  ${LLAMA_DIR}/tools/mtmd)
 target_compile_features(plm_bridge PRIVATE cxx_std_20)
-target_link_libraries(plm_bridge PRIVATE llama llama-common ggml ggml-rpc)
+target_link_libraries(plm_bridge PRIVATE llama llama-common mtmd ggml ggml-rpc)
 target_compile_options(plm_bridge PRIVATE /W2 /WX- /EHsc /O2)
 # Export the plm_* C-ABI symbols (MSVC hides everything by default).
 set_target_properties(plm_bridge PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
@@ -151,6 +154,6 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
 
 # llama.cpp backend libs + bridge, next to the app binary so
 # DynamicLibrary.open("plm_bridge.dll") finds every dependency.
-install(TARGETS plm_bridge llama llama-common ggml ggml-base ggml-cpu ggml-rpc
+install(TARGETS plm_bridge llama llama-common mtmd ggml ggml-base ggml-cpu ggml-rpc
   RUNTIME DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)

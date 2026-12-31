@@ -32,17 +32,26 @@ class TarkhForegroundService : Service() {
         ensureChannel()
         val notification = buildNotification()
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
                 )
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
         }
-        acquireWakeLock()
+        val stopNow = synchronized(lock) {
+            if (pendingStarts > 0) pendingStarts--
+            pendingStarts == 0 && stopRequested
+        }
+        if (stopNow) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        } else {
+            acquireWakeLock()
+        }
         return START_NOT_STICKY
     }
 
@@ -119,7 +128,17 @@ class TarkhForegroundService : Service() {
         private const val NOTIFICATION_ID = 4110
         private const val ACTION_STOP = "com.orailnoor.privatelm.TARKH_ENGINE_STOP"
 
+        // Stopping between startForegroundService and startForeground crashes
+        // the app, e.g. when the engine dies right away. Such a stop waits.
+        private val lock = Any()
+        private var pendingStarts = 0
+        private var stopRequested = false
+
         fun start(context: Context) {
+            synchronized(lock) {
+                pendingStarts++
+                stopRequested = false
+            }
             runCatching {
                 val intent = Intent(context, TarkhForegroundService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -127,10 +146,14 @@ class TarkhForegroundService : Service() {
                 } else {
                     context.startService(intent)
                 }
-            }
+            }.onFailure { synchronized(lock) { pendingStarts-- } }
         }
 
         fun stop(context: Context) {
+            synchronized(lock) {
+                stopRequested = true
+                if (pendingStarts > 0) return
+            }
             runCatching {
                 context.stopService(Intent(context, TarkhForegroundService::class.java))
             }

@@ -20,6 +20,7 @@ import 'mesh_service.dart';
 import 'server_monitor.dart';
 import 'system_ai_service.dart';
 import 'stop_sequence_filter.dart';
+import 'think_filter.dart';
 
 class OpenAiServerService {
   OpenAiServerService({ServerMonitor? monitor})
@@ -34,8 +35,14 @@ class OpenAiServerService {
   HttpServer? _server;
   bool _starting = false;
   int _listenerEpoch = 0;
+
+  /// Held by image and System AI requests, which run alone.
   Object? _busy;
-  void Function()? _cancelToolTurn;
+
+  /// Requests for the local text model, running or waiting for their turn.
+  /// [InferenceService] decides how many of them it answers at once.
+  static const int maxLocalRequests = 16;
+  int _local = 0;
   bool _networkBound = false;
   final _activeStreams = <_SseStream>{};
   String? _apiKey;
@@ -117,7 +124,6 @@ class OpenAiServerService {
       monitor.cancelActive('Server stopped');
       monitor.note('Server stopped');
     }
-    _cancelToolTurn?.call();
     for (final stream in [..._activeStreams, ..._held.values]) {
       stream.abort();
     }
@@ -296,7 +302,7 @@ class OpenAiServerService {
     int messageCount = 1,
     int? maxTokens,
     List<String> stop = const [],
-    InferenceService? inference,
+    GenerationHandle? handle,
   }) {
     final tracked = _tracked[request];
     if (tracked == null) return;
@@ -309,13 +315,10 @@ class OpenAiServerService {
       maxTokens: maxTokens,
       mergesPieces: stop.isNotEmpty,
     );
-    if (inference == null) return;
-    // generate() may first wait for a reply the app itself is producing; the
-    // source changes to 'server' at the moment the engine takes over.
-    final started = inference.generationSource.listen((source) {
-      if (source == 'server') tracked.engineStarted();
-    });
-    tracked.onEnd(() => unawaited(started.cancel()));
+    // The model may still be busy with others; this one is then in line.
+    handle?.onWaiting = (waiting) {
+      if (!waiting) tracked.engineStarted();
+    };
   }
 
   void Function(String) _trackOutput(HttpRequest request) =>
@@ -397,12 +400,14 @@ class OpenAiServerService {
     if (body['model'] != null && body['model'] != image.loadedModelName.value) {
       throw const _ApiRequestError(404, 'Image model not loaded');
     }
-    if (_busy != null || image.isBusy) {
+    if (_busy != null || _local > 0 || image.isBusy) {
       throw const _ApiRequestError(429, 'Model is busy');
     }
     final lease = _busy = Object();
     try {
       final bytes = await image.generateImage(prompt: prompt.trim(), size: pixels);
+      // A client that reads slowly must not keep the model reserved.
+      _release(lease);
       if (bytes == null || bytes.isEmpty) {
         throw const _ApiRequestError(500, 'Image generation failed');
       }
@@ -594,8 +599,7 @@ class OpenAiServerService {
       await _handleSystemChatCompletions(request, body, systemAi);
       return;
     }
-    final lease = await _acquire(request, inference);
-    if (lease == null) return;
+    if (!await _acquire(request, inference)) return;
     final tempFiles = <File>[];
     try {
       if (toolMode) {
@@ -621,6 +625,8 @@ class OpenAiServerService {
 
       final maxTokens = _maxTokens(body);
       final stop = _stop(body);
+      // Only this answer: others may be using the model as well.
+      final handle = GenerationHandle();
       _trackSubmitted(request,
           engine: _localEngine(inference),
           model: inference.loadedModelName.value,
@@ -629,12 +635,13 @@ class OpenAiServerService {
           messageCount: (body['messages'] as List).length,
           maxTokens: maxTokens,
           stop: stop,
-          inference: inference);
+          handle: handle);
       if (body['stream'] == true) {
-        await _streamChatResponse(request, inference, parsed, maxTokens, stop);
+        await _streamChatResponse(
+            request, inference, parsed, maxTokens, stop, handle,
+            includeUsage: _wantsUsage(body));
       } else {
         final stopsBefore = inference.stopCount;
-        final handle = GenerationHandle();
         await _hold(request, handle.cancel);
         final text = await inference.generate(
           prompt: parsed.prompt,
@@ -658,10 +665,10 @@ class OpenAiServerService {
         await _json(
             request,
             _chatResponse(
-                request, inference.loadedModelName.value, text));
+                request, inference.loadedModelName.value, text, handle));
       }
     } finally {
-      _release(lease);
+      _local--;
       await _deleteFiles(tempFiles);
     }
   }
@@ -677,7 +684,6 @@ class OpenAiServerService {
       throw const _ApiRequestError(400, 'Invalid tool schema, choice or message history');
     }
     final model = inference.loadedModelName.value;
-    final epoch = _listenerEpoch;
     final before = inference.stopCount;
     // Only this turn: the app may be chatting with the model as well.
     final handle = GenerationHandle();
@@ -689,7 +695,7 @@ class OpenAiServerService {
         messageCount: turn.messages.length,
         maxTokens: limit,
         stop: stops,
-        inference: inference);
+        handle: handle);
 
     _SseStream? stream;
     _CompletionStreamWriter? writer;
@@ -697,28 +703,34 @@ class OpenAiServerService {
       stream = await _openStream(request, onDisconnect: cancel);
       writer = _CompletionStreamWriter(stream,
           tracked: _tracked[request], id: _responseId(request, 'chatcmpl'),
-          model: model, chat: true, stops: stops);
+          model: model, chat: true, stops: stops,
+          handle: handle, includeUsage: _wantsUsage(body));
       writer._role();
     } else {
       await _hold(request, cancel);
     }
     try {
-      if (handle.isCancelled || epoch != _listenerEpoch) return;
-      _cancelToolTurn = cancel;
+      if (handle.isCancelled) return;
       final result =
           await inference.generateToolTurn(turn, limit, handle: handle);
-      if (handle.isCancelled || epoch != _listenerEpoch || before != inference.stopCount) {
+      if (handle.isCancelled || before != inference.stopCount) {
         throw StateError('Interrupted');
       }
-      // Hold calls until native parsing and validation are both complete.
-      final validated = turn.validate(result);
+      final reasoning = ThinkFilter.split(result.content);
+      // Hold calls until native parsing and validation are both complete. An
+      // answer cut off at the token limit is text only, like OpenAI's.
+      final validated = handle.truncated
+          ? (content: reasoning.answer, calls: const <JsonObject>[])
+          : turn.validate(result);
       final calls = validated.calls;
       final text = _applyStop(validated.content, stops);
       if (calls.isNotEmpty && text != validated.content) throw StateError('Stopped');
       if (writer != null) {
-        writer.finishTurn(text, calls);
+        writer.finishTurn(text, calls, reasoning.thought);
       } else {
-        await _json(request, _chatResponse(request, model, text, calls));
+        await _json(request, _chatResponse(
+            request, model, text, handle,
+            calls: calls, thought: reasoning.thought));
       }
     } catch (error) {
       if (handle.isCancelled) {
@@ -734,7 +746,6 @@ class OpenAiServerService {
         throw _ApiRequestError(unsupported ? 501 : 503, message);
       }
     } finally {
-      _cancelToolTurn = null;
       if (stream != null) await _closeStream(stream);
     }
   }
@@ -790,10 +801,13 @@ class OpenAiServerService {
           messageCount: (body['messages'] as List).length,
           maxTokens: maxTokens,
           stop: stop);
+      final handle = GenerationHandle();
       if (body['stream'] == true) {
         await _streamMeshChatResponse(
-            request, mesh, hosted, modelId, parsed, maxTokens, stop);
+            request, mesh, hosted, modelId, parsed, maxTokens, stop, handle,
+            includeUsage: _wantsUsage(body));
       } else {
+        await _hold(request, handle.cancel);
         final text = await mesh.generateRemoteTo(
           nodeId: hosted.nodeId,
           systemMode: hosted.isSystem,
@@ -803,9 +817,11 @@ class OpenAiServerService {
           conversationHistory: parsed.history,
           maxTokens: maxTokens,
           onToken: _trackOutput(request),
+          handle: handle,
         );
+        if (handle.isCancelled) return;
         if (await _reportModelError(request, text)) return;
-        await _json(request, _chatResponse(request, modelId, _applyStop(text, stop)));
+        await _json(request, _chatResponse(request, modelId, _applyStop(text, stop), handle));
       }
     } on _ApiRequestError {
       rethrow;
@@ -825,10 +841,13 @@ class OpenAiServerService {
     _ParsedChatRequest parsed,
     int? maxTokens,
     List<String> stop,
-  ) async {
-    final sse = await _openStream(request, onDisconnect: () {});
+    GenerationHandle handle, {
+    required bool includeUsage,
+  }) async {
+    final sse = await _openStream(request, onDisconnect: handle.cancel);
     final writer = _CompletionStreamWriter(
       sse, tracked: _tracked[request], id: _responseId(request, 'chatcmpl'), model: modelId, chat: true, stops: stop,
+      handle: handle, includeUsage: includeUsage,
     );
     try {
       final result = await mesh.generateRemoteTo(
@@ -840,6 +859,7 @@ class OpenAiServerService {
         conversationHistory: parsed.history,
         maxTokens: maxTokens,
         onToken: writer.token,
+        handle: handle,
       );
       writer.finish(result, errorType: 'mesh_error');
     } catch (e) {
@@ -867,7 +887,7 @@ class OpenAiServerService {
           status: HttpStatus.serviceUnavailable);
       return;
     }
-    if (_busy != null || system.isGenerating.value) {
+    if (_busy != null || _local > 0 || system.isGenerating.value) {
       await _json(request, {'error': 'Model is busy'}, status: 429);
       return;
     }
@@ -897,22 +917,29 @@ class OpenAiServerService {
           messageCount: (body['messages'] as List).length,
           maxTokens: maxTokens,
           stop: stop);
+      final handle = GenerationHandle();
       if (body['stream'] == true) {
-        await _streamSystemChatResponse(request, system, parsed, maxTokens, stop);
+        await _streamSystemChatResponse(
+            request, system, parsed, maxTokens, stop, handle,
+            includeUsage: _wantsUsage(body));
       } else {
+        await _hold(request, handle.cancel);
         final text = await system.generate(
           prompt: parsed.prompt,
           systemPrompt: parsed.systemPrompt,
           conversationHistory: parsed.history,
           maxTokens: maxTokens,
           onToken: _trackOutput(request),
+          handle: handle,
         );
+        if (handle.isCancelled) return;
         if (text.startsWith('ERROR:')) {
           await _json(request, {'error': text.substring(6).trim()},
               status: HttpStatus.serviceUnavailable);
           return;
         }
-        await _json(request, _chatResponse(request, _systemModelId, _applyStop(text, stop)));
+        await _json(request, _chatResponse(
+            request, _systemModelId, _applyStop(text, stop), handle));
       }
     } finally {
       _release(lease);
@@ -926,11 +953,13 @@ class OpenAiServerService {
     _ParsedChatRequest parsed,
     int? maxTokens,
     List<String> stop,
-  ) async {
-    final handle = GenerationHandle();
+    GenerationHandle handle, {
+    required bool includeUsage,
+  }) async {
     final sse = await _openStream(request, onDisconnect: handle.cancel);
     final writer = _CompletionStreamWriter(
       sse, tracked: _tracked[request], id: _responseId(request, 'chatcmpl'), model: _systemModelId, chat: true, stops: stop,
+      handle: handle, includeUsage: includeUsage,
     );
     try {
       final result = await system.generate(
@@ -950,20 +979,21 @@ class OpenAiServerService {
     }
   }
 
-  /// Claims the local model synchronously. A lease is released only by the
-  /// request that acquired it, even if the HTTP server is stopped/restarted.
-  Future<Object?> _acquire(HttpRequest request, InferenceService inference) async {
+  /// Reserves a place for the local model. True must be paired with exactly
+  /// one `_local--`, also when the HTTP server was stopped meanwhile.
+  Future<bool> _acquire(HttpRequest request, InferenceService inference) async {
     final modelError = _localModelError(inference);
     if (modelError != null) {
       await _json(request, {'error': modelError},
           status: HttpStatus.badRequest);
-      return null;
+      return false;
     }
-    if (_busy != null || inference.isGenerating.value) {
+    if (_busy != null || _local >= maxLocalRequests) {
       await _json(request, {'error': 'Model is busy'}, status: 429);
-      return null;
+      return false;
     }
-    return _busy = Object();
+    _local++;
+    return true;
   }
 
   void _release(Object lease) {
@@ -1018,6 +1048,11 @@ class OpenAiServerService {
     return const [];
   }
 
+  bool _wantsUsage(Map<String, dynamic> body) {
+    final options = body['stream_options'];
+    return options is Map && options['include_usage'] == true;
+  }
+
   int? _maxTokens(Map<String, dynamic> body) {
     final raw = body['max_completion_tokens'] ?? body['max_tokens'];
     if (raw == null) return null;
@@ -1040,10 +1075,10 @@ class OpenAiServerService {
 
   Future<void> _handleCompletions(HttpRequest request) async {
     final inference = Get.find<InferenceService>();
-    final lease = await _acquire(request, inference);
-    if (lease == null) return;
+    // Read first: a stalled upload must not hold a place at the model.
+    final body = await _readJson(request);
+    if (!await _acquire(request, inference)) return;
     try {
-      final body = await _readJson(request);
       final requestedModel = _requestedModel(body);
       // Mesh models are chat models; the completions endpoint only serves
       // the local model, so never let such an id look routable here.
@@ -1066,18 +1101,21 @@ class OpenAiServerService {
 
       final maxTokens = _maxTokens(body);
       final stop = _stop(body);
+      final handle = GenerationHandle();
       _trackSubmitted(request,
           engine: _localEngine(inference),
           model: inference.loadedModelName.value,
           prompt: prompt,
           maxTokens: maxTokens,
           stop: stop,
-          inference: inference);
+          handle: handle);
       if (body['stream'] == true) {
         await _streamCompletionResponse(
-            request, inference, prompt, maxTokens, stop);
+            request, inference, prompt, maxTokens, stop, handle,
+            includeUsage: _wantsUsage(body));
       } else {
         final stopsBefore = inference.stopCount;
+        await _hold(request, handle.cancel);
         final text = await inference.generate(
           prompt: prompt,
           systemPrompt: _defaultSystemPrompt(inference.loadedModelName.value),
@@ -1085,7 +1123,9 @@ class OpenAiServerService {
           maxTokens: maxTokens,
           stopSequences: stop,
           onToken: _trackOutput(request),
+          handle: handle,
         );
+        if (handle.isCancelled) return; // the client is gone
         if (inference.stopCount != stopsBefore) {
           await _interrupted(request);
           return;
@@ -1097,12 +1137,17 @@ class OpenAiServerService {
           'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
           'model': inference.loadedModelName.value,
           'choices': [
-            {'index': 0, 'text': text, 'finish_reason': 'stop'}
+            {
+              'index': 0,
+              'text': ThinkFilter.split(text).answer,
+              'finish_reason': handle.truncated ? 'length' : 'stop',
+            }
           ],
+          if (_usageOf(handle) case final usage?) 'usage': usage,
         });
       }
     } finally {
-      _release(lease);
+      _local--;
     }
   }
 
@@ -1296,13 +1341,14 @@ class OpenAiServerService {
     _ParsedChatRequest parsed,
     int? maxTokens,
     List<String> stop,
-  ) async {
-    // Only this answer: the app may be chatting with the model as well.
-    final handle = GenerationHandle();
+    GenerationHandle handle, {
+    required bool includeUsage,
+  }) async {
     final sse = await _openStream(request, onDisconnect: handle.cancel);
     final model = inference.loadedModelName.value;
     final writer = _CompletionStreamWriter(
       sse, tracked: _tracked[request], id: _responseId(request, 'chatcmpl'), model: model, chat: true,
+      handle: handle, includeUsage: includeUsage,
     );
     try {
       final stopsBefore = inference.stopCount;
@@ -1337,13 +1383,14 @@ class OpenAiServerService {
     String prompt,
     int? maxTokens,
     List<String> stop,
-  ) async {
-    // Only this answer: the app may be chatting with the model as well.
-    final handle = GenerationHandle();
+    GenerationHandle handle, {
+    required bool includeUsage,
+  }) async {
     final sse = await _openStream(request, onDisconnect: handle.cancel);
     final model = inference.loadedModelName.value;
     final writer = _CompletionStreamWriter(
       sse, tracked: _tracked[request], id: _responseId(request, 'cmpl'), model: model, chat: false,
+      handle: handle, includeUsage: includeUsage,
     );
     try {
       final stopsBefore = inference.stopCount;
@@ -1375,11 +1422,13 @@ class OpenAiServerService {
   }) async {
     final response = request.response;
     _addCorsHeaders(response);
+    final epoch = _listenerEpoch;
     final stream = await _SseStream.open(response, onDisconnect: () {
       _tracked[request]?.cancel('Client disconnected');
       onDisconnect();
     });
     _activeStreams.add(stream);
+    if (epoch != _listenerEpoch) stream.abort(); // stopped meanwhile
     return stream;
   }
 
@@ -1389,8 +1438,11 @@ class OpenAiServerService {
   }
 
   Map<String, dynamic> _chatResponse(
-      HttpRequest request, String model, String text,
-      [List<JsonObject> calls = const []]) {
+      HttpRequest request, String model, String text, GenerationHandle handle,
+      {List<JsonObject> calls = const [], String? thought}) {
+    if (thought == null) {
+      (:thought, answer: text) = ThinkFilter.split(text);
+    }
     return {
       'id': _responseId(request, 'chatcmpl'),
       'object': 'chat.completion',
@@ -1402,11 +1454,13 @@ class OpenAiServerService {
           'message': {
             'role': 'assistant',
             'content': calls.isNotEmpty && text.isEmpty ? null : text,
+            if (thought.trim().isNotEmpty) 'reasoning_content': thought,
             if (calls.isNotEmpty) 'tool_calls': calls,
           },
-          'finish_reason': calls.isEmpty ? 'stop' : 'tool_calls',
+          'finish_reason': _finishReason(handle, calls),
         }
       ],
+      if (_usageOf(handle) case final usage?) 'usage': usage,
     };
   }
 
@@ -1465,11 +1519,13 @@ class OpenAiServerService {
 
   /// Calls [onHangup] once if the client leaves before [_json] answers it.
   Future<void> _hold(HttpRequest request, void Function() onHangup) async {
+    final epoch = _listenerEpoch;
     final socket = await request.response.detachSocket(writeHeaders: false);
-    _held[request] = _SseStream._(socket, () {
+    final held = _held[request] = _SseStream._(socket, () {
       _tracked[request]?.cancel('Client disconnected');
       onHangup();
     });
+    if (epoch != _listenerEpoch) held.abort(); // stopped meanwhile
   }
 
   Future<void> _json(
@@ -1584,8 +1640,16 @@ class _SseStream {
     response.headers.chunkedTransferEncoding = false;
     response.headers.set(HttpHeaders.connectionHeader, 'close');
     final socket = await response.detachSocket(writeHeaders: true);
-    return _SseStream._(socket, onDisconnect);
+    final stream = _SseStream._(socket, onDisconnect);
+    // Clients give up on a silent connection, but a queued request or a long
+    // tool turn has nothing to say for minutes. Comments are ignored by them.
+    stream._keepAlive = Timer.periodic(
+        keepAliveInterval, (_) => stream.raw(': keep-alive\n\n'));
+    return stream;
   }
+
+  static const keepAliveInterval = Duration(seconds: 15);
+  Timer? _keepAlive;
 
   final Socket _socket;
   final void Function() _onDisconnect;
@@ -1615,6 +1679,7 @@ class _SseStream {
   void _disconnect() {
     if (_disconnected) return;
     _disconnected = true;
+    _keepAlive?.cancel();
     if (!_closed) _onDisconnect();
   }
 
@@ -1627,8 +1692,10 @@ class _SseStream {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _keepAlive?.cancel();
     try {
-      await _socket.close().timeout(const Duration(seconds: 2));
+      // Enough for a slow reader to collect the rest of its answer.
+      await _socket.close().timeout(const Duration(seconds: 30));
     } catch (_) {
       _socket.destroy();
     }
@@ -1693,6 +1760,25 @@ class _ApiRequestError implements Exception {
   const _ApiRequestError(this.status, this.message);
 }
 
+/// Exact token counts, or null for engines that don't report them.
+JsonObject? _usageOf(GenerationHandle handle) {
+  final prompt = handle.promptTokens;
+  final completion = handle.completionTokens;
+  if (prompt == null || completion == null) return null;
+  return {
+    'prompt_tokens': prompt,
+    'completion_tokens': completion,
+    'total_tokens': prompt + completion,
+  };
+}
+
+String _finishReason(GenerationHandle handle, List<JsonObject> calls) =>
+    calls.isNotEmpty
+        ? 'tool_calls'
+        : handle.truncated
+            ? 'length'
+            : 'stop';
+
 /// The response shape is shared by all three backends, so OpenAI clients get
 /// role, content and a terminal finish_reason event (then [DONE]) regardless
 /// of whether the answer was produced by a local, system or mesh model.
@@ -1702,6 +1788,8 @@ class _CompletionStreamWriter {
     required this.id,
     required this.model,
     required this.chat,
+    required this.handle,
+    required this.includeUsage,
     List<String> stops = const [],
     ServerRequest? tracked,
   })  : _tracked = tracked,
@@ -1713,12 +1801,17 @@ class _CompletionStreamWriter {
   final String id;
   final String model;
   final bool chat;
+  final GenerationHandle handle;
+
+  /// The client asked for a last chunk with the token counts.
+  final bool includeUsage;
+  final _think = ThinkFilter();
   final StopSequenceFilter _filter;
   final _received = StringBuffer();
   final int _created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
   bool _roleSent = false;
 
-  void _chunk({List<JsonObject>? calls, String? content, bool role = false, String? reason}) {
+  void _chunk({List<JsonObject>? calls, String? content, String? thought, bool role = false, String? reason}) {
     _sse.event({
       'id': id,
       'object': chat ? 'chat.completion.chunk' : 'text_completion',
@@ -1731,6 +1824,7 @@ class _CompletionStreamWriter {
             'delta': {
               if (role) 'role': 'assistant',
               if (calls != null) 'tool_calls': calls,
+              if (thought != null) 'reasoning_content': thought,
               if (content != null) 'content': content,
             }
           else
@@ -1758,22 +1852,34 @@ class _CompletionStreamWriter {
   void _token(String text, {required bool generated}) {
     if (text.isEmpty || _filter.stopped) return;
     _received.write(text);
-    final visible = _filter.add(text);
-    _tracked?.output(visible, generated: generated);
-    _content(visible);
+    _emit(_filter.add(text), generated: generated);
   }
 
-  void finishTurn(String text, List<JsonObject> calls) {
+  void _emit(String text, {required bool generated, bool end = false}) {
+    final part = _think.add(text, end: end);
+    if (generated || part.answer.isNotEmpty) {
+      _tracked?.output(part.answer, generated: generated);
+    }
+    _thought(part.thought);
+    _content(part.answer);
+  }
+
+  void _thought(String text) {
+    if (!chat || text.isEmpty) return;
+    _role();
+    _chunk(thought: text);
+  }
+
+  void finishTurn(String text, List<JsonObject> calls, String thought) {
     if (text.isNotEmpty) _tracked?.output(text, generated: false);
+    if (thought.trim().isNotEmpty) _thought(thought);
     _content(text);
     if (calls.isNotEmpty) {
       _chunk(calls: [
         for (var i = 0; i < calls.length; i++) {'index': i, ...calls[i]},
       ]);
     }
-    _chunk(reason: calls.isEmpty ? 'stop' : 'tool_calls');
-    _sse.raw('data: [DONE]\n\n');
-    _tracked?.complete(status: HttpStatus.ok);
+    _done(calls);
   }
 
   void finish(String result, {String errorType = 'model_error'}) {
@@ -1785,11 +1891,24 @@ class _CompletionStreamWriter {
     if (!_filter.stopped && result.startsWith(streamed)) {
       _token(result.substring(streamed.length), generated: false);
     }
-    final rest = _filter.flush();
-    if (rest.isNotEmpty) _tracked?.output(rest, generated: false);
-    _content(rest);
+    _emit(_filter.flush(), generated: false, end: true);
     _role();
-    _chunk(reason: 'stop');
+    _done(const []);
+  }
+
+  void _done(List<JsonObject> calls) {
+    _chunk(reason: _finishReason(handle, calls));
+    final usage = includeUsage ? _usageOf(handle) : null;
+    if (usage != null) {
+      _sse.event({
+        'id': id,
+        'object': chat ? 'chat.completion.chunk' : 'text_completion',
+        'created': _created,
+        'model': model,
+        'choices': const [],
+        'usage': usage,
+      });
+    }
     _sse.raw('data: [DONE]\n\n');
     _tracked?.complete(status: HttpStatus.ok);
   }

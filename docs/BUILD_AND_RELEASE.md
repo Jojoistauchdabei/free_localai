@@ -112,8 +112,8 @@ python3 tool/check_store.py --android --production
 The check reads the merged Android release manifest, checks ELF segment
 alignment and rejects the Android debug certificate in production mode.
 Verify the upload certificate fingerprint in Play Console. Check the actual
-per-device download size, foreground service declarations (dataSync and
-specialUse), Data safety answers, ratings, model licenses and AI content
+per-device download size, foreground service declarations
+(specialUse), Data safety answers, ratings, model licenses and AI content
 safeguards. Confirm report delivery with a synthetic report before submission.
 
 On macOS, build the native iOS dependencies as in the release workflow.

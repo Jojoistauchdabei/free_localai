@@ -55,9 +55,18 @@ class TonalButton extends StatelessWidget {
         child: SizedBox(
           height: 48,
           child: Center(
-            child: Text(label,
-                style: GoogleFonts.inter(
-                    fontSize: 15, fontWeight: FontWeight.w600, color: color)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(label,
+                    maxLines: 1,
+                    style: GoogleFonts.inter(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: color)),
+              ),
+            ),
           ),
         ),
       ),

@@ -42,15 +42,15 @@ class LlamaCppEngine extends RuntimeEngine {
   Future<RuntimeAvailability> checkAvailability() async {
     if (!_inference.supportsLocalInference) {
       return RuntimeAvailability.unavailable(
-          'Lokale Inferenz ist auf dieser Plattform nicht verfügbar.');
+          'Local inference is not available on this platform.');
     }
     final modelPath = await firstGgufPath();
     if (modelPath == null) {
       return const RuntimeAvailability.unavailable(
-          'Kein GGUF-Modell heruntergeladen.');
+          'No GGUF model downloaded.');
     }
     if (!await File(modelPath).exists()) {
-      return RuntimeAvailability.unavailable('Modelldatei nicht gefunden: $modelPath');
+      return RuntimeAvailability.unavailable('Model file not found: $modelPath');
     }
     return const RuntimeAvailability.available();
   }
@@ -59,7 +59,7 @@ class LlamaCppEngine extends RuntimeEngine {
     try {
       return await checkAvailability();
     } catch (e) {
-      return RuntimeAvailability.unavailable('Check fehlgeschlagen: $e');
+      return RuntimeAvailability.unavailable('Check failed: $e');
     }
   }
 
@@ -69,11 +69,11 @@ class LlamaCppEngine extends RuntimeEngine {
     final availability = await _safeCheckAvailability();
     if (!availability.available) {
       return BenchmarkResult(
-          success: false, error: availability.reason ?? 'nicht verfügbar');
+          success: false, error: availability.reason ?? 'not available');
     }
     final modelPath = await firstGgufPath();
     if (modelPath == null) {
-      return BenchmarkResult(success: false, error: 'Kein GGUF-Modell zum Benchmark.');
+      return BenchmarkResult(success: false, error: 'No GGUF model for the benchmark.');
     }
     if (!_inference.isModelLoaded.value) {
       try {
@@ -81,10 +81,10 @@ class LlamaCppEngine extends RuntimeEngine {
             modelName: modelPath.split('/').last);
       } catch (e) {
         return BenchmarkResult(
-            success: false, error: 'Modell konnte nicht geladen werden: $e');
+            success: false, error: 'Could not load the model: $e');
       }
       if (!_inference.isModelLoaded.value) {
-        return BenchmarkResult(success: false, error: 'Modell ist nicht geladen.');
+        return BenchmarkResult(success: false, error: 'The model is not loaded.');
       }
       final result = await _benchmarkLoadedModel(prompt, maxTokens);
       await _inference.unloadModel();

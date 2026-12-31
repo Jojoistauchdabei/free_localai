@@ -48,6 +48,11 @@ class MultiSourceException implements Exception {
   String toString() => 'MultiSourceException: $message';
 }
 
+/// Thrown when `isCancelled` stopped the transfer.
+class MultiSourceCancelled extends MultiSourceException {
+  const MultiSourceCancelled() : super('cancelled');
+}
+
 class MultiSourceDownloader {
   /// Retries per chunk before giving up.
   final int maxAttemptsPerChunk;
@@ -64,6 +69,7 @@ class MultiSourceDownloader {
     int chunkSize = kDefaultChunkSize,
     Set<int> skipChunks = const {},
     void Function(DownloadProgress)? onProgress,
+    bool Function()? isCancelled,
   }) async {
     if (sources.isEmpty) throw const MultiSourceException('no sources');
     final effChunk = chunkSize > 0 ? chunkSize : kDefaultChunkSize;
@@ -107,13 +113,21 @@ class MultiSourceDownloader {
 
     // Serialize writes (chunks are disjoint but RandomAccessFile isn't
     // concurrent-safe). Reads happen in parallel; writes are queued.
+    // Each chunk waits for its own write, so memory stays bounded when the
+    // network is faster than the disk.
+    Object? error;
     Future<void> writeChain = Future.value();
-    void enqueueWrite(int offset, Uint8List data) {
-      writeChain = writeChain.then((_) async {
-        await out.setPosition(offset);
-        await out.writeFrom(data);
-      });
-    }
+    Future<void> enqueueWrite(int offset, Uint8List data) =>
+        writeChain = writeChain.then((_) async {
+          if (error != null) return;
+          try {
+            await out.setPosition(offset);
+            await out.writeFrom(data);
+          } catch (e) {
+            // A full or failing disk won't get better with another source.
+            error ??= e;
+          }
+        });
 
     final inFlight = <String, int>{for (final s in sources) s.id: 0};
     final cap = <String, int>{
@@ -136,7 +150,6 @@ class MultiSourceDownloader {
     final sw = Stopwatch()..start();
 
     var active = 0;
-    Object? error;
     final done = Completer<void>();
 
     void report() {
@@ -180,7 +193,10 @@ class MultiSourceDownloader {
     void tick() {
       if (error != null) return;
       while (queue.isNotEmpty) {
-        final src = pickSource(lastFailedSource[queue.first]);
+        // With nothing running there is no callback to wait for, so the
+        // source that just failed has to be tried again.
+        final src = pickSource(lastFailedSource[queue.first]) ??
+            (active == 0 ? pickSource(null) : null);
         if (src == null) break; // no free capacity; wait for a callback
         final idx = queue.removeAt(0);
         final chunk = chunks[idx];
@@ -192,20 +208,27 @@ class MultiSourceDownloader {
             if (data.length != chunk.length) {
               throw StateError('short read ${data.length}!=${chunk.length}');
             }
-            enqueueWrite(chunk.offset, data);
+            if (isCancelled?.call() ?? false) {
+              error ??= const MultiSourceCancelled();
+            }
+            await enqueueWrite(chunk.offset, data);
             inFlight[src.id] = inFlight[src.id]! - 1;
             active--;
-            chunksDone++;
-            bytesDone += chunk.length;
-            report();
+            if (error == null) {
+              chunksDone++;
+              bytesDone += chunk.length;
+              report();
+            }
           } catch (e) {
             inFlight[src.id] = inFlight[src.id]! - 1;
             active--;
             final n = (attempts[idx] ?? 0) + 1;
             attempts[idx] = n;
             lastFailedSource[idx] = src.id;
-            if (n >= maxAttemptsPerChunk) {
-              error = MultiSourceException('chunk $idx failed after $n attempts: $e');
+            if (isCancelled?.call() ?? false) {
+              error ??= const MultiSourceCancelled();
+            } else if (n >= maxAttemptsPerChunk) {
+              error ??= MultiSourceException('chunk $idx failed after $n attempts: $e');
             } else {
               queue.add(idx); // re-queue; prefer another source
             }
@@ -220,33 +243,29 @@ class MultiSourceDownloader {
     tick();
 
     try {
-      await done.future;
-      await writeChain; // flush queued writes
-    } finally {
-      await out.flush();
-      await out.close();
-    }
+      try {
+        await done.future;
+      } finally {
+        await writeChain;
+        await out.close();
+      }
 
-    if (error != null) {
+      // Verify whole-file SHA-256 (one extra read pass).
+      final actual = await sha256File(tmp);
+      if (expectedSha256 != null &&
+          actual.toLowerCase() != expectedSha256.toLowerCase()) {
+        throw MultiSourceException(
+            'whole-file sha256 mismatch: got $actual want $expectedSha256');
+      }
+      await _atomicMove(tmp, target);
+      return actual;
+    } catch (_) {
+      // Never leave a multi-GB leftover behind, above all on a full disk.
       try {
         await tmp.delete();
       } catch (_) {}
-      throw error!;
+      rethrow;
     }
-
-    // Verify whole-file SHA-256 (one extra read pass).
-    final actual = await sha256File(tmp);
-    if (expectedSha256 != null &&
-        actual.toLowerCase() != expectedSha256.toLowerCase()) {
-      try {
-        await tmp.delete();
-      } catch (_) {}
-      throw MultiSourceException(
-          'whole-file sha256 mismatch: got $actual want $expectedSha256');
-    }
-
-    await _atomicMove(tmp, target);
-    return actual;
   }
 
   Future<void> _atomicMove(File tmp, File target) async {

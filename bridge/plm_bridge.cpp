@@ -30,9 +30,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -42,8 +46,12 @@
 #include "llama.h"
 #include "chat.h"
 #include "common.h"
+#include "fit.h"
+#include "sampling.h"
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 
 #define PLM_BRIDGE_VERSION 3
 
@@ -52,7 +60,29 @@
 static llama_model *g_model = nullptr;
 static llama_context *g_ctx = nullptr;
 static common_chat_templates_ptr g_tmpls;
+
+// Image projector (mmproj) of the loaded model, or null.
+static mtmd_context *g_mtmd = nullptr;
+static std::string g_media_marker;
+static std::atomic<bool> g_vision_loaded{false};
+static std::string g_vision_error; // guarded by g_load_error_mutex
+static std::string g_next_mmproj;  // guarded by g_load_error_mutex
 static std::string g_template_source;
+
+// Copies for the polling getters: plm_free() may run on another thread, so
+// they must not touch g_ctx.
+static std::atomic<int> g_loaded_ctx{0}; // context size, 0 = no model
+static std::atomic<int> g_loaded_slots{0};
+static std::atomic<bool> g_loaded_on_gpu{false};
+static std::atomic<int> g_perf_prompt_tokens{0};
+static std::atomic<int> g_perf_decode_tokens{0};
+static std::atomic<double> g_perf_prompt_ms{0.0};
+static std::atomic<double> g_perf_decode_ms{0.0};
+
+// The graphics driver failed (device lost). The loaded model is unusable and
+// even freeing it would throw, so its memory is given up.
+static std::atomic<bool> g_ctx_lost{false};
+static std::atomic<bool> g_device_lost{false}; // until the app restarts
 
 static std::atomic<bool> g_stop{false};
 static std::mutex g_engine_mutex; // serializes load / start / free
@@ -93,6 +123,16 @@ static void (*g_progress_cb)(float) = nullptr;
 
 enum GenState { GEN_IDLE = 0, GEN_RUNNING = 1, GEN_DONE = 2, GEN_FAILED = 3 };
 
+// One image inside GenJob::tokens. It takes n_tokens cells of the context but
+// only n_pos positions.
+struct GenMedia {
+    size_t start = 0;
+    size_t n_tokens = 0;
+    llama_pos n_pos = 0;
+    mtmd::input_chunk_ptr chunk;
+    std::vector<float> embd; // encoded, until it is in the context
+};
+
 struct GenJob {
     int id = 0;
 
@@ -100,18 +140,28 @@ struct GenJob {
     std::vector<common_chat_msg> messages;
     std::string tools_json;  // OpenAI tools array; empty = no tools offered
     std::string tool_choice; // "auto" | "none" | "required"; empty = auto
+    std::string json_schema; // the answer must match it; empty = free text
+    std::vector<std::string> images; // image files, one per media marker
+    bool thinking = true;
     int seed = -1;           // -1 = llama.cpp default
     double temperature = 0.7, top_p = 0.9, min_p = 0.05, repeat_penalty = 1.1;
     int top_k = 40, repeat_last_n = 64, max_tokens = 512;
 
     // Scheduler thread only.
-    std::vector<llama_token> tokens; // prompt + generated so far
+    // Prompt + generated so far. Images are runs of negative values derived
+    // from their content, so prefix reuse compares them like text.
+    std::vector<llama_token> tokens;
+    std::vector<GenMedia> media;
     size_t n_past = 0;               // tokens already in the KV cache
     size_t n_added = 0;              // tokens in the current batch
     int logits_at = -1;              // batch index to sample from, or -1
     int produced = 0;
     int slot = -1;
     llama_sampler *smpl = nullptr;
+    // Used instead of smpl when tools are offered: keeps calls well-formed.
+    common_sampler *tool_smpl = nullptr;
+    bool prepared = false;
+    bool opens_thought = false; // the prompt already ends with "<think>"
     // Set when tools are offered: separates tool-call syntax from the text,
     // so only parsed message content is streamed.
     std::unique_ptr<common_chat_session> session;
@@ -122,6 +172,7 @@ struct GenJob {
     std::atomic<bool> waiting{true};
     std::atomic<int> state{GEN_RUNNING};
     std::atomic<int> n_tokens{0};
+    std::atomic<int> n_prompt{-1}; // -1 until the prompt is tokenized
     std::atomic<int> progress{0}; // decoded tokens, so callers can see life
 
     std::mutex out_mutex;
@@ -131,6 +182,7 @@ struct GenJob {
 
     ~GenJob() {
         if (smpl) llama_sampler_free(smpl);
+        if (tool_smpl) common_sampler_free(tool_smpl);
     }
 };
 using GenJobPtr = std::shared_ptr<GenJob>;
@@ -145,11 +197,11 @@ struct GenSlot {
 
 static std::atomic<int> g_parallel{4}; // slots requested for the next load
 
-static std::mutex g_jobs_mutex; // guards the four values below
+static std::mutex g_jobs_mutex; // guards the values below
 static std::condition_variable g_jobs_cv;
 static std::map<int, GenJobPtr> g_jobs;
 static std::deque<GenJobPtr> g_job_queue;
-static bool g_scheduler_exit = false;
+static std::atomic<bool> g_scheduler_exit{false}; // also read while decoding
 
 static std::atomic<int> g_next_job_id{1};
 static std::thread g_scheduler;            // guarded by g_engine_mutex
@@ -174,6 +226,7 @@ struct PlmLoadConfig {
     int type_v = 0;
     int use_mmap = -1;   // -1 auto, 0 no, 1 yes
     int use_mlock = 0;
+    std::string mmproj;
 };
 
 // When set, llama.cpp logs below warnings are dropped.
@@ -229,13 +282,13 @@ static GpuMemoryBenchmark benchmark_gpu(ggml_backend_dev_t device) {
     GpuMemoryBenchmark result{0.0, 0.0, false};
     auto backend = ggml_backend_dev_init(device, nullptr);
     auto buft = ggml_backend_dev_buffer_type(device);
-    if (!backend || !buft) return result;
-    // Try the usual big test allocations first and fall back to smaller ones —
-    // mirrors memtest_vulkan's retry-with-smaller-memory strategy.
+    if (!backend || !buft) {
+        if (backend) ggml_backend_free(backend);
+        return result;
+    }
+    // Small on purpose: the caller waits for this test and the card may be in
+    // use. Falls back to a smaller buffer on a full card.
     const size_t candidates[] = {
-        2ull * 1024 * 1024 * 1024, // 2 GiB
-        1024ull * 1024 * 1024,     // 1 GiB
-        512ull * 1024 * 1024,      // 512 MiB
         256ull * 1024 * 1024,      // 256 MiB
         64ull * 1024 * 1024,       // 64 MiB
     };
@@ -274,36 +327,53 @@ static GpuMemoryBenchmark benchmark_gpu(ggml_backend_dev_t device) {
     }
     // Deterministic pseudo-random pattern: all-zero buffers would prove nothing
     // about stuck bits or aliasing, and a flat fill would not catch them either.
-    std::vector<uint8_t> pattern(bytes, 0);
-    std::vector<uint8_t> readback(bytes, 0);
-    auto fill_pattern = [&]() {
-        uint32_t state = 0x12345678u;
-        for (size_t i = 0; i < bytes; ++i) {
-            state = state * 1664525u + 1013904223u;
-            pattern[i] = (uint8_t)(state >> 24);
-        }
-    };
+    // Moved in chunks: the backend keeps a host buffer as large as the largest
+    // transfer until the app ends.
+    constexpr size_t chunk = 8ull * 1024 * 1024;
+    std::vector<uint8_t> pattern(chunk);
+    std::vector<uint8_t> readback(chunk);
+    uint32_t state = 0x12345678u;
+    for (auto &byte : pattern) {
+        state = state * 1664525u + 1013904223u;
+        byte = (uint8_t)(state >> 24);
+    }
     constexpr int rounds = 3;
     double write_seconds = 0.0;
     double check_seconds = 0.0;
     int mismatches = 0;
-    for (int i = 0; i < rounds; ++i) {
-        fill_pattern();
-        const auto write_start = std::chrono::steady_clock::now();
-        ggml_backend_tensor_set(tensor, pattern.data(), 0, bytes);
-        ggml_backend_synchronize(backend);
-        const auto write_end = std::chrono::steady_clock::now();
-        write_seconds += std::chrono::duration<double>(write_end - write_start)
-                            .count();
-        const auto check_start = std::chrono::steady_clock::now();
-        ggml_backend_tensor_get(tensor, readback.data(), 0, bytes);
-        ggml_backend_synchronize(backend);
-        const auto check_end = std::chrono::steady_clock::now();
-        check_seconds += std::chrono::duration<double>(check_end - check_start)
-                             .count();
-        if (std::memcmp(pattern.data(), readback.data(), bytes) != 0) {
-            mismatches++;
+    auto seconds_since = [](std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - start).count();
+    };
+    // A stamp per chunk and round makes every chunk differ, so aliased or
+    // stale memory is noticed.
+    auto stamp = [&](int round, size_t offset) {
+        const uint64_t value = ((uint64_t)round << 32) | (offset / chunk + 1);
+        std::memcpy(pattern.data(), &value, sizeof(value));
+    };
+    try {
+        for (int i = 0; i < rounds; ++i) {
+            for (size_t at = 0; at < bytes; at += chunk) {
+                stamp(i, at);
+                const auto start = std::chrono::steady_clock::now();
+                ggml_backend_tensor_set(tensor, pattern.data(), at, chunk);
+                ggml_backend_synchronize(backend);
+                write_seconds += seconds_since(start);
+            }
+            for (size_t at = 0; at < bytes; at += chunk) {
+                stamp(i, at);
+                const auto start = std::chrono::steady_clock::now();
+                ggml_backend_tensor_get(tensor, readback.data(), at, chunk);
+                ggml_backend_synchronize(backend);
+                check_seconds += seconds_since(start);
+                if (std::memcmp(pattern.data(), readback.data(), chunk) != 0) {
+                    mismatches++;
+                }
+            }
         }
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[plm_bridge] GPU test failed: %s\n", e.what());
+        mismatches++;
     }
     ggml_free(ctx);
     ggml_backend_buffer_free(buffer);
@@ -312,16 +382,20 @@ static GpuMemoryBenchmark benchmark_gpu(ggml_backend_dev_t device) {
         // Readback verification failed — the memory under test is broken.
         return GpuMemoryBenchmark{0.0, 0.0, false};
     }
-    result.write_bps = write_seconds > 0.0 ? (double)bytes / write_seconds / 1e9
+    result.write_bps = write_seconds > 0.0 ? (double)bytes * rounds / write_seconds / 1e9
                                          : 0.0;
-    result.check_bps = check_seconds > 0.0 ? (double)bytes / check_seconds / 1e9
+    result.check_bps = check_seconds > 0.0 ? (double)bytes * rounds / check_seconds / 1e9
                                           : 0.0;
     result.ok = true;
     return result;
 }
 
 static void refresh_gpu_info(bool benchmark) {
-    std::lock_guard<std::mutex> lock(g_gpu_info_mutex);
+    // The test takes seconds, so other callers must not wait for it.
+    static std::mutex benchmark_mutex;
+    std::unique_lock<std::mutex> benchmark_lock(benchmark_mutex, std::defer_lock);
+    if (benchmark) benchmark_lock.lock();
+    std::unique_lock<std::mutex> lock(g_gpu_info_mutex);
     const auto devices = gpu_devices();
     if (g_gpu_names.empty()) {
         for (auto device : devices) {
@@ -347,7 +421,9 @@ static void refresh_gpu_info(bool benchmark) {
     // It is measured on the next benchmark after it is selected again.
     for (size_t i = 0; i < devices.size() && i < g_gpu_names.size(); ++i) {
         if (g_gpu_benchmarked[i] || !gpu_selected((int)i)) continue;
+        lock.unlock();
         const auto bench = benchmark_gpu(devices[i]);
+        lock.lock();
         g_gpu_speed[i] = bench.ok ? bench.write_bps : 0.0;
         g_gpu_check_speed[i] = bench.ok ? bench.check_bps : 0.0;
         g_gpu_errors[i] = bench.ok ? 0 : 1;
@@ -362,6 +438,112 @@ static bool load_progress_cb(float progress, void * /*user*/) {
     g_load_progress = normalized;
     if (g_progress_cb) g_progress_cb(normalized);
     return !g_stop; // returning true continues the load
+}
+
+static size_t free_memory(ggml_backend_dev_t device) {
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(device, &free, &total);
+    return free;
+}
+
+// No speed is known here; own memory, then its size, is the best guess.
+static ggml_backend_dev_t best_gpu(const std::vector<ggml_backend_dev_t> &gpus) {
+    if (gpus.empty()) return nullptr;
+    auto rank = [](ggml_backend_dev_t device) {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(device, &free, &total);
+        return std::make_pair(
+            ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU, total);
+    };
+    return *std::max_element(gpus.begin(), gpus.end(), [&](auto a, auto b) {
+        return rank(a) < rank(b);
+    });
+}
+
+// Room for the desktop, which shares the card.
+static constexpr size_t kGpuMargin = 512ULL * 1024 * 1024;
+
+// With several cards selected: true when [best] holds the whole model alone.
+// Cards work on their layers one after the other, so a split over a slower
+// card only pays off when the model does not fit the best one.
+static bool fits_alone(const std::string &model_path,
+                       const llama_model_params &base,
+                       const llama_context_params &cparams,
+                       ggml_backend_dev_t best, size_t reserve) {
+    ggml_backend_dev_t only[] = {best, nullptr};
+    auto params = base;
+    auto context = cparams;
+    params.devices = only;
+    params.tensor_split = nullptr;
+    params.split_mode = LLAMA_SPLIT_MODE_NONE;
+    const int all_layers = llama_model_default_params().n_gpu_layers;
+    params.n_gpu_layers = all_layers;
+    std::vector<llama_model_tensor_buft_override> overrides(
+        llama_max_tensor_buft_overrides(), {nullptr, nullptr});
+    std::vector<float> split(llama_max_devices(), 0.0f);
+    std::vector<size_t> margins(llama_max_devices(), kGpuMargin + reserve);
+    const auto status = common_fit_params(
+        {model_path}, &params, &context, split.data(), overrides.data(),
+        margins.data(), context.n_ctx, nullptr, GGML_LOG_LEVEL_ERROR);
+    // Untouched parameters mean that everything fits.
+    return status == COMMON_PARAMS_FIT_STATUS_SUCCESS &&
+                   params.n_gpu_layers == all_layers &&
+                   !params.tensor_buft_overrides;
+}
+
+// Lets a stop interrupt the current prompt piece on the CPU. Only when nobody
+// waits for the batch any more: an aborted batch is lost for every chat in it.
+static std::vector<GenJob *> g_batch_jobs; // empty = not interruptible
+
+static bool abort_decode(void * /*user*/) {
+    if (g_batch_jobs.empty()) return false;
+    if (g_scheduler_exit) return true;
+    return std::all_of(g_batch_jobs.begin(), g_batch_jobs.end(),
+                       [](GenJob *job) { return job->stop.load(); });
+}
+
+static void set_vision_error(std::string message) {
+    std::lock_guard<std::mutex> lock(g_load_error_mutex);
+    g_vision_error = std::move(message);
+}
+
+// Without a working projector the model still answers text.
+static void load_vision(const PlmLoadConfig &cfg, const llama_model *model,
+                        const llama_context_params &cparams,
+                        ggml_backend_dev_t gpu, size_t gpu_bytes) {
+    // Random, so that no message text can pretend to be an image.
+    std::random_device random;
+    g_media_marker = "<__media_" + std::to_string(random()) +
+                     std::to_string(random()) + "__>";
+    auto params = mtmd_context_params_default();
+    params.media_marker = g_media_marker.c_str();
+    params.print_timings = false;
+    params.n_threads = cparams.n_threads;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    params.progress_callback = [](float, void *) { return !g_stop.load(); };
+    try {
+        if (gpu && gpu_bytes > 0 && free_memory(gpu) >= gpu_bytes) {
+            params.use_gpu = true;
+            params.device = gpu;
+            g_mtmd = mtmd_init_from_file(cfg.mmproj.c_str(), model, params);
+        }
+        if (!g_mtmd && !g_stop) {
+            params.use_gpu = false;
+            params.device = nullptr;
+            g_mtmd = mtmd_init_from_file(cfg.mmproj.c_str(), model, params);
+        }
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[plm_bridge] projector: %s\n", e.what());
+    }
+    if (!g_mtmd) {
+        set_vision_error("The image file (mmproj) could not be loaded or does "
+                         "not belong to this model.");
+    } else if (!mtmd_support_vision(g_mtmd)) {
+        mtmd_free(g_mtmd);
+        g_mtmd = nullptr;
+        set_vision_error("The mmproj file does not support images.");
+    }
+    g_vision_loaded = g_mtmd != nullptr;
 }
 
 static void background_load(std::string model_path,
@@ -491,21 +673,6 @@ static void background_load(std::string model_path,
     if (cache_experts) {
         params.tensor_buft_overrides = expert_overrides;
     }
-    llama_model *model = nullptr;
-    if (extra_shard_path.empty()) {
-        model = llama_model_load_from_file(model_path.c_str(), params);
-    } else {
-        params.load_mode = LLAMA_LOAD_MODE_MMAP;
-        params.lazy_mode = LLAMA_LAZY_MODE_ON;
-        const char *paths[] = {model_path.c_str(), extra_shard_path.c_str()};
-        model = llama_model_load_from_splits(paths, 2, params);
-    }
-    if (!model) {
-        set_load_error("Model load failed: could not read GGUF file");
-        g_load_state = 3;
-        return;
-    }
-
     auto cparams = llama_context_default_params();
     if (cache_experts) {
         cparams.moe_cache_size = 512ULL * 1024 * 1024;
@@ -541,26 +708,110 @@ static void background_load(std::string model_path,
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     }
     cparams.no_perf = false;
+    cparams.abort_callback = abort_decode;
     // Chats share one KV buffer instead of splitting it: a single chat can
     // still use the whole context, and no extra memory is needed.
     const int wanted = std::min(std::max(g_parallel.load(), 1), 16);
     cparams.n_seq_max = (uint32_t)wanted;
     cparams.kv_unified = true;
 
-    llama_context *ctx = llama_init_from_model(model, cparams);
-    if (!ctx && wanted > 1) {
+    // The image projector is slow on the CPU, so the model leaves room for it
+    // unless that would take too much of the card.
+    const auto best = best_gpu(local_gpus);
+    size_t vision_bytes = 0;
+    if (!cfg.mmproj.empty() && best) {
+        std::error_code ignored;
+        const auto size = std::filesystem::file_size(
+            std::filesystem::u8path(cfg.mmproj), ignored);
+        // Weights plus working memory for a large screenshot.
+        if (!ignored) vision_bytes = (size_t)size + 512ULL * 1024 * 1024;
+        if (vision_bytes > free_memory(best) / 3) vision_bytes = 0;
+    }
+
+    // A model that does not fit the free graphics memory would spill into
+    // shared memory, which is slow, or fail to load. Measure first and keep
+    // whole layers, or only the experts of MoE models, on the CPU instead.
+    std::vector<llama_model_tensor_buft_override> fit_overrides;
+    std::vector<float> fit_split;
+    if (n_gpu_layers == 0 && extra_shard_path.empty() && !local_gpus.empty() &&
+        cluster_devices.size() == local_gpus.size() + 1) {
+        if (local_gpus.size() > 1 &&
+            fits_alone(model_path, params, cparams, best, vision_bytes)) {
+            cluster_devices = {best, nullptr};
+            params.devices = cluster_devices.data();
+            params.split_mode = LLAMA_SPLIT_MODE_NONE;
+            params.tensor_split = nullptr;
+        }
+        const auto unfitted = params;
+        fit_overrides.resize(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
+        fit_split.assign(llama_max_devices(), 0.0f);
+        std::vector<size_t> margins(llama_max_devices(), kGpuMargin);
+        for (size_t i = 0; i + 1 < cluster_devices.size(); i++) {
+            if (cluster_devices[i] == best) margins[i] += vision_bytes;
+        }
+        params.n_gpu_layers = llama_model_default_params().n_gpu_layers;
+        params.tensor_split = nullptr;
+        auto status = COMMON_PARAMS_FIT_STATUS_ERROR;
+        try {
+            status = common_fit_params({model_path}, &params, &cparams,
+                                       fit_split.data(), fit_overrides.data(),
+                                       margins.data(), cparams.n_ctx, nullptr,
+                                       GGML_LOG_LEVEL_ERROR);
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[plm_bridge] fit failed: %s\n", e.what());
+        }
+        if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) params = unfitted;
+    }
+    const char *cancelled = "Model load cancelled";
+    if (g_stop) {
+        set_load_error(cancelled);
+        g_load_state = 3;
+        return;
+    }
+    llama_model *model = nullptr;
+    if (extra_shard_path.empty()) {
+        model = llama_model_load_from_file(model_path.c_str(), params);
+    } else {
+        params.load_mode = LLAMA_LOAD_MODE_MMAP;
+        params.lazy_mode = LLAMA_LAZY_MODE_ON;
+        const char *paths[] = {model_path.c_str(), extra_shard_path.c_str()};
+        model = llama_model_load_from_splits(paths, 2, params);
+    }
+    if (!model) {
+        set_load_error(g_stop ? cancelled
+                       : g_device_lost
+                           ? "The graphics driver failed. Restart the app."
+                           : "Model load failed: could not read GGUF file");
+        g_load_state = 3;
+        return;
+    }
+
+    llama_context *ctx =
+        g_stop ? nullptr : llama_init_from_model(model, cparams);
+    if (!ctx && wanted > 1 && !g_stop) {
         cparams.n_seq_max = 1;
         ctx = llama_init_from_model(model, cparams);
     }
     if (!ctx) {
         llama_model_free(model);
-        set_load_error("Context init failed: context too small or out of memory");
+        set_load_error(g_stop ? cancelled
+                              : "Context init failed: context too small or out of memory");
         g_load_state = 3;
         return;
     }
 
-    g_tmpls = common_chat_templates_init(model, "");
+    try {
+        g_tmpls = common_chat_templates_init(model, "");
+    } catch (const std::exception &) {
+        llama_free(ctx);
+        llama_model_free(model);
+        set_load_error("Model load failed: its chat template is not supported");
+        g_load_state = 3;
+        return;
+    }
     g_template_source = common_chat_templates_source(g_tmpls.get());
+
+    if (!cfg.mmproj.empty()) load_vision(cfg, model, cparams, best, vision_bytes);
 
     g_slots.clear();
     g_slots.resize(llama_n_seq_max(ctx));
@@ -568,6 +819,9 @@ static void background_load(std::string model_path,
     g_clear_idle = false;
     g_ctx = ctx;
     g_model = model;
+    g_loaded_on_gpu = !local_gpus.empty();
+    g_loaded_slots = (int)llama_n_seq_max(ctx);
+    g_loaded_ctx = (int)llama_n_ctx(ctx);
     g_load_progress = 1.0f;
     g_load_state = 2;
 }
@@ -575,8 +829,14 @@ static void background_load(std::string model_path,
 static void load_launch(std::string model_path, std::string extra_shard_path,
                         int n_ctx, int n_threads, int n_gpu_layers,
                         PlmLoadConfig cfg) {
-    background_load(std::move(model_path), std::move(extra_shard_path), n_ctx,
-                    n_threads, n_gpu_layers, cfg);
+    // An exception that leaves a thread ends the whole app.
+    try {
+        background_load(std::move(model_path), std::move(extra_shard_path),
+                        n_ctx, n_threads, n_gpu_layers, cfg);
+    } catch (const std::exception &e) {
+        set_load_error(std::string("Model load failed: ") + e.what());
+        g_load_state = 3;
+    }
 }
 
 // ── Generation scheduler ────────────────────────────────────────────────────
@@ -587,9 +847,36 @@ static constexpr int kSharedPrefillChunk = 64;
 
 // Final parse: complete tool calls land here even when the generation was cut
 // short by a stop, cancellation or the token budget.
+static bool complete_calls(const common_chat_msg &msg) {
+    if (msg.tool_calls.empty()) return false;
+    try {
+        for (const auto &call : msg.tool_calls) {
+            if (call.name.empty() ||
+                !common_json::parse(call.arguments).is_object()) {
+                return false;
+            }
+        }
+    } catch (const std::exception &) {
+        return false;
+    }
+    return true;
+}
+
 static void collect_tool_calls(const GenJobPtr &job) {
     if (!job->session) return;
-    common_chat_msg msg = job->session->finish();
+    common_chat_msg msg;
+    try {
+        msg = job->session->finish();
+    } catch (const std::exception &) {
+        // Stray text after a call: keep the calls that were already complete.
+        msg = job->session->msg();
+        if (!complete_calls(msg)) {
+            // Without tools the text is already streamed; a schema answer that
+            // was cut off is no parser failure.
+            if (!job->tools_json.empty()) throw;
+            msg.tool_calls.clear();
+        }
+    }
     job->session.reset();
     if (msg.tool_calls.empty()) return;
     std::vector<std::string> ids_cache;
@@ -646,6 +933,114 @@ static void clear_slot(int index) {
     g_slots[index].cached.clear();
 }
 
+// Context position of tokens[index]; images take fewer positions than tokens.
+static llama_pos position_of(const GenJob &job, size_t index) {
+    auto position = (llama_pos)index;
+    for (const auto &media : job.media) {
+        if (media.start + media.n_tokens > index) break;
+        position -= (llama_pos)media.n_tokens - media.n_pos;
+    }
+    return position;
+}
+
+// The image that comes next in the prompt, or null when text does.
+static GenMedia *next_media(GenJob &job) {
+    for (auto &media : job.media) {
+        if (media.start == job.n_past) return &media;
+    }
+    return nullptr;
+}
+
+// Splits a prompt with image markers into text tokens and images.
+static bool tokenize_images(const GenJobPtr &job, const std::string &prompt,
+                            std::string &error) {
+    if (!g_mtmd) {
+        error = "This model cannot read images";
+        return false;
+    }
+    std::vector<mtmd::bitmap_ptr> bitmaps;
+    std::vector<const mtmd_bitmap *> pointers;
+    for (const auto &image : job->images) {
+        bitmaps.emplace_back(mtmd_helper_bitmap_init_from_buf(
+            g_mtmd, (const unsigned char *)image.data(), image.size(), false,
+            mtmd_helper_init_opt_default()).bitmap);
+        if (!bitmaps.back() || mtmd_bitmap_is_audio(bitmaps.back().get())) {
+            error = "The image could not be read (use PNG or JPEG)";
+            return false;
+        }
+        pointers.push_back(bitmaps.back().get());
+    }
+    job->images.clear();
+    mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
+    const mtmd_input_text text = {prompt.c_str(), prompt.size(), false, true};
+    if (mtmd_tokenize(g_mtmd, chunks.get(), &text, pointers.data(),
+                      pointers.size()) != 0) {
+        error = "The images could not be prepared for this model";
+        return false;
+    }
+    const size_t count = mtmd_input_chunks_size(chunks.get());
+    bool ends_with_text = false;
+    for (size_t i = 0; i < count; i++) {
+        const auto *chunk = mtmd_input_chunks_get(chunks.get(), i);
+        size_t n = 0;
+        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            const auto *tokens = mtmd_input_chunk_get_tokens_text(chunk, &n);
+            job->tokens.insert(job->tokens.end(), tokens, tokens + n);
+            if (n > 0) ends_with_text = true;
+            continue;
+        }
+        n = mtmd_input_chunk_get_n_tokens(chunk);
+        if (mtmd_decode_use_non_causal(g_mtmd, chunk) &&
+            n > llama_n_ubatch(g_ctx)) {
+            // llama.cpp aborts the process on this.
+            error = "The image needs a larger micro batch (at least " +
+                    std::to_string(n) + ")";
+            return false;
+        }
+        const char *id = mtmd_input_chunk_get_id(chunk);
+        const size_t hash = std::hash<std::string>{}(id ? id : "") + i * 7919;
+        GenMedia media;
+        media.start = job->tokens.size();
+        media.n_tokens = n;
+        media.n_pos = mtmd_input_chunk_get_n_pos(chunk);
+        media.chunk.reset(mtmd_input_chunk_copy(chunk));
+        for (size_t k = 0; k < n; k++) {
+            job->tokens.push_back(-2 - (llama_token)((hash + k) & 0x3fffffff));
+        }
+        job->media.push_back(std::move(media));
+        ends_with_text = false;
+    }
+    if (!ends_with_text) {
+        error = "The prompt must not end with an image";
+        return false;
+    }
+    return true;
+}
+
+// Encodes the image if needed and puts it into the context. Same results as
+// llama_decode(), below -1 for a failed image.
+static int decode_media(GenJob &job, GenMedia &media) {
+    if (media.embd.empty()) {
+        if (mtmd_encode_chunk(g_mtmd, media.chunk.get()) != 0) return -10;
+        const float *embd = mtmd_get_output_embd(g_mtmd);
+        media.embd.assign(
+            embd, embd + media.n_tokens * (size_t)llama_model_n_embd_inp(g_model));
+    }
+    if (job.stop) return 2;
+    llama_pos ignored = 0;
+    g_batch_jobs = {&job};
+    const int rc = mtmd_helper_decode_image_chunk(
+        g_mtmd, g_ctx, media.chunk.get(), media.embd.data(),
+        position_of(job, media.start), job.slot, (int)llama_n_ubatch(g_ctx),
+        &ignored, nullptr, nullptr);
+    g_batch_jobs.clear();
+    if (rc == 0) {
+        llama_synchronize(g_ctx);
+        std::vector<float>().swap(media.embd);
+    }
+    return rc;
+}
+
 // Applies the chat template, tokenizes and builds the sampler.
 static bool prepare_job(const GenJobPtr &job, std::string &error) {
     common_chat_templates_inputs inputs;
@@ -653,6 +1048,12 @@ static bool prepare_job(const GenJobPtr &job, std::string &error) {
     inputs.use_jinja = true;
     inputs.messages = std::move(job->messages);
     job->messages.clear();
+    inputs.enable_thinking = job->thinking;
+    inputs.json_schema = job->json_schema;
+    if (!job->json_schema.empty()) {
+        // Reasoning is split off, so the text is only the JSON.
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    }
     // Let the model's own template select direct replies for plain chat.
     const char *direct = std::getenv("PLM_DEEPSEEK_DIRECT");
     if (job->tools_json.empty() && direct && std::strcmp(direct, "1") == 0) {
@@ -678,9 +1079,15 @@ static bool prepare_job(const GenJobPtr &job, std::string &error) {
     }
     std::string prompt;
     try {
-        if (inputs.tools.empty()) {
+        if (inputs.tools.empty() && inputs.json_schema.empty()) {
             prompt =
                 common_chat_templates_apply(g_tmpls.get(), inputs).prompt.str();
+            // Such a model answers "...</think>" without the opening tag.
+            const size_t end = prompt.find_last_not_of(" \r\n");
+            static const std::string tag = "<think>";
+            job->opens_thought = end != std::string::npos &&
+                end + 1 >= tag.size() &&
+                prompt.compare(end + 1 - tag.size(), tag.size(), tag) == 0;
         } else {
             // The session renders the prompt and parses the generated text.
             job->session = std::make_unique<common_chat_session>(
@@ -688,7 +1095,7 @@ static bool prepare_job(const GenJobPtr &job, std::string &error) {
             prompt = job->session->prompt().str();
             // A template that silently drops the schema would leave the
             // model guessing. Refuse instead of faking tool support.
-            const bool rendered = std::any_of(
+            const bool rendered = inputs.tools.empty() || std::any_of(
                 inputs.tools.begin(), inputs.tools.end(), [&](const auto &tool) {
                     return prompt.find(tool.name) != std::string::npos;
                 });
@@ -704,7 +1111,11 @@ static bool prepare_job(const GenJobPtr &job, std::string &error) {
         return false;
     }
     try {
-        job->tokens = common_tokenize(g_ctx, prompt, false, true);
+        if (job->images.empty()) {
+            job->tokens = common_tokenize(g_ctx, prompt, false, true);
+        } else if (!tokenize_images(job, prompt, error)) {
+            return false;
+        }
     } catch (const std::exception &e) {
         error = std::string("Tokenize failed: ") + e.what();
         return false;
@@ -712,6 +1123,38 @@ static bool prepare_job(const GenJobPtr &job, std::string &error) {
     if (job->tokens.empty()) {
         error = "Prompt produced no tokens";
         return false;
+    }
+
+    job->n_prompt = (int)job->tokens.size();
+    job->prepared = true;
+
+    if (job->session) {
+        common_params_sampling params;
+        params.seed = job->seed < 0 ? LLAMA_DEFAULT_SEED : (uint32_t)job->seed;
+        params.min_keep = 1;
+        params.min_p = (float)job->min_p;
+        params.temp = (float)job->temperature;
+        params.top_p = (float)job->top_p;
+        params.top_k = job->top_k;
+        params.penalty_last_n = job->repeat_last_n;
+        params.penalty_repeat = (float)job->repeat_penalty;
+        // Same order as the chain below.
+        params.samplers = {
+            COMMON_SAMPLER_TYPE_MIN_P, COMMON_SAMPLER_TYPE_TEMPERATURE,
+            COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TOP_K,
+            COMMON_SAMPLER_TYPE_PENALTIES};
+        job->session->apply_sampling(params);
+        try {
+            job->tool_smpl = common_sampler_init(g_model, params);
+            return true;
+        } catch (const std::exception &e) {
+            if (!job->json_schema.empty()) {
+                error = std::string("Invalid json_schema: ") + e.what();
+                return false;
+            }
+            // Without the grammar tools still work, only less reliably.
+            fprintf(stderr, "[plm_bridge] tool grammar: %s\n", e.what());
+        }
     }
 
     llama_sampler *smpl =
@@ -796,11 +1239,17 @@ static bool admit_job(const GenJobPtr &job, uint64_t now) {
 
     // The last prompt token stays pending for the first sample.
     size_t keep = std::min(best_common, job->tokens.size() - 1);
+    for (const auto &media : job->media) {
+        // An image is reused as a whole or not at all.
+        if (keep > media.start && keep < media.start + media.n_tokens) {
+            keep = media.start;
+        }
+    }
     if (keep < 8) keep = 0;
     GenSlot &slot = g_slots[best];
     if (keep == 0 ||
-        !llama_memory_seq_rm(llama_get_memory(g_ctx), best, (llama_pos)keep,
-                             -1)) {
+        !llama_memory_seq_rm(llama_get_memory(g_ctx), best,
+                             position_of(*job, keep), -1)) {
         clear_slot(best);
         keep = 0;
     }
@@ -850,13 +1299,59 @@ static bool emit_token(const GenJobPtr &job, llama_token id) {
         job->sent_content = content;
         if (piece.empty()) return true;
     }
+    if (job->opens_thought) {
+        job->opens_thought = false;
+        piece.insert(0, "<think>");
+    }
     std::lock_guard<std::mutex> lock(job->out_mutex);
     job->out.push_back(std::move(piece));
     return true;
 }
 
 static void scheduler_loop() {
-    const int n_batch = (int)llama_n_batch(g_ctx);
+    // One micro batch per step: between steps a stop is seen and progress
+    // grows. A larger batch would be computed in the same pieces anyway.
+    const int n_batch = (int)llama_n_ubatch(g_ctx);
+    // Prompt tokens per step, adapted so that a step takes at most seconds
+    // even on a slow device.
+    int prefill = g_loaded_on_gpu ? n_batch : std::min(n_batch, 128);
+
+    // Ends a stopped job whose batch was interrupted: only the part before it
+    // is still valid.
+    auto finish_interrupted = [](const GenJobPtr &job) {
+        const int index = job->slot;
+        const auto keep = position_of(*job, job->n_past);
+        finish_job(job, GEN_DONE);
+        if (keep == 0 ||
+            !llama_memory_seq_rm(llama_get_memory(g_ctx), index, keep, -1)) {
+            clear_slot(index);
+        }
+    };
+    // The shared KV buffer is full. Free an idle cache first; otherwise the
+    // newest job steps back and resumes from its own tokens once there is room
+    // again.
+    auto make_room = [](const std::vector<GenJobPtr> &running) {
+        if (evict_idle_slot()) return;
+        if (running.size() > 1) {
+            GenJobPtr newest = running.front();
+            for (auto &job : running) {
+                if (g_slots[job->slot].last_used >
+                    g_slots[newest->slot].last_used) {
+                    newest = job;
+                }
+            }
+            const int index = newest->slot;
+            g_slots[index].job.reset();
+            clear_slot(index);
+            newest->slot = -1;
+            newest->n_past = 0;
+            newest->waiting = true;
+            std::lock_guard<std::mutex> lock(g_jobs_mutex);
+            g_job_queue.push_front(newest);
+            return;
+        }
+        finish_job(running.front(), GEN_FAILED, "Decode failed: context full");
+    };
     const llama_vocab *vocab = llama_model_get_vocab(g_model);
     llama_batch batch = llama_batch_init(n_batch, 0, 1);
     uint64_t clock = 0;
@@ -913,7 +1408,7 @@ static void scheduler_loop() {
                 job = g_job_queue.front();
             }
             bool drop = false;
-            if (!job->smpl) {
+            if (!job->prepared) {
                 std::string error;
                 if (!prepare_job(job, error)) {
                     finish_job(job, GEN_FAILED, error);
@@ -935,6 +1430,36 @@ static void scheduler_loop() {
         }
         if (running.empty()) continue;
 
+        // Images take a step of their own.
+        bool image_done = false;
+        for (auto &job : running) {
+            GenMedia *media = next_media(*job);
+            if (!media) continue;
+            image_done = true;
+            const int rc = decode_media(*job, *media);
+            if (rc == 0) {
+                job->n_past += media->n_tokens;
+                job->progress += (int)media->n_tokens;
+                g_tokens_used = (int)job->n_past;
+            } else if (rc == 2) {
+                finish_interrupted(job);
+            } else if (rc == 1) {
+                // A part of the image may be in the cache already.
+                if (!llama_memory_seq_rm(llama_get_memory(g_ctx), job->slot,
+                                         position_of(*job, job->n_past), -1)) {
+                    clear_slot(job->slot);
+                    job->n_past = 0;
+                }
+                make_room(running);
+            } else {
+                const int index = job->slot;
+                finish_job(job, GEN_FAILED, "The image could not be processed");
+                clear_slot(index);
+            }
+            break;
+        }
+        if (image_done) continue;
+
         // One pending token per streaming job, then prompt pieces.
         batch.n_tokens = 0;
         auto add_tokens = [&](GenJob &job, size_t count) {
@@ -943,7 +1468,7 @@ static void scheduler_loop() {
                 const int at = batch.n_tokens++;
                 const bool last = pos + 1 == job.tokens.size();
                 batch.token[at] = job.tokens[pos];
-                batch.pos[at] = (llama_pos)pos;
+                batch.pos[at] = position_of(job, pos);
                 batch.n_seq_id[at] = 1;
                 batch.seq_id[at][0] = job.slot;
                 batch.logits[at] = last;
@@ -963,42 +1488,45 @@ static void scheduler_loop() {
         }
         rotate++;
         int budget = n_batch - batch.n_tokens;
-        if (streaming) budget = std::min(budget, kSharedPrefillChunk);
+        budget = std::min(budget, streaming ? kSharedPrefillChunk : prefill);
         for (size_t i = 0; i < running.size() && budget > 0; i++) {
             GenJob &job = *running[(i + rotate) % running.size()];
             if (job.n_added > 0) continue;
-            const size_t take =
-                std::min((size_t)budget, job.tokens.size() - job.n_past);
+            size_t end = job.tokens.size();
+            for (const auto &media : job.media) {
+                if (media.start > job.n_past) end = std::min(end, media.start);
+            }
+            const size_t take = std::min((size_t)budget, end - job.n_past);
             add_tokens(job, take);
             budget -= (int)take;
         }
 
-        const int rc = llama_decode(g_ctx, batch);
-        if (rc == 1) {
-            // The shared KV buffer is full (state unchanged). Free an idle
-            // cache first; otherwise the newest job steps back and resumes
-            // from its own tokens once there is room again.
-            if (evict_idle_slot()) continue;
-            if (running.size() > 1) {
-                GenJobPtr newest = running.front();
-                for (auto &job : running) {
-                    if (g_slots[job->slot].last_used >
-                        g_slots[newest->slot].last_used) {
-                        newest = job;
-                    }
-                }
-                const int index = newest->slot;
-                g_slots[index].job.reset();
-                clear_slot(index);
-                newest->slot = -1;
-                newest->n_past = 0;
-                newest->waiting = true;
-                std::lock_guard<std::mutex> lock(g_jobs_mutex);
-                g_job_queue.push_front(newest);
-                continue;
+        g_batch_jobs.clear();
+        if (batch.n_tokens > (int)running.size()) {
+            for (auto &job : running) {
+                if (job->n_added > 0) g_batch_jobs.push_back(job.get());
             }
-            finish_job(running.front(), GEN_FAILED,
-                       "Decode failed: context full");
+        }
+        const auto decode_start = std::chrono::steady_clock::now();
+        const int rc = llama_decode(g_ctx, batch);
+        // GPU work is only queued so far. Driver errors must surface here.
+        if (rc == 0) llama_synchronize(g_ctx);
+        g_batch_jobs.clear();
+        if (rc == 0 && !streaming && batch.n_tokens >= std::min(prefill, 32)) {
+            const double seconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - decode_start).count();
+            const double fits = batch.n_tokens * 4.0 / std::max(seconds, 1e-3);
+            prefill = (int)std::min(std::max(fits, 32.0), (double)n_batch);
+        }
+        if (rc == 2) {
+            // Interrupted: every chat in the batch was stopped.
+            for (auto &job : running) {
+                if (job->n_added > 0) finish_interrupted(job);
+            }
+            continue;
+        }
+        if (rc == 1) {
+            make_room(running); // the state is unchanged
             continue;
         }
         if (rc != 0) {
@@ -1017,26 +1545,40 @@ static void scheduler_loop() {
             job->progress += (int)job->n_added;
             if (job->n_added > 0) g_tokens_used = (int)job->n_past;
         }
+        const auto perf = llama_perf_context(g_ctx);
+        g_perf_prompt_tokens = perf.n_p_eval;
+        g_perf_prompt_ms = perf.t_p_eval_ms;
+        g_perf_decode_tokens = perf.n_eval;
+        g_perf_decode_ms = perf.t_eval_ms;
         for (auto &job : running) {
             if (job->logits_at < 0 || job->stop) continue;
             if (job->produced >= job->max_tokens) {
                 finish_job(job, GEN_DONE);
                 continue;
             }
-            const llama_token id =
-                llama_sampler_sample(job->smpl, g_ctx, job->logits_at);
-            if (llama_vocab_is_eog(vocab, id)) {
-                finish_job(job, GEN_DONE);
-                continue;
-            }
-            job->tokens.push_back(id);
-            job->produced++;
             bool more = true;
             try {
+                llama_token id;
+                if (job->tool_smpl) {
+                    id = common_sampler_sample(job->tool_smpl, g_ctx,
+                                               job->logits_at);
+                    common_sampler_accept(job->tool_smpl, id, true);
+                } else {
+                    id = llama_sampler_sample(job->smpl, g_ctx, job->logits_at);
+                }
+                if (llama_vocab_is_eog(vocab, id)) {
+                    finish_job(job, GEN_DONE);
+                    continue;
+                }
+                job->tokens.push_back(id);
+                job->produced++;
                 more = emit_token(job, id);
             } catch (const std::exception &e) {
-                finish_job(job, GEN_FAILED,
-                           std::string("Tool call parsing failed: ") + e.what());
+                const bool usable =
+                    job->session && complete_calls(job->session->msg());
+                finish_job(job, usable ? GEN_DONE : GEN_FAILED,
+                           usable ? ""
+                                  : std::string("Generation failed: ") + e.what());
                 continue;
             }
             if (!more || job->produced >= job->max_tokens) {
@@ -1045,6 +1587,26 @@ static void scheduler_loop() {
         }
     }
     llama_batch_free(batch);
+}
+
+static void scheduler_main() {
+    try {
+        scheduler_loop();
+    } catch (const std::exception &e) {
+        // The graphics driver gave up. No more calls into the context: they
+        // would throw again.
+        g_device_lost = true;
+        g_ctx_lost = true;
+        const std::string error =
+            std::string("The graphics driver failed. Restart the app. ") + e.what();
+        for (auto &slot : g_slots) {
+            const auto job = slot.job; // finish_job() clears the slot
+            if (job) finish_job(job, GEN_FAILED, error);
+        }
+        std::lock_guard<std::mutex> lock(g_jobs_mutex);
+        for (auto &job : g_job_queue) finish_job(job, GEN_FAILED, error);
+        g_job_queue.clear();
+    }
 }
 
 static GenJobPtr find_job(int id) {
@@ -1069,6 +1631,8 @@ static int take_piece(const GenJobPtr &job, char *out, int cap) {
     return (int)n;
 }
 
+extern "C" void plm_free();
+
 // Queues a generation. Null (with plm_last_error set) when it can't start.
 static GenJobPtr submit_job(GenJobPtr job) {
     std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
@@ -1078,11 +1642,20 @@ static GenJobPtr submit_job(GenJobPtr job) {
     }
     job->id = g_next_job_id++;
     if (!g_scheduler.joinable()) {
+        // A process that exits with a running scheduler would abort. By now
+        // the GPU backend is set up, so this handler runs before its cleanup.
+        static const int registered = std::atexit(plm_free);
+        (void)registered;
         g_scheduler_exit = false;
-        g_scheduler = std::thread(scheduler_loop);
+        g_scheduler = std::thread(scheduler_main);
     }
     {
         std::lock_guard<std::mutex> lock(g_jobs_mutex);
+        // Checked under the lock that the failing scheduler takes last.
+        if (g_ctx_lost) {
+            set_error("The graphics driver failed. Restart the app.");
+            return nullptr;
+        }
         g_job_queue.push_back(job);
     }
     g_jobs_cv.notify_all();
@@ -1114,6 +1687,103 @@ static GenJobPtr submit_job(const char **roles, const char **contents,
     return submit_job(std::move(job));
 }
 
+static std::string base64_decode(const std::string &text, size_t start) {
+    std::string out;
+    out.reserve((text.size() - start) / 4 * 3);
+    uint32_t bits = 0;
+    int count = 0;
+    for (size_t i = start; i < text.size() && text[i] != '='; i++) {
+        const char c = text[i];
+        int value;
+        if (c >= 'A' && c <= 'Z') value = c - 'A';
+        else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') value = c - '0' + 52;
+        else if (c == '+' || c == '-') value = 62;
+        else if (c == '/' || c == '_') value = 63;
+        else if (c == '\n' || c == '\r') continue;
+        else throw std::invalid_argument("the image is not valid base64");
+        bits = (bits << 6) | (uint32_t)value;
+        count += 6;
+        if (count >= 8) {
+            count -= 8;
+            out.push_back((char)((bits >> count) & 0xff));
+        }
+    }
+    return out;
+}
+
+static constexpr size_t kMaxImageBytes = 64 * 1024 * 1024;
+
+static std::string read_image(const std::string &url, bool local_files) {
+    if (url.compare(0, 5, "data:") == 0) {
+        const size_t comma = url.find(',');
+        if (comma == std::string::npos ||
+            url.compare(comma - std::min<size_t>(comma, 7), 7, ";base64") != 0) {
+            throw std::invalid_argument("the image data URL must be base64");
+        }
+        if (url.size() / 4 * 3 > kMaxImageBytes) {
+            throw std::invalid_argument("the image is too large");
+        }
+        return base64_decode(url, comma + 1);
+    }
+    if (url.compare(0, 8, "file:///") != 0 || !local_files) {
+        throw std::invalid_argument("images must be sent as data: URLs");
+    }
+    std::string path;
+    for (size_t i = 7; i < url.size(); i++) {
+        if (url[i] == '%' && i + 2 < url.size()) {
+            path.push_back((char)std::stoi(url.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        } else {
+            path.push_back(url[i]);
+        }
+    }
+#ifdef _WIN32
+    path.erase(0, 1); // "/C:/..." -> "C:/..."
+#endif
+    const auto file_path = std::filesystem::u8path(path);
+    std::error_code failed;
+    const auto size = std::filesystem::file_size(file_path, failed);
+    if (failed || size > kMaxImageBytes) {
+        throw std::invalid_argument("the image file could not be read");
+    }
+    std::ifstream file(file_path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(file)),
+                      std::istreambuf_iterator<char>());
+    if (bytes.empty()) {
+        throw std::invalid_argument("the image file could not be read");
+    }
+    return bytes;
+}
+
+// Replaces the image parts of all messages by the marker the projector looks
+// for and collects their files in the same order.
+static void take_images(common_json &messages, bool local_files,
+                        std::vector<std::string> &images) {
+    for (auto &message : messages) {
+        if (!message.is_object() || !message.contains("content") ||
+            !message.at("content").is_array()) {
+            continue;
+        }
+        for (auto &part : message.at("content")) {
+            if (!part.is_object() || !part.contains("type")) continue;
+            const std::string type = part.at("type").get<std::string>();
+            if (type == "media_marker") {
+                throw std::invalid_argument("unsupported content part");
+            }
+            if (type != "image_url") continue;
+            const auto &image = part.at("image_url");
+            images.push_back(read_image(
+                (image.is_object() ? image.at("url") : image).get<std::string>(),
+                local_files));
+            common_json marker = common_json::object();
+            marker["type"] = "media_marker";
+            marker["text"] = g_media_marker;
+            part = marker;
+        }
+    }
+}
+
 // ── C ABI ───────────────────────────────────────────────────────────────────
 
 extern "C" {
@@ -1126,6 +1796,7 @@ const char *plm_last_error() { return g_last_error.c_str(); }
 void plm_set_quiet(int quiet) {
     g_quiet = quiet != 0;
     llama_log_set(bridge_log, nullptr);
+    mtmd_helper_log_set(bridge_log, nullptr);
 }
 
 // KV prefix reuse between chat turns (default on). Disabling it makes every
@@ -1149,8 +1820,7 @@ void plm_set_parallel(int count) { g_parallel = count > 0 ? count : 1; }
 
 // Slots the loaded model really got (0 without a model).
 int plm_parallel() {
-    std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
-    return g_ctx ? (int)llama_n_seq_max(g_ctx) : 0;
+    return g_loaded_slots;
 }
 
 void plm_set_cluster(const char **endpoints, const float *weights, int count,
@@ -1337,6 +2007,9 @@ static int load_start_impl(const char *model_path, int n_ctx, int n_threads,
     {
         std::lock_guard<std::mutex> lock(g_load_error_mutex);
         g_load_error.clear();
+        g_vision_error.clear();
+        cfg.mmproj.swap(g_next_mmproj);
+        g_next_mmproj.clear();
     }
     std::thread(load_launch, std::string(model_path),
                 extra_shard_path && *extra_shard_path
@@ -1403,14 +2076,36 @@ const char *plm_load_error() {
     return g_load_error.c_str();
 }
 
-int plm_is_loaded() { return g_model ? 1 : 0; }
+// Image projector (mmproj GGUF) for the next load only. Null or "" = none.
+void plm_set_mmproj(const char *path) {
+    std::lock_guard<std::mutex> lock(g_load_error_mutex);
+    g_next_mmproj = path ? path : "";
+}
+
+// 1 when the loaded model accepts images.
+int plm_vision_loaded() { return g_vision_loaded ? 1 : 0; }
+
+// Why it does not, although a projector was given; else "". Valid until the
+// next call.
+const char *plm_vision_error() {
+    static std::string copy;
+    std::lock_guard<std::mutex> lock(g_load_error_mutex);
+    copy = g_vision_error;
+    return copy.c_str();
+}
+
+int plm_supports_json_schema() { return 1; }
+
+int plm_is_loaded() { return g_loaded_ctx > 0 ? 1 : 0; }
 
 // Stops every running generation, or a load.
 void plm_stop() {
     g_stop = true;
-    std::lock_guard<std::mutex> lock(g_jobs_mutex);
-    for (auto &entry : g_jobs) entry.second->stop = true;
-    for (auto &job : g_job_queue) job->stop = true;
+    {
+        std::lock_guard<std::mutex> lock(g_jobs_mutex);
+        for (auto &entry : g_jobs) entry.second->stop = true;
+        for (auto &job : g_job_queue) job->stop = true;
+    }
     std::lock_guard<std::mutex> single_lock(g_single_mutex);
     if (g_single_job) g_single_job->stop = true;
 }
@@ -1435,7 +2130,13 @@ int plm_gen_start(const char **roles, const char **contents, int n_messages,
 // 0 = unknown id, 1 = running, 2 = success, 3 = failed
 // Tool-capable variant of plm_gen_start(). request_json:
 //   {"messages": [...OpenAI format incl. tool/tool_calls...],
-//    "tools": [...]|null, "tool_choice": "auto"|"none"|"required"|null}
+//    "tools": [...]|null, "tool_choice": "auto"|"none"|"required"|null,
+//    "json_schema": {...}|null,      the answer is JSON that matches it
+//    "enable_thinking": false,       skips the reasoning, if the model can
+//    "local_files": true}            allows file:// images
+// Images are OpenAI content parts: {"type":"image_url","image_url":{"url":..}}
+// with a data: URL. Messages may come from the network, so file:// URLs only
+// work when the app itself sets "local_files".
 // Messages and tools are validated here, so malformed input fails at once.
 // [seed] -1 keeps the default. Read plm_gen_tool_calls() when it is done.
 int plm_gen_json_start(const char *request_json, double temperature,
@@ -1457,9 +2158,24 @@ int plm_gen_json_start(const char *request_json, double temperature,
     job->seed = seed;
     try {
         const common_json root = common_json::parse(request_json);
-        const common_json &msgs = root.at("messages");
+        common_json msgs = root.at("messages");
         if (!msgs.is_array() || msgs.empty()) {
             throw std::invalid_argument("messages must be a non-empty array");
+        }
+        const auto flag = [&](const char *name, bool fallback) {
+            if (!root.contains(name) || root.at(name).is_null()) return fallback;
+            return root.at(name).get<bool>();
+        };
+        job->thinking = flag("enable_thinking", true);
+        take_images(msgs, flag("local_files", false), job->images);
+        if (!job->images.empty() && !g_vision_loaded) {
+            throw std::invalid_argument("this model cannot read images");
+        }
+        if (root.contains("json_schema") && !root.at("json_schema").is_null()) {
+            if (!root.at("json_schema").is_object()) {
+                throw std::invalid_argument("json_schema must be an object");
+            }
+            job->json_schema = root.at("json_schema").dump();
         }
         job->messages = common_chat_msgs_parse_oaicompat(msgs);
         if (job->messages.empty()) {
@@ -1508,6 +2224,13 @@ int plm_gen_tool_calls(int id, char *out, int cap) {
 int plm_gen_tokens(int id) {
     auto job = find_job(id);
     return job ? job->n_tokens.load() : -1;
+}
+
+// Tokens of the whole prompt, cached ones included. -1 for an unknown id or
+// while the prompt was not read yet.
+int plm_gen_prompt_tokens(int id) {
+    auto job = find_job(id);
+    return job ? job->n_prompt.load() : -1;
 }
 
 int plm_gen_state(int id) {
@@ -1598,19 +2321,19 @@ int plm_generate_tokens() {
 }
 
 int plm_prompt_eval_tokens() {
-    return g_ctx ? llama_perf_context(g_ctx).n_p_eval : 0;
+    return g_perf_prompt_tokens;
 }
 
 double plm_prompt_eval_ms() {
-    return g_ctx ? llama_perf_context(g_ctx).t_p_eval_ms : 0.0;
+    return g_perf_prompt_ms.load();
 }
 
 int plm_decode_eval_tokens() {
-    return g_ctx ? llama_perf_context(g_ctx).n_eval : 0;
+    return g_perf_decode_tokens;
 }
 
 double plm_decode_eval_ms() {
-    return g_ctx ? llama_perf_context(g_ctx).t_eval_ms : 0.0;
+    return g_perf_decode_ms.load();
 }
 
 // Drains one token piece into [out] (capacity [cap] bytes).
@@ -1631,19 +2354,24 @@ const char *plm_generate_error() {
 }
 
 // Context used by the generation that advanced last.
-int plm_tokens_used() { return g_ctx ? g_tokens_used.load() : 0; }
+int plm_tokens_used() { return g_tokens_used; }
 
 int plm_context_size() {
-    if (!g_ctx) return 0;
-    return (int)llama_n_ctx(g_ctx);
+    return g_loaded_ctx;
 }
 
 const char *plm_chat_template_source() { return g_template_source.c_str(); }
 
-// Frees the loaded model. Ends every generation first.
+// Frees the loaded model. Cancels a running load and ends every generation
+// first, and waits for both, so it may block for a moment.
 void plm_free() {
     std::lock_guard<std::mutex> engine_lock(g_engine_mutex);
     g_stop = true;
+    while (g_load_state == 1) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    g_loaded_ctx = 0;
+    g_loaded_slots = 0;
     if (g_scheduler.joinable()) {
         {
             std::lock_guard<std::mutex> lock(g_jobs_mutex);
@@ -1656,8 +2384,18 @@ void plm_free() {
     g_tokens_used = 0;
     g_clear_idle = false;
     g_tmpls.reset();
-    if (g_ctx) llama_free(g_ctx);
-    if (g_model) llama_model_free(g_model);
+    g_vision_loaded = false;
+    if (!g_ctx_lost) {
+        if (g_mtmd) mtmd_free(g_mtmd);
+        if (g_ctx) llama_free(g_ctx);
+        if (g_model) llama_model_free(g_model);
+    }
+    g_mtmd = nullptr;
+    g_ctx_lost = false;
+    g_perf_prompt_tokens = 0;
+    g_perf_decode_tokens = 0;
+    g_perf_prompt_ms = 0.0;
+    g_perf_decode_ms = 0.0;
     g_ctx = nullptr;
     g_model = nullptr;
     g_load_state = 0;

@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:privatelm/services/download_native.dart';
 
@@ -178,5 +179,27 @@ void main() {
     expect(await downloadModel(url: server.url, savePath: savePath), savePath);
     expect(await File(savePath).readAsBytes(), body);
     await server.stop();
+  });
+
+  test('a Core ML zip is unpacked before it is removed, and can be deleted',
+      () async {
+    final zip = ZipEncoder()
+        .encode(Archive()..addFile(ArchiveFile('m.coreml/w.bin', 3, [1, 2, 3])));
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((q) async {
+      q.response.add(zip);
+      await q.response.close();
+    });
+    await downloadModel(
+        url: 'http://127.0.0.1:${server.port}/m',
+        savePath: '${dir.path}/m.coreml.zip');
+    await server.close(force: true);
+    expect(File('${dir.path}/m.coreml/w.bin').readAsBytesSync(), [1, 2, 3]);
+    expect(File('${dir.path}/m.coreml.zip').existsSync(), isFalse);
+
+    await deleteModel('${dir.path}/'); // never the models folder itself
+    expect(dir.existsSync(), isTrue);
+    await deleteModel('${dir.path}/m.coreml.zip');
+    expect(Directory('${dir.path}/m.coreml').existsSync(), isFalse);
   });
 }

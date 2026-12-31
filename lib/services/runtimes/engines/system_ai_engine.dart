@@ -17,8 +17,8 @@ class SystemAiEngine extends RuntimeEngine {
   @override
   String get id => 'system_ai';
 
-  /// Anzeigename der eingebauten System-KI: auf Android ist das
-  /// Gemini, auf iPadOS/iOS die Apple Intelligence.
+  /// Display name of the built-in model: Gemini on Android, Apple
+  /// Intelligence on iPadOS/iOS.
   @override
   String get name {
     final service = _service;
@@ -41,11 +41,11 @@ class SystemAiEngine extends RuntimeEngine {
     final service = _service;
     if (service == null) {
       return const RuntimeAvailability.unavailable(
-          'SystemAiService ist nicht registriert.');
+          'System AI is not available in this build.');
     }
     if (!service.isSupportedPlatform) {
       return const RuntimeAvailability.unavailable(
-          'System-KI läuft nur auf Android und iPadOS/iOS.');
+          'System AI only works on Android, iPadOS and iOS.');
     }
     final availability = await service.refreshAvailability();
     return availability.available
@@ -59,7 +59,7 @@ class SystemAiEngine extends RuntimeEngine {
     final service = _service;
     if (service == null) {
       return BenchmarkResult(
-          success: false, error: 'SystemAiService ist nicht registriert.');
+          success: false, error: 'System AI is not available in this build.');
     }
     final stopwatch = Stopwatch()..start();
     final text = await service.generate(prompt: prompt, maxTokens: maxTokens);

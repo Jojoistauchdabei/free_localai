@@ -16,34 +16,9 @@ class ExecutionService extends GetxService {
     _commandRunner = runner;
   }
 
-  /// Parse raw LLM output. Returns a result map:
-  /// { 'type': 'cmd'|'msg', 'display': String, 'cmdResult': String? }
-  Future<Map<String, String>> processOutput(String rawOutput) async {
-    final command = extractCommand(rawOutput);
-
-    if (command != null) {
-      final result = await executeCommand(command);
-      return {
-        'type': 'cmd',
-        'display': '⚡ Executed: `$command`',
-        'cmdResult': result,
-      };
-    }
-
-    // Otherwise treat as MSG:
-    String display = rawOutput.trim();
-    if (display.startsWith('MSG:')) {
-      display = display.substring(4).trim();
-    }
-
-    return {
-      'type': 'msg',
-      'display': display,
-    };
-  }
-
-  /// Returns the validated command when the reply starts with `CMD: `, else
-  /// null (plain answers / MSG: style replies carry no executable step).
+  /// Returns the command when the reply starts with `CMD: `, else null (plain
+  /// answers / MSG: style replies carry no executable step). Finding a command
+  /// does not permit it: see [isReadOnlyCommand].
   String? extractCommand(String rawOutput) {
     final trimmed = rawOutput.trim();
     if (trimmed.isEmpty) return null;
@@ -56,7 +31,9 @@ class ExecutionService extends GetxService {
     final cmdMatch = RegExp(r'^CMD:\s*(.+)$').firstMatch(firstLine);
     if (cmdMatch == null) return null;
 
-    final command = cmdMatch.group(1)!.trim();
+    var command = cmdMatch.group(1)!.trim();
+    final fenced = RegExp(r'^`([^`]+)`$').firstMatch(command);
+    if (fenced != null) command = fenced.group(1)!.trim();
     if (command.isEmpty) return null;
     if (!_isValidCommand(command)) return null;
 
@@ -197,57 +174,54 @@ class ExecutionService extends GetxService {
   static bool _isHighSurrogate(int codeUnit) =>
       codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
 
-  /// Validate that a command looks like a real shell command,
-  /// not hallucinated garbage from the model.
-  bool _isValidCommand(String cmd) {
-    if (cmd.isEmpty) return false;
-    // Must not contain markdown, code blocks, or multiple lines
-    if (cmd.contains('```') || cmd.contains('"""')) return false;
-    // Must start with a known command prefix or look like a shell command
-    final validPrefixes = [
-      'am ',
-      'pm ',
-      'svc ',
-      'cmd ',
-      'input ',
-      'settings ',
-      'monkey ',
-      'screencap ',
-      'dumpsys ',
-      'getprop ',
-      'setprop ',
-      'wm ',
-      'content ',
-      'bmgr ',
-      'appops ',
-      'service ',
-      'kill ',
-      'ps ',
-      'ls ',
-      'cat ',
-      'echo ',
-      'rm ',
-      'cp ',
-      'mv ',
-      'chmod ',
-      'chown ',
-      'mkdir ',
-      'touch ',
-      'grep ',
-      'find ',
-      'reboot',
-      'logcat',
-      'top',
-      'df ',
-      'mount ',
+  /// Characters the user cannot see, or that act on the terminal itself. A
+  /// command with one of them could look different from what it does.
+  static final RegExp _hidden = RegExp(
+      '[\\u0000-\\u001F\\u007F-\\u00A0\\u00AD\\u061C\\u180E\\u2000-\\u200F'
+      '\\u2028-\\u202F\\u205F-\\u206F\\u3000\\uFE00-\\uFE0F\\uFEFF]');
+
+  bool _isValidCommand(String cmd) =>
+      !cmd.contains('```') && !cmd.contains('"""') && !_hidden.hasMatch(cmd);
+
+  static const _readOnly = {
+    'ls', 'pwd', 'cat', 'head', 'tail', 'uname', 'df', 'du', 'ps', 'find', //
+    'grep', 'wc', 'echo', 'date', 'whoami',
+  };
+
+  /// Whether [command] only reads and may run without asking the user: one
+  /// known program, no chaining, redirection or substitution.
+  static bool isReadOnlyCommand(String command) {
+    if (_hidden.hasMatch(command) ||
+        RegExp(r'[;&|<>`$(){}\\]').hasMatch(command)) {
+      return false;
+    }
+    final words = command.trim().split(RegExp(r' +'));
+    if (!_readOnly.contains(words.first)) return false;
+    // Quotes could hide an option from the checks below.
+    final args = [
+      for (final word in words.skip(1)) word.replaceAll(RegExp('[\'"]'), '')
     ];
-    final lower = cmd.toLowerCase();
-    return validPrefixes.any((p) => lower.startsWith(p));
+    switch (words.first) {
+      case 'find':
+        // An unquoted pattern may expand to a file named like an option.
+        return !RegExp(r'[*?\[]').hasMatch(command) &&
+            !args.any((a) => RegExp(r'^-(exec|ok|delete|fprint|fls)')
+                .hasMatch(a));
+      case 'date':
+        // Every other argument can set the clock.
+        return command == 'date' ||
+            RegExp(r'^date( -u)?( \+[%A-Za-z0-9:_./-]+)?$').hasMatch(command);
+    }
+    return true;
   }
 
-  /// Directly execute a command string (for task steps / the agent loop).
+  /// Directly execute a command string (for the agent loop).
   /// Uses the registered runner; without one execution is unavailable.
-  Future<String> executeCommand(String command) async {
+  /// Anything but a read-only command needs [approved] from the user.
+  Future<String> executeCommand(String command, {bool approved = false}) async {
+    if (!approved && !isReadOnlyCommand(command)) {
+      return 'The user has to allow this command first.';
+    }
     final runner = _commandRunner;
     if (runner == null) {
       return 'Command execution is not available. Command: $command';

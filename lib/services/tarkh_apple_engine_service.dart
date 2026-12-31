@@ -162,7 +162,7 @@ class TarkhAppleEngineService extends GetxService {
   }) async {
     final bindings = _bindings();
     if (bindings == null) {
-      lastError.value = 'Tarkh ist in diesem Build nicht enthalten.';
+      lastError.value = 'Tarkh is not included in this build.';
       return null;
     }
     final pool = <Pointer<Void>>[];

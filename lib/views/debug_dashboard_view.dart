@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:get/get.dart';
 
+import '../core/ui.dart';
 import '../services/runtimes/runtime_engine.dart';
 import '../services/runtimes/runtime_manager.dart';
 
@@ -15,6 +15,9 @@ class _DebugDashboardViewState extends State<DebugDashboardView> {
   final RuntimeManager _manager = RuntimeManager.instance;
   bool _loading = false;
   bool _benchmarkingAll = false;
+
+  /// One at a time: parallel runs would slow each other down.
+  bool get _benchmarking => _benchmarkingAll || _benchmarkingEngineId != null;
   String? _benchmarkingEngineId;
   List<RuntimeInfo> _infos = const <RuntimeInfo>[];
   List<CrashHost> _crashedHosts = const <CrashHost>[];
@@ -26,18 +29,28 @@ class _DebugDashboardViewState extends State<DebugDashboardView> {
       _infos = await _manager.runtimeInfos(refresh: refreshAvailability);
       _crashedHosts = await _manager.crashedHosts();
     } catch (e) {
-      Get.snackbar('Debug-Dashboard', 'Fehler beim Laden: $e');
+      if (mounted) {
+        showToast('Could not load', '$e', tone: ToastTone.error);
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _benchmark(RuntimeEngine engine) async {
+    if (_benchmarking) return;
     setState(() => _benchmarkingEngineId = engine.id);
     try {
-      await _manager.benchmark(engine.id);
+      final result = await _manager.benchmark(engine.id);
+      if (!result.success && mounted) {
+        showToast('${engine.name} benchmark failed', result.error ?? '',
+            tone: ToastTone.error);
+      }
     } catch (e) {
-      Get.snackbar('Benchmark: ${engine.name}', 'Fehler: $e');
+      if (mounted) {
+        showToast('${engine.name} benchmark failed', '$e',
+            tone: ToastTone.error);
+      }
     } finally {
       if (mounted) {
         setState(() => _benchmarkingEngineId = null);
@@ -47,12 +60,14 @@ class _DebugDashboardViewState extends State<DebugDashboardView> {
   }
 
   Future<void> _benchmarkAll() async {
-    if (_benchmarkingAll) return;
+    if (_benchmarking) return;
     setState(() => _benchmarkingAll = true);
     try {
       await _manager.benchmarkAll();
     } catch (e) {
-      Get.snackbar('Benchmark-Alle', 'Fehler: $e');
+      if (mounted) {
+        showToast('Benchmark failed', '$e', tone: ToastTone.error);
+      }
     } finally {
       if (mounted) {
         setState(() => _benchmarkingAll = false);
@@ -71,25 +86,37 @@ class _DebugDashboardViewState extends State<DebugDashboardView> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Debug-Dashboard – Runtime-Manager'),
+        title: const Text('Debug dashboard'),
         actions: [
           IconButton(
-            icon: const Icon(Icons.all_inclusive_outlined),
-            tooltip: 'Alle testen',
-            onPressed: _benchmarkingAll ? null : _benchmarkAll,
+            icon: const Icon(Icons.refresh_rounded),
+            tooltip: 'Refresh',
+            onPressed: _loading ? null : _refresh,
+          ),
+          IconButton(
+            icon: const Icon(Icons.speed_rounded),
+            tooltip: 'Benchmark all',
+            onPressed: _benchmarking ? null : _benchmarkAll,
           ),
         ],
+        bottom: _loading || _benchmarking
+            ? const PreferredSize(
+                preferredSize: Size.fromHeight(4),
+                child: LinearProgressIndicator(),
+              )
+            : null,
       ),
       body: _loading && _infos.isEmpty
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
               onRefresh: () => _refresh(),
               child: ListView(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                padding: centredPadding(MediaQuery.sizeOf(context).width,
+                    base: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 12)),
                 children: [
                   _runtimesSection(
-                      _infos, _benchmarkingEngineId, _benchmark),
+                      _infos, _benchmarkingEngineId, _benchmarking, _benchmark),
                   _crashedHostsSection(context, _crashedHosts),
                 ],
               ),
@@ -101,12 +128,13 @@ class _DebugDashboardViewState extends State<DebugDashboardView> {
 Widget _runtimesSection(
   List<RuntimeInfo> infos,
   String? benchmarkingEngineId,
+  bool locked,
   Future<void> Function(RuntimeEngine engine) onBenchmark,
 ) {
   if (infos.isEmpty) {
     return const Padding(
       padding: EdgeInsets.symmetric(vertical: 16),
-      child: Text('Keine Runtimes registriert.'),
+      child: Text('No engines registered.'),
     );
   }
   return Column(
@@ -116,6 +144,7 @@ Widget _runtimesSection(
         _RuntimeCard(
           info: info,
           busy: benchmarkingEngineId == info.id,
+          locked: locked,
           onBenchmark: () => onBenchmark(_engineOf(info)),
         ),
     ],
@@ -125,7 +154,7 @@ Widget _runtimesSection(
 RuntimeEngine _engineOf(RuntimeInfo info) {
   final engine = RuntimeManager.instance.find(info.id);
   if (engine == null) {
-    throw StateError('Engine nicht gefunden: ${info.id}');
+    throw StateError('Engine not found: ${info.id}');
   }
   return engine;
 }
@@ -133,11 +162,13 @@ RuntimeEngine _engineOf(RuntimeInfo info) {
 class _RuntimeCard extends StatelessWidget {
   final RuntimeInfo info;
   final bool busy;
+  final bool locked;
   final VoidCallback onBenchmark;
 
   const _RuntimeCard({
     required this.info,
     required this.busy,
+    required this.locked,
     required this.onBenchmark,
   });
 
@@ -146,7 +177,7 @@ class _RuntimeCard extends StatelessWidget {
     final theme = Theme.of(context);
     final traffic = info.traffic;
     final speedText =
-        info.latestSpeed > 0 ? _fmtSpeed(info) : '${_unit(info)} -';
+        info.latestSpeed > 0 ? _fmtSpeed(info) : 'not measured';
     return Card.outlined(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -178,8 +209,8 @@ class _RuntimeCard extends StatelessWidget {
             const SizedBox(height: 4),
             Text(
               info.available
-                  ? 'Verfügbar'
-                  : (info.unavailableReason ?? 'Nicht verfügbar'),
+                  ? 'Available'
+                  : (info.unavailableReason ?? 'Not available'),
               style: theme.textTheme.bodySmall?.copyWith(
                 color: info.available ? null : theme.colorScheme.error,
               ),
@@ -194,23 +225,23 @@ class _RuntimeCard extends StatelessWidget {
             Text('Speed: $speedText',
                 style: theme.textTheme.bodyMedium?.copyWith(
                     fontWeight: FontWeight.w600, color: theme.colorScheme.tertiary)),
-            Text('Netzwerkverkehr: eingegangen ${_fmtBytes(traffic.bytesReceived)}, '
-                'ausgegangen ${_fmtBytes(traffic.bytesSent)}, '
+            Text('Network: received ${_fmtBytes(traffic.bytesReceived)}, '
+                'sent ${_fmtBytes(traffic.bytesSent)}, '
                 'live RX ${_fmtBps(traffic.liveRecvBps)}, TX ${_fmtBps(traffic.liveSendBps)}, '
-                'Verbindungen ${traffic.activeConnections}',
+                'connections ${traffic.activeConnections}',
                 style: theme.textTheme.labelSmall),
             if (info.crashedHosts.isNotEmpty)
-              Text('Abgestürzte Hosts: ${info.crashedHosts.length}',
+              Text('Crashed hosts: ${info.crashedHosts.length}',
                   style: theme.textTheme.labelSmall?.copyWith(
                       color: theme.colorScheme.error)),
             const SizedBox(height: 8),
             SizedBox(
               width: double.infinity,
               child: TextButton.icon(
-                onPressed: busy ? null : onBenchmark,
+                onPressed: locked ? null : onBenchmark,
                 icon: const Icon(Icons.play_arrow_outlined, size: 18),
                 label: Text(
-                    busy ? 'Benchmark läuft...' : 'Benchmark starten'),
+                    busy ? 'Benchmark is running…' : 'Start benchmark'),
               ),
             ),
           ],
@@ -227,12 +258,12 @@ Widget _crashedHostsSection(BuildContext context, List<CrashHost> hosts) {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('Abgestürzte Hosts / PCs',
+        Text('Crashed hosts',
             style: theme.textTheme.titleSmall
                 ?.copyWith(fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
         if (hosts.isEmpty)
-          Text('Keine abgestürzten Hosts/PCs gemeldet.',
+          Text('No crashed hosts reported.',
               style: theme.textTheme.bodySmall)
         else
           for (final host in hosts.take(20))
@@ -249,11 +280,11 @@ Widget _crashedHostsSection(BuildContext context, List<CrashHost> hosts) {
 }
 
 String _unit(RuntimeInfo info) =>
-    info.type == RuntimeType.image ? 'Img/s' : 'Tok/s';
+    info.type == RuntimeType.image ? 'images/s' : 'tokens/s';
 
 String _fmtSpeed(RuntimeInfo info) {
   final speed = info.latestSpeed;
-  return '${_unit(info)} ${speed.toStringAsFixed(1)}';
+  return '${speed.toStringAsFixed(1)} ${_unit(info)}';
 }
 
 String _fmtBps(double bps) => '${_fmtBytes(bps.toInt())}/s';
@@ -267,8 +298,8 @@ String _fmtBytes(int bytes) {
 
 String _fmtTime(DateTime time) {
   final diff = DateTime.now().difference(time).abs();
-  if (diff.inMinutes < 1) return 'Jetzt';
-  if (diff.inHours < 1) return 'Vor ${diff.inMinutes} Min.';
-  if (diff.inDays < 1) return 'Vor ${diff.inHours} Std.';
-  return 'Vor ${diff.inDays} T.';
+  if (diff.inMinutes < 1) return 'Just now';
+  if (diff.inHours < 1) return '${diff.inMinutes} min ago';
+  if (diff.inDays < 1) return '${diff.inHours} h ago';
+  return '${diff.inDays} d ago';
 }

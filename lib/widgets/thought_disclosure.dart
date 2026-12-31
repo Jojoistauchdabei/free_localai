@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:google_fonts/google_fonts.dart';
 
+import 'markdown_blocks.dart';
+
 class ThoughtDisclosure extends StatefulWidget {
   final String thought;
   final bool isThinking;
@@ -181,9 +183,8 @@ class _ThoughtDisclosureState extends State<ThoughtDisclosure>
                   ),
                 ),
               ),
-              child: MarkdownBody(
+              child: MarkdownBlocks(
                 data: widget.thought.trim(),
-                selectable: true,
                 styleSheet: widget.styleSheet,
               ),
             ),

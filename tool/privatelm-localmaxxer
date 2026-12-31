@@ -5,6 +5,5 @@ export PLM_LMX_ROOT="${PLM_LMX_ROOT:-$HOME/.local/share/privatelm-lmx-test}"
 export PLM_LMX_ISOLATED=1
 export PRIVATELM_DATA_DIR="$PLM_LMX_ROOT/app-data"
 mkdir -p "$PRIVATELM_DATA_DIR"
-exec 9>"$PRIVATELM_DATA_DIR/profile.lock"
-flock -n 9 || exit 1
-exec "$PLM_LMX_ROOT/bundle/privatelm" "$@"
+# -o keeps the lock out of the app. A browser it opens would hold it otherwise.
+exec flock -n -o "$PRIVATELM_DATA_DIR/profile.lock" "$PLM_LMX_ROOT/bundle/privatelm" "$@"

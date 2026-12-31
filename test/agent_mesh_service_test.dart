@@ -8,6 +8,7 @@ import 'package:hive/hive.dart';
 import 'package:privatelm/models/agent_mesh_host.dart';
 import 'package:privatelm/services/agent_mesh_service.dart';
 import 'package:privatelm/services/app_log_service.dart';
+import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/hive_service.dart';
 
 class FakeAgentMeshClient implements AgentMeshClient {
@@ -16,7 +17,7 @@ class FakeAgentMeshClient implements AgentMeshClient {
   int closeCount = 0;
 
   FakeAgentMeshClient({Map<String, String> responses = const {}})
-    : responses = Map.of(responses);
+      : responses = Map.of(responses);
 
   @override
   Future<String> run(String command) async {
@@ -27,9 +28,47 @@ class FakeAgentMeshClient implements AgentMeshClient {
     return '';
   }
 
+  final _done = Completer<void>();
+
+  @override
+  Future<void> get done => _done.future;
+
+  /// The connection breaks without anyone closing it.
+  void drop() => _done.complete();
+
   @override
   Future<void> close() async {
     closeCount++;
+  }
+}
+
+/// An agent in a terminal: after a message, each capture shows the next of
+/// [frames]; the last one stays.
+class FakeTerminal extends FakeAgentMeshClient {
+  FakeTerminal(this.before, this.frames, {this.statuses = const []});
+  final String before;
+  final List<String> frames;
+  final List<String> statuses;
+  int sent = 0;
+  int shown = 0;
+  bool hang = false;
+  void Function()? onCapture;
+
+  @override
+  Future<String> run(String command) async {
+    commands.add(command);
+    if (hang) return Completer<String>().future;
+    if (command == 'agentctl list') {
+      return 'brain\t${shown < statuses.length && sent > 0 ? statuses[shown] : 'running'}';
+    }
+    if (command.startsWith('agentctl send')) {
+      sent++;
+      shown = 0;
+      return '';
+    }
+    onCapture?.call();
+    if (sent == 0) return before;
+    return frames[shown < frames.length ? shown++ : frames.length - 1];
   }
 }
 
@@ -113,7 +152,125 @@ void main() {
     expect(fake.commands.single, "agentctl capture 'web'");
   });
 
-  test('send + capture is the chat dispatch path', () async {
+  group('ask', () {
+    AgentMeshService serviceFor(List<FakeAgentMeshClient> clients) {
+      var next = 0;
+      final service = AgentMeshService(
+        sshConnector: (_) async => clients[next++],
+        pollInterval: const Duration(milliseconds: 1),
+        commandTimeout: const Duration(milliseconds: 200),
+        reconnectDelay: Duration.zero,
+      );
+      service.currentHostId.value = 'host-1';
+      return service;
+    }
+
+    test('waits for the answer and returns only new text', () async {
+      final terminal = FakeTerminal('old answer\n\n> \n? for help', [
+        'old answer\n\n> 2+2?\n\n* Thinking 1\n\n> \n? for help',
+        'old answer\n\n> 2+2?\n\nFour.\n\n* Thinking 2\n\n> \n? for help',
+        'old answer\n\n> 2+2?\n\nFour.\nReally.\n\n> \n? for help',
+      ]);
+      final service = serviceFor([terminal]);
+      final tokens = StringBuffer();
+      final reply = await service.ask('', '2+2?', onToken: tokens.write);
+      expect(reply, 'Four.\nReally.');
+      expect(tokens.toString(), reply);
+      expect(service.activeAgentName.value, 'brain');
+      expect(terminal.sent, 1);
+    });
+
+    test('a silent agent is not done while it reports busy', () async {
+      final service = serviceFor([
+        FakeTerminal(r'$', [
+          for (var i = 0; i < 40; i++) '\$ go\nworking on it',
+          '\$ go\nworking on it\ndone\n\$',
+        ], statuses: [
+          for (var i = 0; i < 40; i++) 'busy'
+        ]),
+      ]);
+      expect(await service.ask('brain', 'go'), 'working on it\ndone');
+    });
+
+    test('keeps lines that scrolled off the screen', () async {
+      final all = ['> list', for (var i = 1; i <= 200; i++) 'line $i'];
+      final service = serviceFor([
+        FakeTerminal('hello\n>', [
+          for (var end = 5; end <= all.length; end += 7)
+            '${all.sublist(end > 20 ? end - 20 : 0, end).join('\n')}\n>',
+          '${all.sublist(all.length - 20).join('\n')}\n>',
+        ]),
+      ]);
+      expect(await service.ask('brain', 'list'), all.skip(1).join('\n'));
+    });
+
+    test('goes on reading after a lost connection, sends once', () async {
+      final first = FakeTerminal('ready', ['ready\nhi']);
+      final second = FakeTerminal('', ['ready\nhi\nanswer'])..sent = 1;
+      first.onCapture = () {
+        if (first.sent > 0) first.drop();
+      };
+      final service = serviceFor([first, second]);
+      expect(await service.ask('brain', 'hi'), 'answer');
+      expect(first.sent, 1);
+      expect(second.commands.where((c) => c.contains(' send ')), isEmpty);
+      expect(service.isConnected.value, isTrue);
+    });
+
+    test('stop returns at once and frees the agent', () async {
+      final terminal = FakeTerminal('ready', ['ready\nhi']);
+      final service = serviceFor([terminal]);
+      final handle = GenerationHandle();
+      final reply = service.ask('brain', 'hi', handle: handle);
+      await Future.delayed(const Duration(milliseconds: 20));
+      handle.cancel();
+      expect(await reply, '');
+      terminal
+        ..sent = 0
+        ..frames[0] = 'ready\nhi\nsecond';
+      final next = service.ask('brain', 'hi');
+      expect(await next, 'second');
+    });
+
+    test('questions to one agent run one after the other', () async {
+      final terminal = FakeTerminal('ready', ['ready\nhi\nanswer']);
+      final service = serviceFor([terminal]);
+      final waiting = <bool>[];
+      final one = service.ask('brain', 'hi');
+      final two = service.ask(
+        'brain',
+        'hi',
+        handle: GenerationHandle()..onWaiting = waiting.add,
+      );
+      expect(await one, 'answer');
+      expect(waiting, contains(true));
+      await service.disconnect();
+      await expectLater(two, throwsStateError);
+    });
+
+    test('a host that stops answering ends in an error', () async {
+      final service = serviceFor([
+        FakeTerminal('', [''])..hang = true
+      ]);
+      await expectLater(service.ask('brain', 'hi'), throwsStateError);
+      expect(service.isConnected.value, isFalse);
+    });
+  });
+
+  test('a dropped connection is no longer shown as connected', () async {
+    fake.drop();
+    await Future.delayed(Duration.zero);
+    expect(mesh.isConnected.value, isFalse);
+    expect(mesh.status.value, 'disconnected');
+    expect(fake.closeCount, 1);
+  });
+
+  test('a message above the command line limit is refused', () async {
+    await expectLater(mesh.send('web', 'a' * 100000), throwsStateError);
+    expect(fake.commands, isEmpty);
+  });
+
+  test('send and capture address the same agent', () async {
     await mesh.send('brain', 'question');
     expect(fake.commands.single, startsWith("agentctl send 'brain' "));
     fake.responses['agentctl capture'] = 'the answer';

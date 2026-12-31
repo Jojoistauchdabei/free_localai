@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io' show File, Platform, ProcessException;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:image/image.dart' as img;
@@ -104,7 +105,6 @@ class LocalImageService extends GetxService {
       modelPath: modelPath,
       nThreads: 0,
       flashAttn: !isGpuBackend,
-      vaeTiling: true,
       taesdPath: taesdPath,
       backend: backend,
       quantizationType: currentQuantization.value,
@@ -118,8 +118,9 @@ class LocalImageService extends GetxService {
       latestLog.value = log.message;
     });
 
-    final modelLoaded = await _processor!.modelLoaded
-        .timeout(const Duration(seconds: 120), onTimeout: () => false);
+    // No time limit: the native load cannot be interrupted, and a second one
+    // beside it would need twice the memory.
+    final modelLoaded = await _processor!.modelLoaded;
     if (!modelLoaded) {
       await _processor?.dispose();
       _processor = null;
@@ -376,12 +377,13 @@ class LocalImageService extends GetxService {
     }
   }
 
-  Future<void> unloadModel() async {
-    if (isLoadingModel.value) return;
-    await _unloadModel();
+  /// Returns false when the model is still in use and therefore stays loaded.
+  Future<bool> unloadModel() async {
+    if (isLoadingModel.value) return false;
+    return _unloadModel();
   }
 
-  Future<void> _unloadModel() async {
+  Future<bool> _unloadModel() async {
     // Tearing down the isolate while sd.cpp is mid-render leaks the native
     // context (GBs) and can crash, so wait until the job has finished.
     if (_nativeJobRunning) {
@@ -390,7 +392,7 @@ class LocalImageService extends GetxService {
         'Wait for the current image to finish, then unload the model.',
         tone: ToastTone.warning,
       );
-      return;
+      return false;
     }
     _desktop = null;
     print('[LocalImageService] Unloading model...');
@@ -414,6 +416,7 @@ class LocalImageService extends GetxService {
     await _hive.setSetting(AppConstants.keyImageModelPath, '');
     await _hive.setSetting(AppConstants.keyImageModelName, '');
     print('[LocalImageService] Model unloaded.');
+    return true;
   }
 
   /// Change the inference backend (CPU / Vulkan / etc).
@@ -447,6 +450,14 @@ class LocalImageService extends GetxService {
       isGenerating.value = false;
     }
   }
+
+  /// Decoding a whole image takes about 1.6 GB at 512 px. Smaller tiles need a
+  /// quarter of that but more time, so they are for phones short of memory.
+  /// TAESD is small enough to never need them.
+  @visibleForTesting
+  static bool useVaeTiling(
+          {required int size, required int freeRamMb, required bool taesd}) =>
+      !taesd && freeRamMb < 3200 * size * size ~/ (512 * 512);
 
   Future<Uint8List?> generateImage({
     required String prompt,
@@ -609,9 +620,13 @@ class LocalImageService extends GetxService {
         }
       } else {
         // Subscribe to progress and log streams
+        var sampled = false;
         progressSub = _processor!.progressStream.listen((update) {
           print(
               '[LocalImageService] Progress: step ${update.step}/${update.totalSteps}');
+          // Decoding in tiles reports its tiles here too; those are no steps.
+          if (sampled || update.totalSteps != effectiveSteps) return;
+          sampled = update.step >= update.totalSteps;
           onProgress?.call(update.step, update.totalSteps);
         });
         logSub = _processor!.logStream.listen((log) {
@@ -624,6 +639,10 @@ class LocalImageService extends GetxService {
           width: imageSize,
           height: imageSize,
           steps: effectiveSteps,
+          vaeTiling: useVaeTiling(
+              size: imageSize,
+              freeRamMb: availableRamMb,
+              taesd: taesdAvailable.value),
           // Future: expose width, height, seed, cfg, negativePrompt, sampleMethod from settings
         );
 

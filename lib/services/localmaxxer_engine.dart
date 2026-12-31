@@ -85,16 +85,30 @@ class LocalMaxxerEngine {
   String? _active;
   int used = 0;
 
+  /// Tokens of the latest turn: read (including reused ones) and written.
+  /// Null until the engine reports them.
+  int? get promptTokens => _promptTokens;
+  int? _promptTokens;
+  int? get completionTokens => _completionTokens;
+  int? _completionTokens;
+
+  /// Whether the latest reply was cut off at its token limit.
+  bool get truncated => _truncated;
+  bool _truncated = false;
+
   /// Why the engine left the graphics card out and runs on the CPU, if so.
   String? gpuOff;
   int _seq = 0;
   bool _closed = false;
   bool _stopping = false;
   bool _exited = false;
+
+  /// The event stream ended, so no later turn could get an answer.
+  bool _deaf = false;
   int _stops = 0;
 
   /// The process is gone or was given up. Only a new engine can answer.
-  bool get isDead => _closed || _exited;
+  bool get isDead => _closed || _exited || _deaf;
   String _phase = 'waiting for engine';
 
   /// Longest wait for a sign of life. Long prompts take minutes to read but
@@ -199,43 +213,103 @@ class LocalMaxxerEngine {
   /// the drive busy (164 s measured, 26 s when idle).
   static const loadLimit = Duration(minutes: 10);
 
-  /// Whether the app was started with the Turbo profile.
-  static bool get profileActive =>
-      Platform.isLinux &&
-      (Platform.environment['PLM_LMX_ROOT'] ?? '').isNotEmpty;
+  static String? get _profileRoot {
+    final root = Platform.environment['PLM_LMX_ROOT'] ?? '';
+    return root.isEmpty ? null : root;
+  }
 
-  /// Whether this model runs on LocalMaxxer in this app profile.
+  /// Where the engine and its model folders are: PLM_LMX_ROOT, else the
+  /// Turbo profile's default folder. Null when no engine is installed.
+  static String? get root {
+    if (!Platform.isLinux) return null;
+    final home = Platform.environment['HOME'] ?? '';
+    final root = _profileRoot ??
+        (home.isEmpty ? null : '$home/.local/share/privatelm-lmx-test');
+    return root != null && _runnable(root) ? root : null;
+  }
+
+  static String _binary(String root) =>
+      '$root/engine/target/release/lmx-engine';
+
+  static bool _runnable(String root) {
+    final stat = FileStat.statSync(_binary(root));
+    return stat.type == FileSystemEntityType.file && stat.mode & 0x49 != 0;
+  }
+
+  /// Whether the engine is installed, so its limits are worth explaining.
+  static bool get profileActive => root != null;
+
+  /// Whether a load that names no engine uses LocalMaxxer: only in an app
+  /// started with the Turbo profile. A named engine is always honoured.
   static bool handles(String path) =>
-      profileActive &&
+      Platform.isLinux &&
+      _profileRoot != null &&
       profiles.containsKey(File(path).uri.pathSegments.last);
 
-  static Future<LocalMaxxerEngine?> open(
-      String path, String? shard, int context,
-      {LocalMaxxerHardware? hardware}) async {
-    final root = Platform.environment['PLM_LMX_ROOT'];
+  /// Whether LocalMaxxer can be offered for this file. Reads no model data.
+  static Future<bool> available(String path, {String? root}) async {
+    root ??= LocalMaxxerEngine.root;
+    return root != null &&
+        _runnable(root) &&
+        await _unfit(path, root) == null;
+  }
+
+  static ({bool deep, String model, String dir, String file})? _layout(
+      String path, String root) {
     final name = File(path).uri.pathSegments.last;
     final profile = profiles[name];
-    if (!Platform.isLinux || root == null || root.isEmpty || profile == null) {
-      return null;
-    }
+    if (profile == null) return null;
     final deep = profile == 'lean';
     final model = deep ? 'deepseek-v4.1-flash' : 'qwen4-35b-a3b';
-    final dir = '$root/$profile/$model';
-    final target =
-        deep ? 'DeepSeek-V4.1-Flash-1214-Cloudroom-00001-of-00002.gguf' : name;
-    if (!await FileSystemEntity.identical(
-        await File(path).resolveSymbolicLinks(),
-        await File('$dir/$target').resolveSymbolicLinks())) {
-      throw StateError('LocalMaxxer model mismatch');
+    return (
+      deep: deep,
+      model: model,
+      dir: '$root/$profile',
+      file: '$root/$profile/$model/'
+          '${deep ? 'DeepSeek-V4.1-Flash-1214-Cloudroom-00001-of-00002.gguf' : name}'
+    );
+  }
+
+  /// Why the engine cannot run [path], or null. The engine opens the files in
+  /// its own folder, so the chosen file has to be the very same one.
+  static Future<String?> _unfit(String path, String root) async {
+    final layout = _layout(path, root);
+    if (layout == null) return 'does not support this model';
+    try {
+      if (!await FileSystemEntity.identical(
+          await File(path).resolveSymbolicLinks(),
+          await File(layout.file).resolveSymbolicLinks())) {
+        return 'is set up for another copy of this model';
+      }
+      if (layout.deep &&
+          !await File(layout.file.replaceFirst('00001', '00002')).exists()) {
+        return 'is missing the second DeepSeek file';
+      }
+    } on FileSystemException {
+      return 'is not set up for this model';
     }
-    if (deep &&
-        (shard == null ||
-            !await FileSystemEntity.identical(
-                await File(shard).resolveSymbolicLinks(),
-                await File('$dir/${target.replaceFirst('00001', '00002')}')
-                    .resolveSymbolicLinks()))) {
-      throw StateError('Engram mismatch');
+    return null;
+  }
+
+  /// Loading takes minutes. [onStarted] gets the engine as soon as its process
+  /// runs, so that a caller which no longer needs it can [close] it; this
+  /// future then fails.
+  ///
+  /// Null when the engine is not installed. The second DeepSeek file always
+  /// comes from the engine's folder, so [shard] is not needed.
+  static Future<LocalMaxxerEngine?> open(
+      String path, String? shard, int context,
+      {LocalMaxxerHardware? hardware,
+      void Function(LocalMaxxerEngine engine)? onStarted,
+      String? root}) async {
+    root ??= LocalMaxxerEngine.root;
+    if (root == null) return null;
+    final unfit = await _unfit(path, root);
+    if (unfit != null) {
+      throw Exception('${LocalMaxxerHardware.errorPrefix} $unfit. '
+          'Choose llama.cpp instead.');
     }
+    final (:deep, :model, :dir, file: _) = _layout(path, root)!;
     hardware ??= await LocalMaxxerHardware.resolve(const []);
     if (deep && hardware.cpuOnly) {
       throw Exception('${LocalMaxxerHardware.errorPrefix} needs a graphics '
@@ -250,11 +324,11 @@ class LocalMaxxerEngine {
       '-p',
       'MemorySwapMax=256M',
       '/usr/bin/env',
-      'LMX_MODELS=$root/$profile',
+      'LMX_MODELS=$dir',
       if (deep) 'PLM_LMX_HOST_KV=1',
       'HOME=$root/sandbox',
       ...hardware.environment,
-      '$root/engine/target/release/lmx-engine',
+      _binary(root),
       'serve',
       '--parent-pid',
       '$pid'
@@ -262,6 +336,7 @@ class LocalMaxxerEngine {
     final engine = LocalMaxxerEngine.fromProcess(
         p, model, context.clamp(2048, deep ? 262144 : 4096));
     try {
+      onStarted?.call(engine);
       await engine
           ._request('load', {}, null)
           .timeout(loadLimit);
@@ -302,6 +377,15 @@ class LocalMaxxerEngine {
         .takeBytes();
   }
 
+  Future<bool> _nextEvent() async {
+    var more = false;
+    try {
+      return more = await _events.moveNext();
+    } finally {
+      if (!more) _deaf = true;
+    }
+  }
+
   Future<String> _request(String type, Map<String, dynamic> fields,
       void Function(String)? emit) async {
     if (_active != null || _closed) throw StateError('LocalMaxxer unavailable');
@@ -311,7 +395,11 @@ class LocalMaxxerEngine {
     var emitted = '';
     _phase = 'waiting for engine or tokenization';
     String? budgetError;
-    if (type == 'generate') _status.begin();
+    if (type == 'generate') {
+      _promptTokens = _completionTokens = null;
+      _truncated = false;
+      _status.begin();
+    }
     final elapsed = Stopwatch()..start();
     try {
       await _send({
@@ -322,7 +410,7 @@ class LocalMaxxerEngine {
         'turbo': true,
         ...fields
       });
-      while (await _events.moveNext()) {
+      while (await _nextEvent()) {
         final e = _events.current;
         if (e['id'] != id) continue;
         _idle.reset();
@@ -344,6 +432,7 @@ class LocalMaxxerEngine {
           final prompt = e['prompt_tokens'] as int;
           final cached = e['prefilled_tokens'] as int;
           final output = fields['max_tokens'] as int;
+          _promptTokens = prompt;
           _phase = 'prefill $cached/$prompt';
           _status.progress(cached, prompt);
           print(
@@ -377,6 +466,10 @@ class LocalMaxxerEngine {
           }
         }
         if (e['type'] == 'done') {
+          _completionTokens = e['stats']?['tokens'] as int?;
+          _truncated = !_stopping &&
+              type == 'generate' &&
+              (_completionTokens ?? 0) >= (fields['max_tokens'] as int);
           if (budgetError != null) throw StateError(budgetError);
           _status.end(stopped: _stopping);
           if (e['stats']?['context_full'] == true) {
@@ -447,11 +540,17 @@ class LocalMaxxerEngine {
     if (_closed || _active == null) return;
     _stopping = true;
     _status.stopping();
-    await _send({'type': 'cancel', 'id': _active});
+    try {
+      await _send({'type': 'cancel', 'id': _active});
+    } catch (_) {} // The process is gone, so the turn ends by itself.
   }
 
-  Future<void> close() async {
-    if (_closed) return;
+  /// Completes when the process is gone, for every caller: a new engine needs
+  /// the memory this one holds.
+  Future<void> close() => _closing ??= _close();
+  Future<void>? _closing;
+
+  Future<void> _close() async {
     _closed = true;
     try {
       await _send({'type': 'shutdown'}).timeout(const Duration(seconds: 2));
@@ -461,6 +560,12 @@ class LocalMaxxerEngine {
       await _process.exitCode.timeout(const Duration(seconds: 5));
     } on TimeoutException {
       _process.kill(ProcessSignal.sigkill);
+      try {
+        await _process.exitCode.timeout(const Duration(seconds: 10));
+      } on TimeoutException {
+        print('[LocalMaxxer] the engine does not exit');
+        return; // Its output stays open, so cancelling would wait forever.
+      }
     }
     await _events.cancel();
   }

@@ -9,6 +9,7 @@ import '../utils/thought_parser.dart';
 import 'artifact_card.dart';
 import 'attachment_preview.dart';
 import 'image_viewer.dart';
+import 'markdown_blocks.dart';
 import 'thought_disclosure.dart';
 import '../core/haptics.dart';
 
@@ -209,9 +210,8 @@ class ChatBubble extends StatelessWidget {
         if (answerContent.isNotEmpty)
           for (final segment in splitArtifacts(answerContent)) ...[
             if (segment.text != null && segment.text!.trim().isNotEmpty)
-              MarkdownBody(
+              MarkdownBlocks(
                 data: segment.text!,
-                selectable: true,
                 styleSheet: answerStyle(context),
               ),
             if (segment.artifact != null)

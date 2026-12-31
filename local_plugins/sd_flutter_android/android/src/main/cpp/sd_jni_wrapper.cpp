@@ -388,15 +388,32 @@ typedef void (*sd_ffi_log_fn)(int level, const char* text);
 static sd_ffi_progress_fn g_ffi_progress = nullptr;
 static sd_ffi_log_fn g_ffi_log = nullptr;
 
+// Dart allows its callbacks only on the thread that is inside the FFI call; on
+// any other thread the VM aborts the app. stable-diffusion.cpp also logs from
+// its own worker threads, so callbacks are active for the calling thread only.
+static thread_local sd_ffi_progress_fn t_ffi_progress = nullptr;
+static thread_local sd_ffi_log_fn t_ffi_log = nullptr;
+
+struct SdFfiCallScope {
+    SdFfiCallScope() {
+        t_ffi_progress = g_ffi_progress;
+        t_ffi_log = g_ffi_log;
+    }
+    ~SdFfiCallScope() {
+        t_ffi_progress = nullptr;
+        t_ffi_log = nullptr;
+    }
+};
+
 static void sd_ffi_progress_trampoline(int step, int steps, float time, void* data) {
-    if (g_ffi_progress) {
-        g_ffi_progress(step, steps, time);
+    if (t_ffi_progress) {
+        t_ffi_progress(step, steps, time);
     }
 }
 
 static void sd_ffi_log_trampoline(enum sd_log_level_t level, const char* text, void* data) {
-    if (g_ffi_log) {
-        g_ffi_log((int)level, text);
+    if (t_ffi_log) {
+        t_ffi_log((int)level, text);
     }
 }
 
@@ -438,6 +455,7 @@ SD_FFI_API void* sd_ffi_init_ex(const char* model_path,
                                 bool enable_mmap,
                                 bool keep_vae_on_cpu,
                                 float max_vram) {
+    SdFfiCallScope callbacks;
     if (g_ffi_sd_ctx) {
         free_sd_ctx(g_ffi_sd_ctx);
         g_ffi_sd_ctx = nullptr;
@@ -535,6 +553,7 @@ SD_FFI_API uint8_t* sd_ffi_generate(void* ctx,
                          size_t* out_size) {
     if (!ctx || !out_size) return nullptr;
     *out_size = 0;
+    SdFfiCallScope callbacks;
 
     sd_img_gen_params_t params;
     sd_img_gen_params_init(&params);
@@ -553,8 +572,9 @@ SD_FFI_API uint8_t* sd_ffi_generate(void* ctx,
 
     if (vae_tiling) {
         params.vae_tiling_params.enabled = true;
-        params.vae_tiling_params.tile_size_x = 64;
-        params.vae_tiling_params.tile_size_y = 64;
+        // In latent units, 8 px each: 64 would be a whole 512 px image.
+        params.vae_tiling_params.tile_size_x = 32;
+        params.vae_tiling_params.tile_size_y = 32;
     }
 
     // Distilled models need CFG=1.0
@@ -569,8 +589,8 @@ SD_FFI_API uint8_t* sd_ffi_generate(void* ctx,
          sample_method, schedule);
 
     // Fire step-0 callback immediately (upstream only calls after step 1 completes)
-    if (g_ffi_progress) {
-        g_ffi_progress(0, steps, 0.0f);
+    if (t_ffi_progress) {
+        t_ffi_progress(0, steps, 0.0f);
     }
 
     LOGI("[FFI] [PHASE] Calling generate_image()...");

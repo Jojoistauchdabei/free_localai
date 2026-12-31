@@ -12,9 +12,7 @@ class _Cluster extends ClusterService {
   void onInit() {}
 
   @override
-  Future<void> refreshLocalGpuDevices({bool benchmark = true}) async {
-    expect(benchmark, isFalse, reason: 'must not put load on the cards');
-  }
+  Future<void> refreshLocalGpuDevices() async {}
 
   @override
   void setLocalGpuSelected(int index, bool selected) {

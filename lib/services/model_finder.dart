@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
@@ -91,10 +92,13 @@ class ModelFinder extends GetxService {
     this.ownModelsDir,
     this.cachePath,
     this.localLimit = const Duration(minutes: 3),
-    this.networkLimit = const Duration(minutes: 5),
+    this.networkLimit = const Duration(minutes: 10),
     this.internetLimit = const Duration(seconds: 30),
     this.listDrives = findDrives,
     @visibleForTesting this.useFind,
+    @visibleForTesting this.wrapCommand,
+    @visibleForTesting this.listLimit = const Duration(minutes: 2),
+    @visibleForTesting this.saveEvery = const Duration(seconds: 20),
   });
 
   static const minBytes = 1000 * 1000 * 1000;
@@ -106,10 +110,19 @@ class ModelFinder extends GetxService {
   final String? ownModelsDir;
   final String? cachePath;
   final Duration localLimit;
+
+  /// For all shares of one server together; the next search goes on there.
   final Duration networkLimit;
   final Duration internetLimit;
   final Future<List<SearchDrive>> Function() listDrives;
   final bool? useFind;
+
+  /// Lets tests make folder listings slow.
+  final List<String> Function(List<String> command)? wrapCommand;
+
+  /// For one folder listing on a network drive.
+  final Duration listLimit;
+  final Duration saveEvery;
 
   final models = <FoundModel>[].obs;
   final searching = false.obs;
@@ -119,8 +132,12 @@ class ModelFinder extends GetxService {
   final _names = <String, String>{};
   final _stops = <void Function()>{};
 
-  /// Roots whose killed search still hangs in the kernel (dead server).
-  final _stuck = <String>{};
+  /// Progress on network drives, by root.
+  final _walks = <String, _Walk>{};
+  Future<void> _saving = Future.value();
+
+  /// Killed searches that still hang in the kernel (dead server), with roots.
+  final _stuck = <Process, String>{};
   Future<void>? _running;
   Timer? _publishTimer;
   String? _ownDir;
@@ -160,8 +177,18 @@ class ModelFinder extends GetxService {
         byDevice.putIfAbsent(drive.device, () => []).add(drive);
       }
       await Future.wait(byDevice.values.map((queue) async {
+        final watch = Stopwatch()..start();
+        var shares = queue.where((d) => d.network && !d.internet).length;
         for (final drive in queue) {
-          if (!_closed) await _searchDrive(drive);
+          if (_closed) return;
+          if (drive.network && !drive.internet) {
+            // One big share must not take the time of the others.
+            final left = networkLimit - watch.elapsed;
+            await _searchDrive(drive, automatic, left ~/ shares--);
+          } else {
+            await _searchDrive(
+                drive, automatic, drive.internet ? internetLimit : localLimit);
+          }
         }
       }));
       if (_closed) return;
@@ -191,7 +218,10 @@ class ModelFinder extends GetxService {
     }
   }
 
-  Future<void> _searchDrive(SearchDrive drive) async {
+  Future<void> _searchDrive(
+      SearchDrive drive, bool automatic, Duration limit) async {
+    final steps = drive.network && !drive.internet;
+    final listed = <String>{};
     final watch = Stopwatch()..start();
     final seen = <String>{};
     void found(_File file) {
@@ -208,21 +238,21 @@ class ModelFinder extends GetxService {
     }
 
     var end = _End.timeout;
-    if (!_stuck.contains(drive.root)) {
-      final limit = drive.internet
-          ? internetLimit
-          : drive.network
-              ? networkLimit
-              : localLimit;
+    if (!_stuck.containsValue(drive.root)) {
       // A dead server shows itself here instead of at the long limit.
-      end = drive.network && await _stillThere(drive.root, [drive.root]) == null
+      end = drive.network &&
+              await _stillThere(drive.root, [drive.root], patient: steps) ==
+                  null
           ? _End.timeout
-          : useFind ?? !Platform.isWindows
-              ? await _run(findCommand(drive), limit, (line) {
-                  final file = _File.parse(line);
-                  if (file != null) found(file);
-                }, stuckKey: drive.root)
-              : await _walk(drive, limit, found);
+          : steps
+              ? await _searchInSteps(drive, automatic, limit, found, listed)
+              : useFind ?? !Platform.isWindows
+                  ? await _run(findCommand(drive), limit, (line) {
+                      final file = _File.parse(line);
+                      if (file != null) found(file);
+                    }, stuckKey: drive.root)
+                  : await _isolate(
+                      _walkTree, [drive.root], drive.skip, limit, found);
     }
     if (_closed) return;
 
@@ -234,13 +264,16 @@ class ModelFinder extends GetxService {
     // on local disks. On a network drive it can mean that the server is gone.
     final sure = end == _End.ok || (end == _End.errors && !drive.network);
     if (unseen.isNotEmpty) {
-      final there =
-          await _stillThere(drive.root, [for (final f in unseen) f.path]);
+      final there = await _stillThere(
+          drive.root, [for (final f in unseen) f.path],
+          patient: steps);
       final mounted = (await listDrives()).any((d) => d.root == drive.root);
       for (final file in unseen) {
         file.available = there != null && there.contains(file.path);
         // Forgotten only when the drive answered and the file is really gone.
-        if (there != null && !file.available && sure && mounted) {
+        final searched =
+            steps ? listed.contains(_folderIn(drive, file.path)) : sure;
+        if (there != null && !file.available && searched && mounted) {
           _files.remove(file.path);
         }
       }
@@ -250,10 +283,183 @@ class ModelFinder extends GetxService {
     _publish();
   }
 
-  /// Which of [paths] exist; null when the drive does not answer.
-  Future<Set<String>?> _stillThere(String root, List<String> paths) async {
-    const limit = Duration(seconds: 5);
-    if (_stuck.contains(root)) return null;
+  /// Searches a network drive folder by folder, several at once and the upper
+  /// folders first. What is still open at the time limit is remembered, so the
+  /// next search goes on there. [listed] gets every folder that was read.
+  Future<_End> _searchInSteps(SearchDrive drive, bool automatic, Duration limit,
+      void Function(_File) found, Set<String> listed) async {
+    final clock = Stopwatch()..start();
+    final saveClock = Stopwatch()..start();
+    final walk = _walks[drive.root] ??= _Walk();
+    final open = walk.open
+      ..removeWhere((path, _) => path != drive.root && _skipped(path, drive));
+    final wholeTree = open.isNotEmpty || !automatic || walk.isOld;
+    if (wholeTree && open.isEmpty) open[drive.root] = 0;
+    // Folders with known models early: that also tells which are gone. In turn
+    // with open ones, or many of them could take all the time of every search.
+    final known = {
+      for (final f in _files.values)
+        if (f.drive == drive.root) _folderIn(drive, f.path)
+    }.toList();
+    final rest = open.keys.toList();
+    final queue = {
+      for (var i = 0; i < max(known.length, rest.length); i++) ...[
+        if (i < known.length) known[i],
+        if (i < rest.length) rest[i],
+      ]
+    };
+    final alone = <String>{};
+    final gio = (useFind ?? Platform.isLinux) &&
+        drive.root.contains('/gvfs/') &&
+        await _hasGio;
+    var batch = 1;
+    var dead = false;
+    bool over() => _closed || dead || clock.elapsed >= limit;
+
+    Future<bool> alive() async =>
+        (await listDrives()).any((d) => d.root == drive.root) &&
+        ((await _stillThere(drive.root, [drive.root], patient: true))
+                ?.isNotEmpty ??
+            false);
+
+    Future<void> list(List<String> folders) async {
+      final watch = Stopwatch()..start();
+      final left = limit - clock.elapsed;
+      final below = <String>[];
+      final end = await _list(
+          drive, folders, left < listLimit ? left : listLimit, found, below.add,
+          gio: gio);
+      // Cut off: the folders stay open.
+      if (_closed || (end == _End.timeout && clock.elapsed >= limit)) return;
+      final failed = end == _End.failed || end == _End.timeout;
+      if (failed && folders.length > 1) {
+        batch = 1;
+        alone.addAll(folders);
+        queue.addAll(folders);
+        return;
+      }
+      // A share that went away also reports missing folders.
+      if (end != _End.ok && !await alive()) {
+        dead = true;
+        return;
+      }
+      if (failed) {
+        final folder = folders.single;
+        final tries = open.remove(folder);
+        if (folder == drive.root) {
+          open[folder] = 0;
+        } else if (tries != null && tries < 2) {
+          open[folder] = tries + 1;
+        }
+        return;
+      }
+      for (final path in below) {
+        if (!open.containsKey(_folderIn(drive, path)) ||
+            open.containsKey(path) ||
+            _skipped(path, drive)) {
+          continue;
+        }
+        open[path] = 0;
+        queue.add(path);
+      }
+      folders.forEach(open.remove);
+      listed.addAll(folders);
+      // Starting a process per folder is too slow for a fast server.
+      if (watch.elapsedMilliseconds < 200) {
+        batch = min(batch * 2, 64);
+      } else if (watch.elapsedMilliseconds > 1000) {
+        batch = max(batch ~/ 2, 1);
+      }
+      if (saveClock.elapsed >= saveEvery) {
+        saveClock.reset();
+        unawaited(_save());
+      }
+    }
+
+    final running = <Future<void>>{};
+    while (true) {
+      while (!over() && queue.isNotEmpty && running.length < _workers) {
+        final size = gio ? 1 : min(batch, (queue.length / _workers).ceil());
+        final folders = <String>[];
+        while (queue.isNotEmpty && folders.length < size) {
+          final next = queue.first;
+          if (alone.contains(next) && folders.isNotEmpty) break;
+          queue.remove(next);
+          if (listed.contains(next) && !open.containsKey(next)) continue;
+          folders.add(next);
+          if (alone.contains(next)) break;
+        }
+        if (folders.isEmpty) continue;
+        late final Future<void> job;
+        job = list(folders).catchError((Object e) {
+          debugPrint('Model search: $e');
+          dead = true;
+        }).whenComplete(() => running.remove(job));
+        running.add(job);
+      }
+      if (running.isEmpty) break;
+      await Future.any(running.toList());
+    }
+    if (_closed || dead) return _End.timeout;
+    if (open.isNotEmpty) return _End.timeout;
+    if (wholeTree) walk.finished = DateTime.now();
+    return _End.ok;
+  }
+
+  /// Reads [folders], not what is below them. "errors" means that some are
+  /// missing, "failed" that some could not be read.
+  Future<_End> _list(SearchDrive drive, List<String> folders, Duration limit,
+      void Function(_File) onFile, void Function(String) onFolder,
+      {required bool gio}) async {
+    if (!(useFind ?? !Platform.isWindows)) {
+      return _isolate(_listFoldersOnly, folders, const [], limit, onFile,
+          onFolder: onFolder);
+    }
+    final command = gio ? _gioCommand(folders.single) : _listCommand(folders);
+    var missing = false;
+    var broken = false;
+    final end = await _run(
+        wrapCommand?.call(command) ?? command,
+        limit,
+        (line) {
+          if (gio) {
+            final entry = parseGioLine(folders.single, line);
+            if (entry == null) return;
+            if (entry.folder) return onFolder(entry.path);
+            onFile(_File(entry.path, entry.size, entry.modified, entry.path,
+                isLink: entry.link));
+          } else if (line.startsWith('/')) {
+            if (!line.contains('\uFFFD')) onFolder(line);
+          } else {
+            final file = _File.parse(line);
+            if (file != null) onFile(file);
+          }
+        },
+        stuckKey: drive.root,
+        onError: (line) {
+          if (line.contains('No such file') ||
+              line.contains('Not a directory')) {
+            missing = true;
+          } else if (!line.contains('Permission denied') &&
+              !line.contains('Operation not permitted')) {
+            broken = true;
+          }
+        });
+    if (end != _End.errors) return end;
+    return broken
+        ? _End.failed
+        : missing
+            ? _End.errors
+            : _End.ok;
+  }
+
+  /// Which of [paths] exist; null when the drive does not answer. A share over
+  /// Wi-Fi needs seconds for one path, hence [patient].
+  Future<Set<String>?> _stillThere(String root, List<String> paths,
+      {bool patient = false}) async {
+    final limit =
+        Duration(seconds: patient ? min(60, 28 + 2 * paths.length) : 5);
+    if (_stuck.containsValue(root)) return null;
     if (useFind ?? !Platform.isWindows) {
       final there = <String>{};
       final end = await _run([
@@ -271,7 +477,7 @@ class ModelFinder extends GetxService {
   /// the kernel, and only another process can be left behind safely.
   Future<_End> _run(
       List<String> command, Duration limit, void Function(String) onLine,
-      {String? stuckKey}) async {
+      {String? stuckKey, void Function(String)? onError}) async {
     final Process process;
     try {
       process = await _startIdle(command);
@@ -282,26 +488,33 @@ class ModelFinder extends GetxService {
     final done = Completer<_End>();
     void stop() {
       if (done.isCompleted) return;
-      if (stuckKey != null) _stuck.add(stuckKey);
+      if (stuckKey != null) _stuck[process] = stuckKey;
       process.kill(ProcessSignal.sigkill);
       done.complete(_End.timeout);
     }
 
     _stops.add(stop);
     final timer = Timer(limit, stop);
-    final errors = process.stderr.listen((_) {}, onError: (_) {});
+    final errors = process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .listen(onError ?? (_) {}, onError: (_) {});
     final output = process.stdout
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
         .listen(onLine, onError: (_) {});
-    final outputDone = output.asFuture<void>();
+    final outputDone =
+        Future.wait([output.asFuture<void>(), errors.asFuture<void>()]);
     unawaited(process.exitCode.then((code) async {
-      if (stuckKey != null) _stuck.remove(stuckKey);
+      _stuck.remove(process);
       if (done.isCompleted) return;
       // Short grace: a leftover child may still hold the pipe open.
-      await outputDone.timeout(const Duration(seconds: 2), onTimeout: () {});
+      await outputDone.timeout(const Duration(seconds: 2),
+          onTimeout: () => const []);
       if (!done.isCompleted) done.complete(code == 0 ? _End.ok : _End.errors);
     }));
+    // The app was closed while the process started.
+    if (_closed) stop();
     final end = await done.future;
     timer.cancel();
     _stops.remove(stop);
@@ -330,8 +543,13 @@ class ModelFinder extends GetxService {
   }
 
   /// Windows: the same search in an isolate, there is no "find" there.
-  Future<_End> _walk(
-      SearchDrive drive, Duration limit, void Function(_File) onFile) async {
+  Future<_End> _isolate(
+      void Function((SendPort, List<String>, List<String>)) entryPoint,
+      List<String> folders,
+      List<String> skip,
+      Duration limit,
+      void Function(_File) onFile,
+      {void Function(String)? onFolder}) async {
     final port = ReceivePort();
     final done = Completer<_End>();
     void finish(_End end) {
@@ -342,13 +560,17 @@ class ModelFinder extends GetxService {
       if (message is List && message.length == 5) {
         onFile(_File(message[0], message[1], message[2], message[3],
             isLink: message[4]));
+      } else if (message is String) {
+        onFolder?.call(message);
+      } else if (message is _End) {
+        finish(message);
       } else {
         // null = finished; the error list of a crashed isolate has 2 entries.
         finish(message == null ? _End.ok : _End.failed);
       }
     });
     final isolate = await Isolate.spawn(
-        _walkTree, (port.sendPort, drive.root, drive.skip),
+        entryPoint, (port.sendPort, folders, skip),
         onError: port.sendPort);
     void stop() {
       isolate.kill(priority: Isolate.immediate);
@@ -407,12 +629,19 @@ class ModelFinder extends GetxService {
         _files[cached.path] = cached;
       }
       _names.addAll((data['names'] as Map).cast<String, String>());
+      for (final MapEntry(:key, :value)
+          in (data['walks'] as Map? ?? const {}).entries) {
+        _walks[key as String] = _Walk.fromJson(value as Map);
+      }
     } catch (e) {
       debugPrint('Model search: cache ignored, $e');
     }
   }
 
-  Future<void> _save() async {
+  /// One after the other: all of them write the same file.
+  Future<void> _save() => _saving = _saving.then((_) => _write());
+
+  Future<void> _write() async {
     try {
       final file = await _cacheFile();
       if (file == null) return;
@@ -422,6 +651,7 @@ class ModelFinder extends GetxService {
       await temp.writeAsString(jsonEncode({
         'files': [for (final f in _files.values) f.toJson()],
         'names': _names,
+        'walks': _walks,
       }));
       await temp.rename(file.path);
     } catch (e) {
@@ -456,6 +686,35 @@ String _basename(String path) => path.split(_separator).last;
 String _dirname(String path) {
   final cut = path.lastIndexOf(_separator);
   return cut <= 0 ? '/' : path.substring(0, cut);
+}
+
+/// The folder of [path]; for "Z:\\model.gguf" the root "Z:\\", not "Z:".
+String _folderIn(SearchDrive drive, String path) {
+  final folder = _dirname(path);
+  return folder.length < drive.root.length ? drive.root : folder;
+}
+
+/// How far the search of one network drive has come.
+class _Walk {
+  _Walk();
+
+  /// Folders still to read, with the number of failed tries.
+  final open = <String, int>{};
+
+  /// When the last search of the whole drive ended.
+  DateTime? finished;
+
+  bool get isOld {
+    final age = finished == null ? null : DateTime.now().difference(finished!);
+    return age == null || age.isNegative || age > const Duration(days: 1);
+  }
+
+  factory _Walk.fromJson(Map m) => _Walk()
+    ..open.addAll((m['open'] as Map).cast<String, int>())
+    ..finished = DateTime.tryParse(m['finished'] as String? ?? '');
+
+  Map<String, Object?> toJson() =>
+      {'open': open, 'finished': finished?.toIso8601String()};
 }
 
 class _File {
@@ -640,6 +899,81 @@ const _skipFromRoot = ['/proc', '/sys', '/dev', '/run', '/boot', '/snap'];
 const _cacheNames = ['.cache', 'Caches'];
 const _modelCaches = ['huggingface', 'llama.cpp', 'lm-studio'];
 
+/// Folder listings at once on a network drive; more were not faster.
+const _workers = 8;
+
+/// Trash, snapshots and thumbnails of a QNAP.
+const _skipOnShares = ['@Recycle', '@Recently-Snapshot', '@Transcode', '.@*'];
+
+/// Below this depth it is a link that leads back up, which a server can hide.
+const _maxDepth = 30;
+
+RegExp _glob(String s) =>
+    RegExp('^${s.split('*').map(RegExp.escape).join('.*')}\$',
+        caseSensitive: false);
+final _skipNameTests = [..._skipNames, ..._skipOnShares].map(_glob).toList();
+final _skipPathTests = _skipPaths.map(_glob).toList();
+
+/// The rules of [findCommand] for one folder.
+bool _skipped(String folder, SearchDrive drive) {
+  final path = folder.replaceAll(_separator, '/');
+  final name = _basename(folder);
+  return drive.skip.contains(folder) ||
+      (drive.root == '/' && _skipFromRoot.contains(path)) ||
+      _skipNameTests.any((t) => t.hasMatch(name)) ||
+      _skipPathTests.any((t) => t.hasMatch(path)) ||
+      _cacheNames.any((c) =>
+          path.contains('/$c/') &&
+          !_modelCaches.any((m) => path.contains('/$c/$m'))) ||
+      '/'.allMatches(path.substring(drive.root.length)).length > _maxDepth;
+}
+
+List<String> _statCommand(String kind, List<String> flags) => Platform.isMacOS
+    ? ['stat', ...flags, '-f', '$kind|%d:%i|%z|%m|%N', '{}', ';']
+    : ['stat', ...flags, '-c', '$kind|%d:%i|%s|%Y|%n', '{}', ';'];
+
+/// Prints the folders in [folders], and *.gguf files as [findCommand] does.
+List<String> _listCommand(List<String> folders) => [
+      'find', ...folders, '-mindepth', '1', '-maxdepth', '1', //
+      '(', '-type', 'd', '-print', ')', '-o', '-iname', '*.gguf', '(',
+      '-type', 'f', '-exec', ..._statCommand('f', const []),
+      '-o', '-type', 'l', '-exec', ..._statCommand('l', const ['-L']), ')',
+    ];
+
+/// For shares of the file manager. "find" asks the server about every single
+/// file there; this gets a folder with all sizes in one answer.
+List<String> _gioCommand(String folder) => [
+      'gio', 'list', '-h', '-a', //
+      'standard::type,standard::size,standard::is-symlink,time::modified',
+      folder,
+    ];
+
+final Future<bool> _hasGio = Process.run('gio', const ['version'])
+    .then((r) => r.exitCode == 0, onError: (_) => false);
+
+/// "name, size, (type), attributes", separated by tabs. Null for what is
+/// neither a folder nor a *.gguf file.
+@visibleForTesting
+({String path, bool folder, int size, int modified, bool link})? parseGioLine(
+    String folder, String line) {
+  final m = RegExp(r'^(.+)\t(\d+)\t\((\w+)\)(?:\t(.*))?$').firstMatch(line);
+  if (m == null || line.contains('\uFFFD')) return null;
+  final link = (m[4] ?? '').contains('is-symlink=TRUE');
+  final isFolder = m[3] == 'directory' && !link;
+  if (!isFolder &&
+      (m[3] != 'regular' || !m[1]!.toLowerCase().endsWith('.gguf'))) {
+    return null;
+  }
+  final time = RegExp(r'time::modified=(\d+)').firstMatch(m[4] ?? '');
+  return (
+    path: '$folder/${m[1]}',
+    folder: isFolder,
+    size: int.parse(m[2]!),
+    modified: int.parse(time?[1] ?? '0'),
+    link: link
+  );
+}
+
 /// Prints one line per *.gguf file, see [_File.parse].
 @visibleForTesting
 List<String> findCommand(SearchDrive drive) {
@@ -659,15 +993,12 @@ List<String> findCommand(SearchDrive drive) {
         for (final m in _modelCaches) ...['!', '-path', '*/$c/$m*'],
       ],
   ];
-  List<String> stat(String kind, List<String> flags) => Platform.isMacOS
-      ? ['stat', ...flags, '-f', '$kind|%d:%i|%z|%m|%N', '{}', ';']
-      : ['stat', ...flags, '-c', '$kind|%d:%i|%s|%Y|%n', '{}', ';'];
   return [
     'find', drive.root, '(', //
     for (final (i, test) in tests.indexed) ...[if (i > 0) '-o', ...test],
     ')', '-prune', '-o', '-iname', '*.gguf', '(',
-    '-type', 'f', '-exec', ...stat('f', const []),
-    '-o', '-type', 'l', '-exec', ...stat('l', const ['-L']), ')',
+    '-type', 'f', '-exec', ..._statCommand('f', const []),
+    '-o', '-type', 'l', '-exec', ..._statCommand('l', const ['-L']), ')',
   ];
 }
 
@@ -675,14 +1006,57 @@ Set<String> _existing(List<String> paths) => paths
     .where((p) => FileSystemEntity.typeSync(p) != FileSystemEntityType.notFound)
     .toSet();
 
-void _walkTree((SendPort, String, List<String>) args) {
-  final (port, root, skip) = args;
-  RegExp glob(String s) =>
-      RegExp('^${s.split('*').map(RegExp.escape).join('.*')}\$',
-          caseSensitive: false);
-  final skipNames = [for (final n in _skipNames) glob(n)];
+/// What [_File] needs, as a message; null when it is not a file.
+List<Object>? _fileMessage(FileSystemEntity entry) {
+  final path = entry.path;
+  final stat = FileStat.statSync(path);
+  if (stat.type != FileSystemEntityType.file) return null;
+  final isLink = entry is Link;
+  return [
+    path,
+    stat.size,
+    stat.modified.millisecondsSinceEpoch ~/ 1000,
+    (isLink ? File(path).resolveSymbolicLinksSync() : path).toLowerCase(),
+    isLink,
+  ];
+}
+
+/// Windows: like [_listCommand].
+void _listFoldersOnly((SendPort, List<String>, List<String>) args) {
+  final (port, folders, _) = args;
+  var end = _End.ok;
+  for (final folder in folders) {
+    try {
+      for (final entry in Directory(folder).listSync(followLinks: false)) {
+        if (entry is Directory) {
+          port.send(entry.path);
+        } else if (entry.path.toLowerCase().endsWith('.gguf')) {
+          try {
+            final message = _fileMessage(entry);
+            if (message != null) port.send(message);
+          } on FileSystemException {
+            // A broken link.
+          }
+        }
+      }
+    } on FileSystemException catch (e) {
+      final code = e.osError?.errorCode;
+      if (code == (Platform.isWindows ? 5 : 13)) continue; // access denied
+      if (code == 2 || code == 3) {
+        if (end == _End.ok) end = _End.errors;
+      } else {
+        end = _End.failed;
+      }
+    }
+  }
+  port.send(end);
+}
+
+void _walkTree((SendPort, List<String>, List<String>) args) {
+  final (port, roots, skip) = args;
+  final skipNames = [for (final n in _skipNames) _glob(n)];
   final skipDirs = {for (final p in skip) p.toLowerCase()};
-  final open = [root];
+  final open = [...roots];
   while (open.isNotEmpty) {
     final dir = open.removeLast();
     final parent = _basename(dir).toLowerCase();
@@ -701,17 +1075,8 @@ void _walkTree((SendPort, String, List<String>) args) {
           }
           open.add(path);
         } else if (name.toLowerCase().endsWith('.gguf')) {
-          final isLink = entry is Link;
-          final stat = FileStat.statSync(path);
-          if (stat.type != FileSystemEntityType.file) continue;
-          port.send([
-            path,
-            stat.size,
-            stat.modified.millisecondsSinceEpoch ~/ 1000,
-            (isLink ? File(path).resolveSymbolicLinksSync() : path)
-                .toLowerCase(),
-            isLink,
-          ]);
+          final message = _fileMessage(entry);
+          if (message != null) port.send(message);
         }
       }
     } on FileSystemException {

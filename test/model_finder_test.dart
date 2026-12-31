@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:privatelm/services/model_finder.dart';
@@ -189,6 +190,214 @@ void main() {
     await back.scan();
     expect(state(back), {'a.gguf': true});
   });
+
+  group('network drive', () {
+    SearchDrive share() => SearchDrive(disk, 'NAS', network: true);
+    List<String> slow(List<String> command) =>
+        ['sh', '-c', 'sleep 0.3; exec "\$@"', 'sh', ...command];
+    ModelFinder net(
+            {bool? find = true,
+            Duration limit = const Duration(minutes: 1),
+            Duration listLimit = const Duration(minutes: 1),
+            Duration saveEvery = const Duration(minutes: 1),
+            List<String> Function(List<String>)? wrap,
+            List<SearchDrive>? drives}) =>
+        ModelFinder(
+            cachePath: cache,
+            useFind: find,
+            networkLimit: limit,
+            listLimit: listLimit,
+            saveEvery: saveEvery,
+            wrapCommand: wrap,
+            listDrives: () async => drives ?? [share()]);
+    List<String> names(ModelFinder f) => [for (final m in f.models) m.name];
+    Map walk() =>
+        jsonDecode(File(cache).readAsStringSync())['walks'][disk] as Map;
+    // The folder arguments of a "find" listing.
+    Iterable<String> foldersOf(List<String> command) =>
+        command.skip(1).takeWhile((a) => a != '-mindepth');
+
+    for (final find in [true, false]) {
+      test('${find ? 'find' : 'isolate'} gives the same models as on a disk',
+          () async {
+        await put('a/b/c/A [x].GGUF');
+        await put('top.gguf');
+        await put('small.gguf', gb);
+        await put('.git/a.gguf');
+        await put('@Recycle/r.gguf');
+        await put('.cache/thumbs/d.gguf');
+        await put('.cache/huggingface/hub/e.gguf');
+        await put('mounted/f.gguf');
+        for (var i = 0; i < 300; i++) {
+          await Directory('$disk/many/$i/x').create(recursive: true);
+        }
+        await put('many/299/x/deep.gguf');
+        await Link('$disk/loop').create(disk);
+        final f = net(find: find, drives: [
+          SearchDrive(disk, 'NAS', network: true, skip: ['$disk/mounted'])
+        ]);
+        await f.scan();
+        expect(names(f), ['A [x].gguf', 'deep.gguf', 'e.gguf', 'top.gguf']);
+        expect(f.results.single.finished, isTrue);
+        expect(walk()['open'], isEmpty);
+      }, skip: Platform.isWindows && find);
+    }
+
+    test('a slow share is read in parallel, finds show up at once', () async {
+      await put('early.gguf');
+      for (var i = 0; i < 24; i++) {
+        await put('d$i/m$i.gguf');
+      }
+      final f = net(wrap: slow);
+      final counts = <int>{};
+      f.models.listen((m) => counts.add(m.length));
+      final watch = Stopwatch()..start();
+      await f.scan();
+      // One after the other: 25 x 0.3 s.
+      expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+      expect(f.models.length, 25);
+      expect(counts, contains(1));
+    });
+
+    test('several short searches finish a share', () async {
+      for (var i = 0; i < 40; i++) {
+        await put('d$i/m$i.gguf');
+      }
+      final read = <String>[];
+      var runs = 0;
+      var known = 0;
+      while (true) {
+        final f = net(
+            limit: const Duration(milliseconds: 1500),
+            wrap: (c) {
+              read.addAll(foldersOf(c));
+              return slow(c);
+            });
+        await f.scan(automatic: true);
+        runs++;
+        expect(f.models.length, greaterThanOrEqualTo(known));
+        expect(f.models.every((m) => m.available), isTrue);
+        known = f.models.length;
+        if (f.results.single.finished) break;
+        expect(walk()['open'], isNotEmpty);
+        expect(runs, lessThan(15));
+      }
+      expect(known, 40);
+      expect(runs, greaterThan(1));
+      expect(read.where((d) => d == disk).length, 1,
+          reason: 'it does not begin again at the top');
+    });
+
+    test('a finished share: known files at every start, all once a day',
+        () async {
+      await put('a/x.gguf');
+      await put('b/y.gguf');
+      await net().scan(automatic: true);
+      await File('$disk/a/x.gguf').delete();
+      await put('c/new.gguf');
+
+      final read = <String>{};
+      final again = net(wrap: (c) {
+        read.addAll(foldersOf(c));
+        return c;
+      });
+      await again.scan(automatic: true);
+      expect(read, {'$disk/a', '$disk/b'});
+      expect(names(again), ['y.gguf']);
+      await again.scan();
+      expect(names(again), ['new.gguf', 'y.gguf']);
+
+      await put('d/later.gguf');
+      final data = jsonDecode(await File(cache).readAsString()) as Map;
+      data['walks'][disk]['finished'] =
+          DateTime.now().subtract(const Duration(hours: 25)).toIso8601String();
+      await File(cache).writeAsString(jsonEncode(data));
+      final nextDay = net();
+      await nextDay.scan(automatic: true);
+      expect(names(nextDay), ['later.gguf', 'new.gguf', 'y.gguf']);
+    });
+
+    test('a folder that never answers does not stop the others', () async {
+      await put('bad/x.gguf');
+      await put('good/y.gguf');
+      List<String> wrap(List<String> c) =>
+          foldersOf(c).contains('$disk/bad') ? ['sleep', '20'] : c;
+      for (final tries in [1, 2, null]) {
+        final f = net(wrap: wrap, listLimit: const Duration(milliseconds: 500));
+        await f.scan(automatic: true);
+        expect(names(f), ['y.gguf']);
+        expect(walk()['open'], tries == null ? isEmpty : {'$disk/bad': tries});
+        expect(f.results.single.finished, tries == null);
+      }
+    });
+
+    test('a share that goes away keeps its open folders and models', () async {
+      await put('a/x.gguf');
+      await put('b/y.gguf');
+      await net().scan();
+      final drives = [share()];
+      final f = net(
+          drives: drives,
+          wrap: (c) {
+            drives.clear();
+            return [
+              'sh',
+              '-c',
+              'echo "x: No such file or directory" >&2; exit 1'
+            ];
+          });
+      await f.scan();
+      expect(names(f), ['x.gguf', 'y.gguf']);
+      expect(f.models.any((m) => m.available), isFalse);
+      expect(walk()['open'], {disk: 0});
+    });
+
+    test('closing the app ends all workers, progress is saved before',
+        () async {
+      for (var i = 0; i < 12; i++) {
+        await put('d$i/m.gguf');
+      }
+      final mark = '47.${pid}1';
+      final f = net(
+          saveEvery: Duration.zero,
+          wrap: (c) => foldersOf(c).contains(disk) ? c : ['sleep', mark]);
+      final scan = f.scan();
+      Future<int> workers() async =>
+          '${(await Process.run('pgrep', ['-fc', 'sleep $mark'])).stdout}'
+                      .trim() ==
+                  '0'
+              ? 0
+              : 1;
+      while (await workers() == 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect((walk()['open'] as Map).length, 12);
+      f.onClose();
+      await scan;
+      expect(await workers(), 0);
+    }, skip: !Platform.isLinux);
+
+    test('shares of the file manager', () async {
+      disk = '$disk/gvfs/smb-share:server=nas,share=llm';
+      await put('a b/M.gguf');
+      final f = net();
+      await f.scan();
+      expect(f.models.single.path, '$disk/a b/M.gguf');
+      expect(f.models.single.size, 2 * gb);
+
+      const end = 'standard::is-symlink=FALSE time::modified=17';
+      expect(parseGioLine('/s', 'a\tb.gguf\t5\t(regular)\t$end'), (
+        path: '/s/a\tb.gguf',
+        folder: false,
+        size: 5,
+        modified: 17,
+        link: false
+      ));
+      expect(parseGioLine('/s', 'dir\t0\t(directory)\t$end')!.folder, isTrue);
+      expect(parseGioLine('/s', 'a.txt\t5\t(regular)\t$end'), isNull);
+    });
+  }, skip: Platform.isWindows);
 
   test('the time limit ends a search and keeps known models', () async {
     await put('x.gguf');

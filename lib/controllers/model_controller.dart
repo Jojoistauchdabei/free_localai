@@ -920,6 +920,7 @@ class ModelController extends GetxController {
       path: path,
       fileBytes: fileBytes,
       isLiteRt: isLiteRt,
+      isLocalMaxxer: engineChoice == 'localmaxxer',
     );
     if (loadAction == _ModelLoadAction.cancel) return;
     if (isLiteRt && !await _confirmLiteRtGpuWarning()) return;
@@ -1091,11 +1092,6 @@ class ModelController extends GetxController {
         ? choices[filename] as String
         : null;
     if (!ask && saved != null) return saved;
-    if (saved != null) {
-      options
-        ..remove(saved)
-        ..insert(0, saved);
-    }
     final context = Get.context;
     if (context == null) return saved ?? 'default';
     if (!context.mounted) return 'cancel';
@@ -1591,7 +1587,16 @@ class ModelController extends GetxController {
     required String path,
     required int fileBytes,
     required bool isLiteRt,
+    bool isLocalMaxxer = false,
   }) async {
+    // LocalMaxxer reads most of the model from the drive and checks the
+    // hardware itself; the estimate below would call every model too large.
+    if (isLocalMaxxer) {
+      return _inference.isModelLoaded.value || _localImage.isModelLoaded.value
+          ? _ModelLoadAction.unloadAndContinue
+          : _ModelLoadAction.continueLoad;
+    }
+
     // Phone cluster: the model is split across phones, so this phone's free
     // memory alone says little. ClusterService checks the whole cluster's
     // memory (and offers this-phone-only when it fits) right before loading.
@@ -1658,13 +1663,13 @@ class ModelController extends GetxController {
               '$contextTokens tokens. A context of $fittingContext tokens '
               'should fit.'
           : 'This model is probably too large for the free memory on this '
-              'phone, even with a small context. Try a smaller model.';
+              'device, even with a small context. Try a smaller model.';
     } else if (isCriticallyLow) {
       warning =
-          'Available RAM is lower than recommended. This can crash the app if Android cannot reserve enough memory.';
+          'Available RAM is lower than recommended. This can crash the app if the system cannot reserve enough memory.';
     } else if (isLargeForRam || isLowRam || isLiteRt) {
       warning =
-          'This can crash the app if Android cannot reserve enough memory for the model.';
+          'This can crash the app if the system cannot reserve enough memory for the model.';
     } else {
       warning = 'Loading local models can use more memory than the file size.';
     }

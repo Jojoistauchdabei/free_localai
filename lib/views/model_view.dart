@@ -1828,7 +1828,7 @@ class _ModelViewState extends State<ModelView> {
         if (problem != null) problem,
         controller.modelSizeLabel(model),
         if (runtime == 'LiteRT' || runtime == 'Tarkh') runtime!,
-        if (variant != null) variant,
+        if (variant != null && variant != found?.location) variant,
         if (!library && controller.isVisionModel(model) && filter != 'vision')
           'Vision',
         if (found != null)

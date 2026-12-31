@@ -86,6 +86,7 @@ class _MarkdownBlocksState extends State<MarkdownBlocks> {
   Widget _body(String block) => MarkdownBody(
         data: block,
         selectable: true,
+        softLineBreak: true,
         styleSheet: widget.styleSheet,
       );
 

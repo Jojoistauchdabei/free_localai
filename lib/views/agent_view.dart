@@ -754,6 +754,7 @@ class _AgentStreamBubble extends StatelessWidget {
                   child: MarkdownBody(
                     data: answer,
                     selectable: true,
+                    softLineBreak: true,
                     styleSheet: ChatBubble.answerStyle(context),
                   ),
                 ),

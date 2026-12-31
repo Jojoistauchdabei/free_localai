@@ -32,6 +32,7 @@ class LoadResult {
 
 class InferenceEngine {
   bool get ggufVisionLoaded => false;
+  bool get supportsJsonSchema => false;
   int get maxParallel => 1;
 
   Future<LoadResult> loadModel({
@@ -39,6 +40,7 @@ class InferenceEngine {
     String? modelRuntime,
     required int contextSize,
     required String deviceTier,
+    bool isTensorSoC = false,
     String liteRtPerformanceMode = 'cpu_safe',
     bool forceLiteRtCpu = true,
     bool clearLiteRtCache = false,
@@ -64,6 +66,7 @@ class InferenceEngine {
     String? imagePath,
     String? audioPath,
     String conversationKey = 'chat:',
+    Map<String, dynamic>? jsonSchema,
     GenerationHandle? handle,
     void Function(String token)? onToken,
   }) async {

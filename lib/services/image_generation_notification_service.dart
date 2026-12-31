@@ -4,9 +4,11 @@ import 'dart:ui';
 
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:get/get.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../core/distribution.dart';
+import 'node_background_service.dart';
 
 class ImageGenerationNotificationService {
   static const int _progressNotificationId = 4201;
@@ -55,7 +57,7 @@ class ImageGenerationNotificationService {
         initialNotificationContent:
             'You can leave the app. We will notify you when it finishes.',
         foregroundServiceNotificationId: _foregroundNotificationId,
-        foregroundServiceTypes: const [AndroidForegroundType.dataSync],
+        foregroundServiceTypes: const [AndroidForegroundType.specialUse],
       ),
       iosConfiguration: IosConfiguration(autoStart: false),
     );
@@ -150,7 +152,7 @@ class ImageGenerationNotificationService {
         ),
       ),
     );
-    FlutterBackgroundService().invoke('stopService');
+    await _releaseService();
   }
 
   Future<void> failed() async {
@@ -170,14 +172,25 @@ class ImageGenerationNotificationService {
         ),
       ),
     );
-    FlutterBackgroundService().invoke('stopService');
+    await _releaseService();
   }
 
   Future<void> cancel() async {
     if (!Platform.isAndroid) return;
     await _notifications.cancel(_progressNotificationId);
+    await _releaseService();
+  }
+
+  /// The background mesh node shares this service, so it must survive an image.
+  Future<void> _releaseService() async {
     await _notifications.cancel(_foregroundNotificationId);
-    FlutterBackgroundService().invoke('stopService');
+    if (Get.isRegistered<NodeBackgroundService>() &&
+        Get.find<NodeBackgroundService>().enabled.value) {
+      Get.find<NodeBackgroundService>()
+          .setStatus('The mesh node keeps running in the background.');
+    } else {
+      FlutterBackgroundService().invoke('stopService');
+    }
   }
 
   Future<void> _showProgress({
@@ -238,6 +251,14 @@ void imageGenerationBackgroundStart(ServiceInstance service) async {
       service.setForegroundNotificationInfo(
         title: 'Image generation running',
         content: content,
+      );
+    });
+    // The node may be switched on while an image is still being made.
+    service.on('nodeStatus').listen((event) {
+      service.setForegroundNotificationInfo(
+        title: event?['title'] as String? ?? 'Mesh node running',
+        content: event?['content'] as String? ??
+            'The mesh node keeps running in the background.',
       );
     });
   }

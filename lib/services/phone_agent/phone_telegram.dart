@@ -23,18 +23,24 @@ class PhoneTelegram extends ChangeNotifier {
   final http.Client Function() _newClient;
   final DateTime Function() now;
 
-  final String pairingCode =
-      '${100000 + Random.secure().nextInt(900000)}';
+  static String _newCode() => '${100000 + Random.secure().nextInt(900000)}';
+  String _code = _newCode();
+  String get pairingCode => _code;
 
   http.Client? _client;
   String _token = '', _chat = '', error = '';
   int _offset = 0, _wrongCodes = 0;
 
+  bool get _locked => _chat.isEmpty && _wrongCodes >= 5;
   bool get running => _client != null;
   String get chat => _chat;
 
   void start(String token, String chat) {
     stop();
+    // Every bot counts its messages on its own.
+    if (token.trim() != _token) _offset = 0;
+    _code = _newCode();
+    _wrongCodes = 0;
     _token = token.trim();
     _chat = chat;
     if (_token.isEmpty) return;
@@ -52,6 +58,8 @@ class PhoneTelegram extends ChangeNotifier {
 
   void unpair() {
     _chat = '';
+    _code = _newCode();
+    _wrongCodes = 0;
     notifyListeners();
   }
 
@@ -79,7 +87,9 @@ class PhoneTelegram extends ChangeNotifier {
           throw const FormatException();
         }
         failures = 0;
-        _fail('');
+        _fail(_locked
+            ? 'Too many wrong codes. Turn Telegram off and on for a new one.'
+            : '');
         final updates = jsonDecode(utf8.decode(response.bodyBytes))['result'];
         for (final update in (updates as List).cast<Map<String, dynamic>>()) {
           _offset = (update['update_id'] as int) + 1;
@@ -113,7 +123,8 @@ class PhoneTelegram extends ChangeNotifier {
       if (now().difference(sent) > const Duration(minutes: 2)) return;
       final text = raw.trim();
       if (_chat.isEmpty) {
-        if (_wrongCodes >= 5) return;
+        // Telegram itself sends /start when a chat with a bot is opened.
+        if (_locked || text == '/start') return;
         if (text.split(RegExp(r'\s+')).last != pairingCode) {
           _wrongCodes++;
           return;
@@ -121,10 +132,13 @@ class PhoneTelegram extends ChangeNotifier {
         _chat = '$id';
         await onPaired(_chat);
         notifyListeners();
-        await send('Paired. Send a task, for example "Open the clock and start '
-            'a 5 minute timer".\n\n/status /screenshot /stop /allow /deny');
+        unawaited(send('Paired. Send a task, for example "Open the clock and '
+            'start a 5 minute timer".\n\n'
+            '/status /screenshot /stop /allow /deny'));
       } else if ('$id' == _chat && text.isNotEmpty) {
-        await onMessage(text);
+        // Not awaited: /stop must arrive while an answer is still being sent.
+        unawaited(onMessage(text).catchError((Object error) =>
+            debugPrint('Phone agent Telegram: ${error.runtimeType}')));
       }
     }
   }
@@ -133,12 +147,15 @@ class PhoneTelegram extends ChangeNotifier {
     final client = _client;
     if (client == null || _chat.isEmpty) return;
     try {
-      await client.post(_url('sendMessage'),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'chat_id': _chat,
-            'text': text.length > 4000 ? '${text.substring(0, 4000)}…' : text,
-          }));
+      await client
+          .post(_url('sendMessage'),
+              headers: {'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'chat_id': _chat,
+                'text':
+                    text.length > 4000 ? '${text.substring(0, 4000)}…' : text,
+              }))
+          .timeout(const Duration(seconds: 20));
     } catch (_) {
       _fail('Telegram cannot be reached.');
     }
@@ -154,7 +171,10 @@ class PhoneTelegram extends ChangeNotifier {
             caption.length > 1000 ? '${caption.substring(0, 1000)}…' : caption
         ..files.add(
             http.MultipartFile.fromBytes('photo', image, filename: 'screen.png'));
-      await (await client.send(request)).stream.drain<void>();
+      await client
+          .send(request)
+          .then((response) => response.stream.drain<void>())
+          .timeout(const Duration(seconds: 60));
     } catch (_) {
       _fail('Telegram cannot be reached.');
     }

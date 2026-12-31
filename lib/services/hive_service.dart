@@ -3,12 +3,30 @@ import 'dart:async';
 import 'package:get/get.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import '../core/constants.dart';
+import 'box_check.dart';
 
 class HiveService extends GetxService {
   /// [store] lets tests keep several devices' data apart.
-  HiveService([HiveInterface? store]) : _store = store ?? Hive;
+  /// [directory] is where [store] keeps its files; damaged parts of a box are
+  /// saved there before Hive removes them.
+  HiveService([HiveInterface? store, this._directory])
+      : _store = store ?? Hive;
+
+  static const boxNames = [
+    AppConstants.chatSessionsBox,
+    AppConstants.chatMessagesBox,
+    AppConstants.tasksBox,
+    AppConstants.settingsBox,
+    AppConstants.agentMeshHostsBox,
+    AppConstants.workspacesBox,
+  ];
 
   final HiveInterface _store;
+  final String? _directory;
+
+  /// Boxes that were damaged at this start.
+  List<DamagedBox> damagedBoxes = const [];
+
   late Box _sessionsBox;
   late Box _messagesBox;
   late Box _tasksBox;
@@ -24,6 +42,10 @@ class HiveService extends GetxService {
   Box get workspacesBox => _workspacesBox;
 
   Future<HiveService> init() async {
+    final directory = _directory;
+    if (directory != null) {
+      damagedBoxes = await saveDamagedBoxes(directory, boxNames);
+    }
     _sessionsBox = await _store.openBox(AppConstants.chatSessionsBox);
     _messagesBox = await _store.openBox(AppConstants.chatMessagesBox);
     _tasksBox = await _store.openBox(AppConstants.tasksBox);
@@ -44,6 +66,19 @@ class HiveService extends GetxService {
     await _settingsBox.deleteAll(obsoleteServerKeys);
     return this;
   }
+
+  /// Waits until everything written so far is on disk.
+  Future<void> flush() => Future.wait([
+        for (final box in [
+          _sessionsBox,
+          _messagesBox,
+          _tasksBox,
+          _settingsBox,
+          _agentMeshHostsBox,
+          _workspacesBox,
+        ])
+          box.flush(),
+      ]);
 
   // ─── Settings helpers ───────────────────────────
 

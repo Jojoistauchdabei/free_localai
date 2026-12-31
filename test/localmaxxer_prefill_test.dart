@@ -189,4 +189,65 @@ while header := sys.stdin.buffer.read(4):
     expect(await first, '');
     expect(await last, '');
   }, skip: !Platform.isLinux, timeout: const Timeout(Duration(seconds: 15)));
+
+  // One request per handler call; `send` answers it.
+  Future<LocalMaxxerEngine> fake(String body) async =>
+      LocalMaxxerEngine.fromProcess(
+          await Process.start('python3', [
+            '-I',
+            '-c',
+            '''
+import json, struct, sys, time
+def raw(data):
+    sys.stdout.buffer.write(struct.pack("<I", len(data)) + data)
+    sys.stdout.buffer.flush()
+def send(kind, **kwargs):
+    raw(json.dumps(dict(type=kind, id=req["id"], **kwargs)).encode())
+while header := sys.stdin.buffer.read(4):
+    req = json.loads(sys.stdin.buffer.read(int.from_bytes(header, "little")))
+$body
+'''
+          ]),
+          'deepseek-v4.1-flash',
+          4096);
+  Future<String> ask(LocalMaxxerEngine engine) => engine.generate([
+        {'role': 'user', 'content': 'hi'},
+      ], 9, null);
+
+  test('Token counts belong to the latest turn', () async {
+    final engine = await fake('''
+    if req["type"] == "shutdown":
+        break
+    if req["id"] == "1":
+        send("gen_start", prompt_tokens=30, prefilled_tokens=10)
+        send("done", stats=dict(tokens=9, context_used=39))
+    else:
+        send("done", stats={})''');
+    addTearDown(engine.close);
+    await ask(engine);
+    expect((engine.promptTokens, engine.completionTokens), (30, 9));
+    expect(engine.truncated, isTrue); // The limit is 9.
+    await ask(engine);
+    expect((engine.promptTokens, engine.completionTokens), (null, null));
+    expect(engine.truncated, isFalse);
+  }, skip: !Platform.isLinux, timeout: const Timeout(Duration(seconds: 15)));
+
+  test('An engine with a broken output counts as dead', () async {
+    final engine = await fake('''
+    if req["type"] == "shutdown":
+        break
+    raw(b"\\xff")''');
+    addTearDown(engine.close);
+    await expectLater(ask(engine), throwsFormatException);
+    expect(engine.isDead, isTrue);
+  }, skip: !Platform.isLinux, timeout: const Timeout(Duration(seconds: 15)));
+
+  test('Every close waits until a hung process is gone', () async {
+    final child = await Process.start('sleep', ['60']);
+    final engine =
+        LocalMaxxerEngine.fromProcess(child, 'deepseek-v4.1-flash', 4096);
+    unawaited(engine.close());
+    await engine.close();
+    expect(Directory('/proc/${child.pid}').existsSync(), isFalse);
+  }, skip: !Platform.isLinux, timeout: const Timeout(Duration(seconds: 15)));
 }

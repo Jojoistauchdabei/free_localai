@@ -5,14 +5,22 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:image/image.dart' as img;
+import 'package:privatelm/controllers/model_controller.dart';
+import 'package:privatelm/core/constants.dart';
+import 'package:privatelm/models/ai_model.dart';
 import 'package:privatelm/services/computer/computer_action.dart';
 import 'package:privatelm/services/computer/computer_agent.dart';
 import 'package:privatelm/services/computer/computer_brain.dart';
 import 'package:privatelm/services/computer/desktop_notice.dart';
 import 'package:privatelm/services/computer/linux_desktop.dart';
+import 'package:privatelm/services/computer/local_brain.dart';
+import 'package:privatelm/services/generation_handle.dart';
+import 'package:privatelm/services/hive_service.dart';
+import 'package:privatelm/services/inference_service.dart';
 import 'package:privatelm/services/computer/uinput_device.dart';
 import 'package:privatelm/widgets/computer_button.dart';
 
@@ -58,6 +66,17 @@ class FakeDesktop implements Desktop {
   void cancel() => cancelled = true;
 }
 
+class FakeInput implements UinputDevice {
+  final chords = <List<int>>[];
+  @override
+  Future<void> pressChord(List<int> codes) async => chords.add(codes);
+  @override
+  void close() {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName}');
+}
+
 class FakeNotice implements ComputerNotice {
   String? choice;
   @override
@@ -68,6 +87,92 @@ class FakeNotice implements ComputerNotice {
   Future<void> close() async {}
   @override
   Future<void> hideApp() async {}
+}
+
+class FakeStore extends HiveService {
+  @override
+  T? getSetting<T>(String key, {T? defaultValue}) => defaultValue;
+  @override
+  Future<void> setSetting(String key, dynamic value) async {}
+}
+
+class FakeInference extends InferenceService {
+  String reply = done;
+  Completer<String>? hang;
+  GenerationHandle? handle;
+  Map<String, dynamic>? schema;
+  List<Map<String, String>>? history;
+  String? prompt, system, image;
+  List<int>? bytes;
+  int reloads = 0;
+
+  void load(int context) {
+    isModelLoaded.value = true;
+    loadedModelName.value = 'eyes.gguf';
+    contextTokensTotal.value = context;
+  }
+
+  @override
+  bool get ggufVisionLoaded => isModelLoaded.value;
+  @override
+  bool get supportsJsonSchema => true;
+  @override
+  Future<String> reloadModel() async {
+    reloads++;
+    load(LocalBrain.minContext);
+    return 'ok';
+  }
+
+  @override
+  Future<String> generate({
+    required String prompt,
+    String? systemPrompt,
+    List<Map<String, String>>? conversationHistory,
+    String source = 'chat',
+    String? conversationId,
+    String? imagePath,
+    String? audioPath,
+    int? maxTokens,
+    double? temperature,
+    List<String> stopSequences = const [],
+    void Function(String token)? onToken,
+    GenerationHandle? handle,
+    Map<String, dynamic>? jsonSchema,
+  }) async {
+    this.prompt = prompt;
+    system = systemPrompt;
+    history = conversationHistory;
+    image = imagePath;
+    bytes = File(imagePath!).readAsBytesSync();
+    schema = jsonSchema;
+    this.handle = handle;
+    if (hang case final hang?) return hang.future;
+    return reply;
+  }
+}
+
+class FakeModels extends GetxController implements ModelController {
+  bool visionFile = true;
+  String? loaded;
+  @override
+  final downloadedFiles = <String>[recommendedVisionFile].obs;
+  @override
+  final availableModels =
+      AppConstants.availableModels.map(AiModel.fromMap).toList().obs;
+  @override
+  bool isDownloaded(String filename) => downloadedFiles.contains(filename);
+  @override
+  bool isVisionFileReady(AiModel model) => visionFile;
+  @override
+  String modelSizeLabel(AiModel model) => '986 MB';
+  @override
+  String visionFileSizeLabel(AiModel model) => '710 MB';
+  @override
+  Future<void> loadModel(String filename, {bool askEngine = true}) async =>
+      loaded = filename;
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('${invocation.memberName}');
 }
 
 class FakeBrain implements ComputerBrain {
@@ -229,6 +334,15 @@ void main() {
       expect(agent.running, isFalse);
     });
 
+    test('scrolling and waiting may repeat', () async {
+      const step = '{"action":"scroll","direction":"down"}';
+      final brain = FakeBrain([for (var i = 0; i < 6; i++) step, done]);
+      await agent.run('x', brain, ComputerPolicy.autonomous);
+      expect(agent.result, 'Fertig');
+      expect(brain.seen.last.last['content'], isNot(contains('repeated')));
+      expect(ComputerAction.parse('{"action":"wait"}').mayRepeat, isTrue);
+    });
+
     test('gives up on unusable replies and endless repetition', () async {
       await agent.run('x', FakeBrain(['no json']), ComputerPolicy.autonomous);
       expect(agent.failed, isTrue);
@@ -237,6 +351,209 @@ void main() {
           ComputerPolicy.autonomous);
       expect(agent.result, contains('kept repeating'));
       expect(desktop.calls.where((c) => c == 'key tab'), hasLength(4));
+    });
+  });
+
+  group('host tools', () {
+    late Directory dir;
+    late FakeInput input;
+    late LinuxDesktop desktop;
+    String read(String name) => File('${dir.path}/$name').readAsStringSync();
+    void tool(String name, String script) {
+      final file = File('${dir.path}/bin/$name')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('#!/bin/bash\ncd "${dir.path}"\n$script\n');
+      Process.runSync('chmod', ['+x', file.path]);
+    }
+
+    setUp(() async {
+      dir = Directory.systemTemp.createTempSync('computer-test-');
+      input = FakeInput();
+      tool('localectl', 'echo "X11 Layout: us"');
+      tool('wl-copy',
+          r'[ "$1" = --primary ] && cat > primary || cat > clip; echo >> writes');
+      tool('wl-paste', r'''
+if [ "$1" = --list-types ]; then
+  echo "text/plain;charset=utf-8"
+else
+  cat clip
+fi''');
+      File('${dir.path}/clip').writeAsStringSync('mine');
+      // The display does not exist, so the real tools could do nothing.
+      desktop = LinuxDesktop(
+          toolTimeout: const Duration(seconds: 2),
+          environment: {
+            'PATH': '${dir.path}/bin:/usr/bin:/bin',
+            'HOME': dir.path,
+            'WAYLAND_DISPLAY': 'computer-test',
+          },
+          createInput: () async => input);
+      await desktop.start();
+    });
+    tearDown(() async {
+      await desktop.stop();
+      dir.deleteSync(recursive: true);
+    });
+
+    test('typing pastes and puts the clipboard back', () async {
+      await desktop.type('hello\n');
+      expect(read('primary'), 'hello');
+      expect(read('clip'), 'mine');
+      expect(input.chords, [
+        [42, 110],
+        [28]
+      ]);
+    });
+
+    test('stop while typing puts the clipboard back', () async {
+      // Slow enough to stop in the middle of the step.
+      tool('wl-copy', r'''
+[ "$1" = --primary ] && exec cat > primary
+cat > clip
+[ "$(cat clip)" = hello ] && sleep 0.5
+exit 0''');
+      final typing = expectLater(desktop.type('hello'), throwsStateError);
+      while (
+          !File('${dir.path}/clip').existsSync() || read('clip') != 'hello') {
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+      await desktop.stop();
+      await typing;
+      expect(read('clip'), 'mine');
+      expect(input.chords, isEmpty);
+    });
+
+    test('a hung tool is killed and a stopped step stays stopped', () async {
+      tool('wl-paste', r'echo $$ > pid; exec sleep 30');
+      final typing = expectLater(desktop.type('hello'), throwsStateError);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await desktop.stop();
+      input = FakeInput(); // The next task uses a new device.
+      await desktop.start();
+      await typing;
+      final pid = read('pid').trim();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(Directory('/proc/$pid').existsSync(), isFalse);
+      expect(File('${dir.path}/writes').existsSync(), isFalse);
+      expect(read('clip'), 'mine');
+      expect(input.chords, isEmpty);
+    });
+
+    test('only the beginning of a launcher error is kept', () async {
+      tool('xdg-open', "head -c 5000000 /dev/zero | tr '\\0' x >&2; exit 1");
+      final result = await desktop.open('computer-test:x');
+      expect(result, startsWith('Could not open'));
+      expect(result.length, lessThan(2100));
+    });
+  }, skip: !Platform.isLinux);
+
+  group('model in PrivateLM', () {
+    late FakeInference inference;
+    setUp(() {
+      Get.put<HiveService>(FakeStore());
+      inference = FakeInference();
+      Get.put<InferenceService>(inference);
+    });
+    tearDown(Get.reset);
+
+    test('gets the screenshot and the action format', () async {
+      inference.load(LocalBrain.minContext);
+      final brain = LocalBrain(inference);
+      final reply = await brain.next([
+        {'role': 'system', 'content': 's'},
+        {'role': 'user', 'content': 'goal'},
+        {'role': 'assistant', 'content': 'a'},
+        {'role': 'user', 'content': 'u'},
+      ], Uint8List.fromList([1, 2]));
+      expect(reply, done);
+      expect((inference.system, inference.prompt), ('s', 'u'));
+      expect(inference.history!.map((m) => m['content']), ['goal', 'a']);
+      expect(inference.schema, ComputerAction.schema);
+      expect(inference.bytes, [1, 2]);
+      expect(File(inference.image!).parent.existsSync(), isFalse);
+
+      inference.reply = 'ERROR: broken';
+      await expectLater(
+          brain.next([
+            {'role': 'system', 'content': 's'},
+            {'role': 'user', 'content': 'goal'},
+          ], Uint8List(1)),
+          throwsStateError);
+    });
+
+    test('stop cancels only its own request', () async {
+      inference
+        ..load(LocalBrain.minContext)
+        ..hang = Completer();
+      final run =
+          agent.run('x', LocalBrain(inference), ComputerPolicy.autonomous);
+      while (inference.handle == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+      agent.stop();
+      await run;
+      expect(inference.handle!.isCancelled, isTrue);
+      expect(agent.result, 'Stopped.');
+      inference.hang!.complete('ERROR: Generation was stopped.');
+    });
+
+    test('old steps make room for the context window', () {
+      final messages = [
+        {'role': 'system', 'content': 's'},
+        {'role': 'user', 'content': 'goal'},
+        for (var i = 0; i < 20; i++) ...[
+          {'role': 'assistant', 'content': 'a$i'},
+          {'role': 'user', 'content': '$i ${'x' * 3000}'},
+        ],
+      ];
+      final short = LocalBrain.fit(messages, LocalBrain.minContext);
+      expect(short.length, lessThan(messages.length));
+      expect(short.take(2), messages.take(2));
+      expect(short[2]['role'], 'assistant');
+      expect(short.last, messages.last);
+      expect(LocalBrain.fit(messages, 1 << 20), messages);
+    });
+
+    test('says which model to download when there is none', () async {
+      final local = await findLocalVision();
+      expect(local.brain, isNull);
+      expect(local.note, contains('Qwen2-VL'));
+    });
+
+    test('offers to load a vision model from disk, with its size', () async {
+      final models = FakeModels();
+      Get.put<ModelController>(models);
+      final option = (await findLocalVision()).options.single;
+      expect(option.label, contains('986 MB + 710 MB vision'));
+      expect(models.loaded, isNull);
+      await option.load();
+      expect(models.loaded, recommendedVisionFile);
+
+      models.visionFile = false;
+      final missing = await findLocalVision();
+      expect(missing.options, isEmpty);
+      expect(missing.note, contains('Download the vision file of Qwen2-VL'));
+    });
+
+    testWidgets('a small context is raised on request, then it comes first',
+        (tester) async {
+      inference.load(2048);
+      final other = FakeBrain([done]);
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: ComputerButton(
+                  draft: TextEditingController(text: 'Say hi'),
+                  agent: agent,
+                  brains: () async => [other]))));
+      await tester.tap(find.byTooltip('Use my computer'));
+      await tester.pumpAndSettle();
+      expect(find.text('Fake'), findsOneWidget);
+      await tester.tap(find.text('Reload eyes.gguf'));
+      await tester.pumpAndSettle();
+      expect(inference.reloads, 1);
+      expect(find.text('eyes.gguf (in PrivateLM)'), findsOneWidget);
+      expect(find.text('Reload eyes.gguf'), findsNothing);
+      expect(find.text('Ask before every step'), findsOneWidget);
     });
   });
 

@@ -18,7 +18,7 @@ class AppTheme {
     final surfaceHigh = isDark ? const Color(0xFF2C2C2E) : const Color(0xFFE5E5EA);
     final card = isDark ? const Color(0xFF1C1C1E) : Colors.white;
     final textPrimary = isDark ? Colors.white : Colors.black;
-    final textMuted = isDark ? const Color(0xFF8E8E93) : const Color(0xFF8E8E93);
+    final textMuted = isDark ? const Color(0xFF8E8E93) : const Color(0xFF6E6E73);
     final separator = isDark
         ? Colors.white.withValues(alpha: 0.08)
         : Colors.black.withValues(alpha: 0.08);

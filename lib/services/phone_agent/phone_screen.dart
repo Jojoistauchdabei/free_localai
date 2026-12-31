@@ -17,6 +17,7 @@ class ScreenNode {
     this.checkable = false,
     this.checked = false,
     this.password = false,
+    this.focused = false,
     this.enabled = true,
     this.left = 0,
     this.top = 0,
@@ -36,6 +37,7 @@ class ScreenNode {
         checkable: map['checkable'] == true,
         checked: map['checked'] == true,
         password: map['password'] == true,
+        focused: map['focused'] == true,
         enabled: map['enabled'] != false,
         left: map['left'] as int? ?? 0,
         top: map['top'] as int? ?? 0,
@@ -51,6 +53,7 @@ class ScreenNode {
       checkable,
       checked,
       password,
+      focused,
       enabled;
 
   String get label => (text.trim().isNotEmpty ? text : description).trim();
@@ -80,14 +83,28 @@ class ScreenNode {
 
 /// One line the model can refer to by number.
 class ScreenItem {
-  const ScreenItem(this.node, this.labels);
+  const ScreenItem(this.node, this.labels, this.fullText);
 
   final ScreenNode node;
 
   /// The own label, or the texts a clickable row absorbed.
   final List<String> labels;
 
+  /// Everything written on it, not shortened. Decides about permissions.
+  final String fullText;
+
   String get label => labels.join(' · ');
+
+  /// Unnamed icons all have the same text, so those must also be in place.
+  bool sameAs(ScreenItem other) =>
+      fullText == other.fullText &&
+      node.packageName == other.node.packageName &&
+      node.className == other.node.className &&
+      (fullText.isNotEmpty ||
+          (node.left == other.node.left &&
+              node.top == other.node.top &&
+              node.right == other.node.right &&
+              node.bottom == other.node.bottom));
 
   @override
   String toString() => line();
@@ -199,10 +216,17 @@ class PhoneScreen {
     return clean.length <= 40 ? clean : '${clean.substring(0, 39)}…';
   }
 
+  static String _full(ScreenNode node) {
+    final other = node.editable || node.description.trim() == node.label
+        ? ''
+        : node.description.trim();
+    return [node.label, if (other.isNotEmpty) other].join(' · ');
+  }
+
   /// Settings-style rows are an unlabelled clickable box around a title and a
   /// subtitle. Both texts become the row's label, so each row is one line.
   static List<ScreenItem> _items(List<ScreenNode> nodes) {
-    final rows = <int, List<String>>{};
+    final rows = <int, List<ScreenNode>>{};
     final absorbed = <int>{};
     final boxes = nodes
         .where((n) => n.clickable && n.label.isEmpty && !n.editable)
@@ -220,7 +244,7 @@ class PhoneScreen {
       ];
       // More than title, subtitle and value is a container, not a row.
       if (inside.isEmpty || inside.length > 3) continue;
-      rows[box.index] = [for (final node in inside) _clip(node.label)];
+      rows[box.index] = inside;
       absorbed.addAll(inside.map((node) => node.index));
     }
     return [
@@ -231,8 +255,11 @@ class PhoneScreen {
                 node.interactive))
           ScreenItem(
               node,
-              rows[node.index] ??
-                  [if (node.label.isNotEmpty) _clip(node.label)]),
+              [
+                for (final part in rows[node.index] ?? [node])
+                  if (part.label.isNotEmpty) _clip(part.label),
+              ],
+              (rows[node.index] ?? [node]).map(_full).join(' · ')),
     ];
   }
 }

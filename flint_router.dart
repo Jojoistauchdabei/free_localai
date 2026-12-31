@@ -13,6 +13,8 @@ int positive(String key, int fallback) {
 
 final limit = positive('FLINT_QUEUE_SIZE', 32);
 final wait = Duration(seconds: positive('FLINT_QUEUE_SECONDS', 120));
+// Without streaming nothing arrives until the whole answer is finished.
+final answerWait = Duration(seconds: positive('FLINT_ANSWER_SECONDS', 600));
 const idle = Duration(seconds: 120);
 const maxBytes = 8 * 1024 * 1024;
 final nodes = (env['FLINT_NODES'] ?? 'http://127.0.0.1:8081')
@@ -59,6 +61,9 @@ class Node {
     return data['status'] == 'ok' && data['loaded'] != false;
   }
 }
+
+/// The node is alive but could not answer this request.
+class UpstreamError implements Exception {}
 
 class Job {
   Job(this.req, this.body);
@@ -113,9 +118,9 @@ class Job {
       final accept = req.headers['accept'];
       if (accept != null) out.headers.set('accept', accept);
       out.add(body);
-      final result = await out.close().timeout(idle);
+      final result = await out.close().timeout(answerWait);
       if (result.statusCode >= 500) {
-        throw HttpException('Upstream ${result.statusCode}');
+        throw UpstreamError();
       }
       final response = req.response;
       response.statusCode = result.statusCode;
@@ -128,15 +133,20 @@ class Job {
       await response.addStream(result.timeout(idle));
       await response.close();
       node.successes++;
-    } catch (_) {
+    } catch (e) {
       if (!done) {
         node.failures++;
-        node.up = false;
+        // Only a broken connection means the node is gone. One bad or slow
+        // request must not take every replica down.
+        if (e is SocketException || e is HttpException) node.up = false;
         if (committed) {
           // A second response could duplicate already delivered tokens.
           try {
             await req.response.close();
           } catch (_) {}
+        } else if (e is TimeoutException) {
+          // Another node would need just as long.
+          fail(504, 'Answer took too long');
         } else {
           retry = req.uri.path == '/v1/chat/completions' || req.method == 'GET';
           if (!retry) fail(502, 'Upstream failed');

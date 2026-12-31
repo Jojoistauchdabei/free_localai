@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'think_filter.dart';
+
 typedef JsonObject = Map<String, dynamic>;
 typedef ToolTurn = ({String content, List<JsonObject> calls});
 
@@ -152,6 +154,17 @@ void _checkSize(int size, int? min, int? max) {
   if (min != null && size < min || max != null && size > max) _invalid();
 }
 
+/// Text may arrive as a list of text parts, which is the same to the model.
+dynamic _content(dynamic value) {
+  if (value is! List) return value;
+  return value.map((part) {
+    if (part is! Map || part['type'] != 'text' || part['text'] is! String) {
+      _invalid();
+    }
+    return part['text'] as String;
+  }).join('\n');
+}
+
 class ToolRequest {
   final messages = <JsonObject>[];
   final tools = <JsonObject>[];
@@ -245,7 +258,7 @@ class ToolRequest {
     for (final raw in history) {
       final m = _map(raw);
       final role = m['role'];
-      final content = m['content'];
+      final content = _content(m['content']);
       if (m.containsKey('function_call') ||
           role != 'assistant' && m.containsKey('tool_calls') ||
           role != 'tool' && m.containsKey('tool_call_id')) {
@@ -329,12 +342,10 @@ class ToolRequest {
 
   ToolTurn validate(ToolTurn turn) {
     var content = turn.content.trimLeft();
-    while (content.startsWith('<think>')) {
-      final end = content.indexOf('</think>');
-      if (end < 0) _invalid();
-      content = content.substring(end + '</think>'.length).trimLeft();
+    while (content.contains('</think>')) {
+      content = ThinkFilter.split(content).answer;
     }
-    if (content.contains('</think>')) _invalid();
+    if (content.startsWith('<think>')) _invalid();
     if (content.startsWith('ERROR:') ||
         RegExp(r'<(?:tool_call|function=|parameter=|\|tool_call)')
             .hasMatch(content)) {

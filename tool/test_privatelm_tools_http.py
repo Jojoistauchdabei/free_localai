@@ -295,6 +295,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         turn = self.answer['choices'][0]
         turn['finish_reason'] = 'length'
         await self.send(422)
+        turn['message']['content'] = 'A long answer'
+        await self.send()
         turn['finish_reason'] = 'stop'
         self.answer['choices'].append(turn)
         await self.send(422)

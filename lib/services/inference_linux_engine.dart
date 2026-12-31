@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart' as ffi;
 import 'package:llama_flutter_android/llama_flutter_android.dart'
@@ -21,8 +22,11 @@ String get kBridgeLibrary =>
 
 DynamicLibrary? _cachedDylib;
 
+/// Only tests change this.
+String bridgeLibraryPath = kBridgeLibrary;
+
 DynamicLibrary _openBridge() {
-  return _cachedDylib ??= DynamicLibrary.open(kBridgeLibrary);
+  return _cachedDylib ??= DynamicLibrary.open(bridgeLibraryPath);
 }
 
 // ── FFI signatures ──────────────────────────────────────────────────────────
@@ -293,7 +297,9 @@ class PlmBridge {
   // callers fall back to plain text instead of faking tool support.
   static final _GenJsonStartD? genJsonStart = _lookupGenJsonStart();
   static final _GenReadD? _genToolCalls = _lookupGenToolCalls();
-  static final _GenQueryD? _genTokens = _lookupGenTokens();
+  static final _GenQueryD? _genTokens = _lookupGenQuery('plm_gen_tokens');
+  static final _GenQueryD? _genPromptTokens =
+      _lookupGenQuery('plm_gen_prompt_tokens');
   static _GenQueryD genState =
       _dylib.lookupFunction<_GenQueryC, _GenQueryD>('plm_gen_state');
   static _GenQueryD genWaiting =
@@ -359,13 +365,52 @@ class PlmBridge {
     }
   }
 
-  static _GenQueryD? _lookupGenTokens() {
+  static _GenQueryD? _lookupGenQuery(String symbol) {
     try {
-      return _dylib.lookupFunction<_GenQueryC, _GenQueryD>('plm_gen_tokens');
+      return _dylib.lookupFunction<_GenQueryC, _GenQueryD>(symbol);
     } catch (_) {
       return null;
     }
   }
+
+  // Images and schemas: missing in older bridge libraries.
+  static final void Function(Pointer<ffi.Utf8>)? _setMmproj = _optional(() =>
+      _dylib.lookupFunction<Void Function(Pointer<ffi.Utf8>),
+          void Function(Pointer<ffi.Utf8>)>('plm_set_mmproj'));
+  static final _CountD? _visionLoaded = _optional(
+      () => _dylib.lookupFunction<_CountC, _CountD>('plm_vision_loaded'));
+  static final _LastErrorD? _visionError = _optional(() =>
+      _dylib.lookupFunction<_LastErrorC, _LastErrorD>('plm_vision_error'));
+  static final _CountD? _jsonSchema = _optional(() =>
+      _dylib.lookupFunction<_CountC, _CountD>('plm_supports_json_schema'));
+
+  static T? _optional<T>(T Function() lookup) {
+    try {
+      return lookup();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Projector for the next load. An empty path loads text only.
+  static void setMmproj(String path) {
+    final ptr = path.toNativeUtf8();
+    _setMmproj?.call(ptr);
+    ffi.calloc.free(ptr);
+  }
+
+  static bool get visionLoaded =>
+      genJsonStart != null && _visionLoaded?.call() == 1;
+
+  static String get visionError {
+    final error = _visionError;
+    return error == null
+        ? 'this engine build cannot read images'
+        : _read(error());
+  }
+
+  static bool get supportsJsonSchema =>
+      genJsonStart != null && _jsonSchema?.call() == 1;
 
   static bool get supportsTools =>
       genJsonStart != null && _genToolCalls != null && _genTokens != null;
@@ -418,9 +463,17 @@ class LinuxGeneration {
   Pointer<Uint8> _buffer = nullptr;
   bool _closed = false;
 
-  /// Tool calls and token count, set when the engine finished this answer.
+  /// Tool calls, set when the engine finished this answer.
   String toolCallsJson = '[]';
-  int tokens = 0;
+
+  /// Token counts, set when this answer ended. Null with an older bridge.
+  int? tokens;
+  int? promptTokens;
+
+  static int? _count(_GenQueryD? query, int id) {
+    final n = query?.call(id) ?? -1;
+    return n < 0 ? null : n;
+  }
 
   /// Decoded as one stream: a character can be split across two tokens.
   late final Stream<String> stream =
@@ -452,7 +505,6 @@ class LinuxGeneration {
             allowMalformed: true));
       } else if (_tools) {
         toolCallsJson = PlmBridge.toolCallsJson(_id);
-        tokens = PlmBridge._genTokens!(_id);
       }
       _close();
       unawaited(_bytes.close());
@@ -463,6 +515,8 @@ class LinuxGeneration {
     if (_closed) return;
     _closed = true;
     _timer?.cancel();
+    tokens = _count(PlmBridge._genTokens, _id);
+    promptTokens = _count(PlmBridge._genPromptTokens, _id);
     PlmBridge.genRelease(_id);
     if (_buffer != nullptr) ffi.calloc.free(_buffer);
     _buffer = nullptr;
@@ -495,6 +549,16 @@ class LinuxInferenceMetrics {
 class LinuxLlamaEngine {
   final _progressController = StreamController<double>.broadcast();
   Timer? _loadTimer;
+  Completer<String?>? _loading;
+
+  /// The native side is still freeing a model. Its calls must wait: they
+  /// would block the UI or read a context that is going away.
+  static Future<void>? _freeing;
+  static Future<void> settled() async {
+    while (_freeing != null) {
+      await _freeing;
+    }
+  }
 
   double _lastEmittedProgress = 0.0;
 
@@ -503,14 +567,16 @@ class LinuxLlamaEngine {
   static const defaultParallel = 4;
 
   /// Slots the loaded model really has.
-  int get parallel => PlmBridge.parallel().clamp(1, 16);
+  int get parallel =>
+      _freeing != null ? 1 : PlmBridge.parallel().clamp(1, 16);
 
   /// llama.cpp load progress, 0..1.
   Stream<double> get loadProgress => _progressController.stream;
 
-  bool get isModelLoaded => PlmBridge.isLoaded() == 1;
+  bool get isModelLoaded => _freeing == null && PlmBridge.isLoaded() == 1;
 
   LinuxInferenceMetrics? get inferenceMetrics {
+    if (_freeing != null) return null;
     final promptTokens = PlmBridge.promptEvalTokens;
     final promptMs = PlmBridge.promptEvalMs;
     final decodeTokens = PlmBridge.decodeEvalTokens;
@@ -699,11 +765,14 @@ class LinuxLlamaEngine {
     int prefixReuse = -1,
     int parallel = defaultParallel,
   }) async {
+    if (_freeing != null) await settled();
     PlmBridge.setQuiet(1);
     PlmBridge.setParallel(parallel);
     if (prefixReuse >= 0) {
       PlmBridge.setPrefixReuse?.call(prefixReuse);
     }
+
+    PlmBridge.setMmproj(mmprojPath ?? '');
 
     final pathPtr = modelPath.toNativeUtf8();
     final hasMmproj = (mmprojPath ?? '').isNotEmpty;
@@ -764,7 +833,7 @@ class LinuxLlamaEngine {
     if (hasExtraShard) ffi.calloc.free(extraShardPtr);
     if (rc != 0) return PlmBridge.lastErrorString();
 
-    final completer = Completer<String?>();
+    final completer = _loading = Completer<String?>();
     _lastEmittedProgress = 0.0;
     _loadTimer?.cancel();
     _loadTimer = Timer.periodic(const Duration(milliseconds: 120), (timer) {
@@ -849,12 +918,18 @@ class LinuxLlamaEngine {
   /// (including assistant tool_calls and tool results). [tools] is the OpenAI
   /// tools array; when null or empty no schema is offered.
   ///
-  /// Only parsed message content is streamed, never tool-call syntax. The
-  /// calls are in [LinuxGeneration.toolCallsJson] once the stream closed.
+  /// Only parsed message content is streamed, never tool-call syntax.
+  /// A [jsonSchema] forces the answer into that form. Message content may be
+  /// a list of OpenAI text and image_url parts when vision is loaded.
+  /// [localFiles] lets file:// images be read; never set it for messages that
+  /// came from another program or device.
+  /// The calls are in [LinuxGeneration.toolCallsJson] once the stream closed.
   LinuxGeneration generateChatJson({
     required List<Map<String, dynamic>> messages,
     List<Map<String, dynamic>>? tools,
     String toolChoice = 'auto',
+    Map<String, dynamic>? jsonSchema,
+    bool localFiles = false,
     required int maxTokens,
     required double temperature,
     required double topP,
@@ -868,6 +943,12 @@ class LinuxLlamaEngine {
       'messages': messages,
       'tools': tools,
       'tool_choice': toolChoice,
+      // A schema wants the answer itself, not a reasoning phase before it.
+      if (jsonSchema != null) ...{
+        'json_schema': jsonSchema,
+        'enable_thinking': false,
+      },
+      if (localFiles) 'local_files': true,
     }).toNativeUtf8();
     final int id;
     try {
@@ -881,13 +962,14 @@ class LinuxLlamaEngine {
   }
 
   Future<void> resetConversation() async {
+    if (_freeing != null) return;
     // Drops the cached prefixes of finished chats.
     PlmBridge.resetConversationNative?.call();
   }
 
   Future<ContextInfo?> getContextInfo() async {
     try {
-      if (PlmBridge.isLoaded() != 1) return null;
+      if (!isModelLoaded) return null;
       return ContextInfo(
         tokensUsed: PlmBridge.tokensUsed(),
         contextSize: PlmBridge.contextSize(),
@@ -1011,11 +1093,31 @@ class LinuxLlamaEngine {
   Future<void> dispose() async {
     _loadTimer?.cancel();
     _loadTimer = null;
-    unawaited(_progressController.close());
+    final loading = _loading;
+    _loading = null;
     try {
-      PlmBridge.free();
+      // Freeing waits for the engine's current step, which can take many
+      // seconds, so it must not run on the UI isolate.
+      await settled();
+      final done = Completer<void>();
+      _freeing = done.future;
+      try {
+        PlmBridge.stop(); // also ends a load that is still running
+        await _freeAside(bridgeLibraryPath);
+      } finally {
+        _freeing = null;
+        done.complete();
+      }
     } catch (_) {}
+    if (loading != null && !loading.isCompleted) {
+      loading.complete('The load was cancelled.');
+    }
   }
+
+  static Future<void> _freeAside(String library) => Isolate.run(() {
+        bridgeLibraryPath = library;
+        PlmBridge.free();
+      });
 }
 
 /// MEMORYSTATUS layout (GlobalMemoryStatusEx, kernel32).

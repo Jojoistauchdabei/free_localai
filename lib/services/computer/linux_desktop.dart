@@ -47,14 +47,21 @@ abstract class Desktop {
 
 /// The user's real Linux desktop, with the user's own permissions.
 class LinuxDesktop implements Desktop {
-  LinuxDesktop({this.commandTimeout = const Duration(minutes: 2)});
+  LinuxDesktop({
+    this.commandTimeout = const Duration(minutes: 2),
+    this.toolTimeout = const Duration(seconds: 15),
+    Map<String, String>? environment,
+    Future<UinputDevice> Function()? createInput,
+  })  : _env = hostEnvironment(environment ?? Platform.environment),
+        _createInput = createInput ?? UinputDevice.create;
 
-  final Duration commandTimeout;
+  final Duration commandTimeout, toolTimeout;
+  final Map<String, String> _env;
+  final Future<UinputDevice> Function() _createInput;
   UinputDevice? _input;
   Directory? _temp;
   Process? _command;
   String _layout = 'us';
-  late final Map<String, String> _env = hostEnvironment(Platform.environment);
 
   static bool get isSupported => Platform.isLinux;
   bool get _wayland => (_env['WAYLAND_DISPLAY'] ?? '').isNotEmpty;
@@ -74,13 +81,26 @@ class LinuxDesktop implements Desktop {
   }
 
   Future<ProcessResult> _run(String tool, List<String> args,
-          {Encoding? output = utf8}) =>
-      Process.run(tool, args,
-              environment: _env,
-              includeParentEnvironment: false,
-              stdoutEncoding: output,
-              stderrEncoding: const Utf8Codec(allowMalformed: true))
-          .timeout(const Duration(seconds: 15));
+      {Encoding? output = utf8}) async {
+    final process = await Process.start(tool, args,
+        environment: _env, includeParentEnvironment: false);
+    unawaited(process.stdin.close());
+    final stdout = process.stdout
+        .fold(BytesBuilder(copy: false), (all, part) => all..add(part));
+    final stderr = process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .join();
+    try {
+      final (bytes, errors, code) =
+          await (stdout, stderr, process.exitCode).wait.timeout(toolTimeout);
+      final data = bytes.takeBytes();
+      return ProcessResult(process.pid, code,
+          output == null ? data : output.decode(data), errors);
+    } on TimeoutException {
+      process.kill(ProcessSignal.sigkill);
+      rethrow;
+    }
+  }
 
   String? _which(String tool) {
     for (final dir in (_env['PATH'] ?? '/usr/bin').split(':')) {
@@ -93,7 +113,7 @@ class LinuxDesktop implements Desktop {
   Future<void> start() async {
     _temp = await Directory.systemTemp.createTemp('privatelm-computer-');
     _layout = await _detectLayout();
-    _input = await UinputDevice.create();
+    _input = await _createInput();
   }
 
   @override
@@ -206,20 +226,34 @@ class LinuxDesktop implements Desktop {
   /// not. The previous clipboard is put back afterwards.
   @override
   Future<void> type(String text) async {
+    // Stop closes the device but cannot interrupt this method. Holding on to
+    // the device keeps a stopped step from typing into the next task.
+    final device = _device;
+    void checkRunning() {
+      if (!identical(device, _input)) throw StateError('Typing was stopped.');
+    }
+
     final submit = text.endsWith('\n');
     final body = submit ? text.substring(0, text.length - 1) : text;
     if (body.isNotEmpty) {
       final previous = await _readClipboard();
-      await _writeClipboard(utf8.encode(body), primary: true);
-      await _writeClipboard(utf8.encode(body));
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-      await key('shift+insert');
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-      if (previous != null) {
-        await _writeClipboard(previous.$2, type: previous.$1);
+      checkRunning();
+      try {
+        await _writeClipboard(utf8.encode(body), primary: true);
+        checkRunning();
+        await _writeClipboard(utf8.encode(body));
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        checkRunning();
+        await device.pressChord(parseKeyChord('shift+insert'));
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      } finally {
+        if (previous != null) {
+          await _writeClipboard(previous.$2, type: previous.$1);
+        }
       }
     }
-    if (submit) await key('enter');
+    checkRunning();
+    if (submit) await device.pressChord(parseKeyChord('enter'));
   }
 
   Future<(String, List<int>)?> _readClipboard() async {
@@ -272,11 +306,19 @@ class LinuxDesktop implements Desktop {
       throw StateError('Typing needs '
           '${_wayland ? 'wl-copy (package wl-clipboard)' : 'xclip'}.');
     }
-    process.stdin.add(data);
-    await process.stdin.close();
     // The tool stays in the background to serve the clipboard; only the
     // foreground process is awaited, not its inherited output pipes.
-    final code = await process.exitCode.timeout(const Duration(seconds: 5));
+    Future<int> write() async {
+      process.stdin.add(data);
+      await process.stdin.close();
+      return process.exitCode;
+    }
+
+    final code =
+        await write().timeout(const Duration(seconds: 5), onTimeout: () {
+      process.kill(ProcessSignal.sigkill);
+      return -1;
+    });
     if (code != 0) throw StateError('Could not write to the clipboard.');
   }
 
@@ -308,7 +350,14 @@ class LinuxDesktop implements Desktop {
     final error = StringBuffer();
     process.stderr
         .transform(const Utf8Decoder(allowMalformed: true))
-        .listen(error.write);
+        .listen((text) {
+      // The opened program inherits this pipe and may log for hours: keep
+      // reading, but only remember the beginning.
+      final room = 2000 - error.length;
+      if (room > 0) {
+        error.write(text.length > room ? text.substring(0, room) : text);
+      }
+    });
     // Some launchers stay in the foreground as long as the program runs.
     final code = await process.exitCode
         .timeout(const Duration(seconds: 4), onTimeout: () => 0);

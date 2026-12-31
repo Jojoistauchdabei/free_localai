@@ -35,7 +35,7 @@ class SdCppEngine extends RuntimeEngine {
     try {
       return await checkAvailability();
     } catch (e) {
-      return RuntimeAvailability.unavailable('Check fehlgeschlagen: $e');
+      return RuntimeAvailability.unavailable('Check failed: $e');
     }
   }
 
@@ -43,20 +43,20 @@ class SdCppEngine extends RuntimeEngine {
   Future<RuntimeAvailability> checkAvailability() async {
     if (kIsWeb) {
       return const RuntimeAvailability.unavailable(
-          'Lokale Image-Generierung ist in der Web-Version nicht verfügbar.');
+          'Local image generation is not available in the web version.');
     }
     if (!LocalImageService.canHostImage) {
       return const RuntimeAvailability.unavailable(
-          'sd-cli fehlt. PRIVATELM_SD_CLI auf den absoluten Programmpfad setzen.');
+          'sd-cli is missing. Set PRIVATELM_SD_CLI to its absolute path.');
     }
     final image = _image;
     if (image == null) {
       return const RuntimeAvailability.unavailable(
-          'LocalImageService ist nicht geladen.');
+          'The image service is not running.');
     }
     if (!image.isModelLoaded.value && (image.lastModelPath ?? '').isEmpty) {
       return const RuntimeAvailability.unavailable(
-          'Kein Stable-Diffusion-Modell geladen oder heruntergeladen.');
+          'No Stable Diffusion model is loaded or downloaded.');
     }
     return const RuntimeAvailability.available();
   }
@@ -67,7 +67,7 @@ class SdCppEngine extends RuntimeEngine {
     final availability = await _safeCheckAvailability();
     if (!availability.available) {
       return BenchmarkResult(
-          success: false, error: availability.reason ?? 'nicht verfügbar');
+          success: false, error: availability.reason ?? 'not available');
     }
     final image = _image!;
     if (!image.isModelLoaded.value) {
@@ -75,19 +75,19 @@ class SdCppEngine extends RuntimeEngine {
         await image.loadModel(image.lastModelPath!);
       } catch (e) {
         return BenchmarkResult(
-            success: false, error: 'SD-Modell konnte nicht geladen werden: $e');
+            success: false, error: 'Could not load the image model: $e');
       }
     }
     if (!image.isModelLoaded.value) {
       return BenchmarkResult(
-          success: false, error: 'SD-Modell ist nicht geladen.');
+          success: false, error: 'The image model is not loaded.');
     }
     final stopwatch = Stopwatch()..start();
     final bytes = await image.generateImage(prompt: _benchmarkPrompt);
     stopwatch.stop();
     final latencyMs = stopwatch.elapsedMilliseconds.toDouble();
     if (bytes == null || bytes.isEmpty) {
-      return BenchmarkResult(success: false, error: 'Kein Bild generiert.');
+      return BenchmarkResult(success: false, error: 'No image was generated.');
     }
     bytesProduced = bytes.length;
     lastGenerationMs = latencyMs;

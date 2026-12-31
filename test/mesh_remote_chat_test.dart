@@ -43,6 +43,7 @@ class _Host extends InferenceService {
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     GenerationHandle? handle,
+    Map<String, dynamic>? jsonSchema,
   }) async {
     handles[prompt] = handle!;
     final wait = release[prompt] = Completer<void>();

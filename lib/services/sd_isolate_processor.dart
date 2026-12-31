@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../ffi/sd_ffi_bindings.dart';
 
@@ -35,7 +36,6 @@ class SdIsolateProcessor {
   final String modelPath;
   final int nThreads;
   final bool flashAttn;
-  final bool vaeTiling;
   final String? taesdPath;
   final String? vaePath;
   final String? clipLPath;
@@ -46,7 +46,8 @@ class SdIsolateProcessor {
   final bool keepVaeOnCpu;
   final double maxVram;
 
-  Isolate? _isolate;
+  final void Function(Map<String, dynamic>) _entryPoint;
+
   SendPort? _sendPort;
   final _receivePort = ReceivePort();
   final _initCompleter = Completer<void>();
@@ -66,7 +67,6 @@ class SdIsolateProcessor {
     required this.modelPath,
     this.nThreads = 0,
     this.flashAttn = false,
-    this.vaeTiling = false,
     this.taesdPath,
     this.vaePath,
     this.clipLPath,
@@ -76,20 +76,20 @@ class SdIsolateProcessor {
     this.enableMmap = false,
     this.keepVaeOnCpu = false,
     this.maxVram = 0.0,
-  }) {
+    @visibleForTesting void Function(Map<String, dynamic>)? entryPoint,
+  }) : _entryPoint = entryPoint ?? _isolateEntryPoint {
     _spawnIsolate();
   }
 
   Future<void> _spawnIsolate() async {
     try {
-      _isolate = await Isolate.spawn(
-        _isolateEntryPoint,
+      await Isolate.spawn(
+        _entryPoint,
         {
           'port': _receivePort.sendPort,
           'modelPath': modelPath,
           'nThreads': nThreads,
           'flashAttn': flashAttn,
-          'vaeTiling': vaeTiling,
           'taesdPath': taesdPath,
           'vaePath': vaePath,
           'clipLPath': clipLPath,
@@ -100,12 +100,19 @@ class SdIsolateProcessor {
           'keepVaeOnCpu': keepVaeOnCpu,
           'maxVram': maxVram,
         },
+        onExit: _receivePort.sendPort,
       );
 
       _receivePort.listen((message) {
         if (message is SendPort) {
           _sendPort = message;
           _initCompleter.complete();
+          return;
+        }
+        if (message == null) {
+          // The isolate ended: nobody may wait for it any longer.
+          _handleError('The image engine stopped unexpectedly');
+          if (!_disposedCompleter.isCompleted) _disposedCompleter.complete();
           return;
         }
         if (message is Map) {
@@ -249,25 +256,18 @@ class SdIsolateProcessor {
       pending.complete(GenerationResult(error: 'Model was unloaded'));
     }
 
-    // Don't block on an isolate that never finished starting up.
-    await _initCompleter.future
-        .timeout(const Duration(seconds: 2), onTimeout: () {});
+    await _initCompleter.future;
     final sendPort = _sendPort;
     if (sendPort != null) {
       sendPort.send({'command': 'dispose'});
-      // Wait for the native context to be freed. If the isolate is stuck in
-      // a native call it can't answer, so give up eventually and kill it.
-      await _disposedCompleter.future
-          .timeout(const Duration(seconds: 10), onTimeout: () {
-        print('[SdIsolateProcessor] Isolate did not confirm dispose; killing');
-      });
+      // Never kill the isolate instead: a native call that is still running
+      // would call back into it, and the Dart VM then aborts the whole app.
+      await _disposedCompleter.future;
     }
 
     _receivePort.close();
     _progressController.close();
     _logController.close();
-    _isolate?.kill(priority: Isolate.immediate);
-    _isolate = null;
   }
 
   // =========================================================================
@@ -322,7 +322,6 @@ class SdIsolateProcessor {
     final modelPath = args['modelPath'] as String;
     final nThreads = args['nThreads'] as int;
     final flashAttn = args['flashAttn'] as bool;
-    final vaeTiling = args['vaeTiling'] as bool;
     final taesdPath = args['taesdPath'] as String?;
     final vaePath = args['vaePath'] as String?;
     final clipLPath = args['clipLPath'] as String?;
@@ -347,7 +346,7 @@ class SdIsolateProcessor {
         pathPtr,
         nThreads,
         flashAttn,
-        vaeTiling,
+        false, // Tiling is chosen per image.
         taesdPtr,
         vaePtr,
         clipLPtr,

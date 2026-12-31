@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
+import 'dart:math' show max;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:get/get.dart';
@@ -56,9 +57,10 @@ class TpsProfile {
 /// as the run finishes, so a device change never kills a running reply.
 ///
 /// Policy (kept deliberately conservative):
-///  * context: the largest GGUF context step whose KV cache fits in a
-///    quarter of the RAM we can see (local + workers), capped by the
-///    device's safe maximum. KV for big MoE models is ~80 MB per 1K tokens.
+///  * context: only a recommendation in [lastProfile], the largest GGUF
+///    context step whose KV cache fits in a quarter of the RAM we can see
+///    (local + workers), capped by the device's safe maximum. KV for big MoE
+///    models is ~80 MB per 1K tokens. The setting belongs to the user.
 ///  * threads: measured best on desktops (8 threads on the 8c/16t box;
 ///    more collapses); phones keep the native big-core auto choice.
 ///  * GPU layers: all layers when a GPU is selected in the cluster view,
@@ -66,10 +68,8 @@ class TpsProfile {
 class TpsOptimizerService extends GetxService {
   static const String _tag = 'TpsOptimizer';
 
-  TpsOptimizerService({this.manageContext = true});
-
-  // The isolated Turbo profile manages its own context and user selection.
-  final bool manageContext;
+  /// [manageContext] has no effect: the context is never changed here.
+  TpsOptimizerService({bool manageContext = true});
 
   /// KV cache cost per 1K context tokens for the big MoE models, in GB.
   /// (40 layers, GQA 2 KV heads, head_dim 256 -> ~80 MB / 1K.)
@@ -94,6 +94,11 @@ class TpsOptimizerService extends GetxService {
     if (!desktop) return 0;
     return desktopThreadsFor(logicalCores);
   }
+
+  /// Threads for reading prompts, which gains from more cores than writing
+  /// the answer: 12 instead of 9 threads read 30-60 % faster on a 12-core CPU.
+  static int batchThreadsFor(int logicalCores, int threads) =>
+      max(threads, logicalCores ~/ 2);
 
   /// Physical batch size (llama.cpp `n_ubatch`) for the native bridge.
   /// Measured on the i5-8350U: 128–512 are within noise for decode and 1024
@@ -265,9 +270,6 @@ class TpsOptimizerService extends GetxService {
     }
     pendingApply.value = false;
 
-    if (manageContext) {
-      _hive.setSetting(AppConstants.keyContextSize, profile.contextSize);
-    }
     _hive.setSetting(
         AppConstants.keyTpsLastProfile, jsonEncode(profile.toJson()));
 

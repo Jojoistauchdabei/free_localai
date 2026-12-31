@@ -15,6 +15,7 @@ class LogView extends StatefulWidget {
 class _LogViewState extends State<LogView> {
   final _logs = Get.find<AppLogService>();
   final _filter = 'ALL'.obs;
+  final _expanded = Expando<bool>();
 
   static const _filters = [
     ('ALL', 'All'),
@@ -100,14 +101,22 @@ class _LogViewState extends State<LogView> {
             }
 
             return ListView.separated(
-              padding: const EdgeInsets.only(bottom: 24),
+              padding: centredPadding(MediaQuery.sizeOf(context).width,
+                  max: pageMaxWidth(0),
+                  base: const EdgeInsets.only(bottom: 24)),
               itemCount: filtered.length,
               separatorBuilder: (_, __) => Padding(
                 padding: const EdgeInsets.only(left: 16),
                 child: Container(height: 0.5, color: t.hairline),
               ),
-              itemBuilder: (context, index) =>
-                  _LogEntryTile(entry: filtered[index]),
+              // New entries arrive at the top: keep open details with theirs.
+              itemBuilder: (context, index) => _LogEntryTile(
+                key: ObjectKey(filtered[index]),
+                entry: filtered[index],
+                expanded: _expanded[filtered[index]] ?? false,
+                onToggle: () => setState(() => _expanded[filtered[index]] =
+                    !(_expanded[filtered[index]] ?? false)),
+              ),
             );
           }),
         ),
@@ -116,21 +125,20 @@ class _LogViewState extends State<LogView> {
   }
 }
 
-class _LogEntryTile extends StatefulWidget {
+class _LogEntryTile extends StatelessWidget {
   final AppLogEntry entry;
-  const _LogEntryTile({required this.entry});
-
-  @override
-  State<_LogEntryTile> createState() => _LogEntryTileState();
-}
-
-class _LogEntryTileState extends State<_LogEntryTile> {
-  bool _expanded = false;
+  final bool expanded;
+  final VoidCallback onToggle;
+  const _LogEntryTile(
+      {super.key,
+      required this.entry,
+      required this.expanded,
+      required this.onToggle});
 
   @override
   Widget build(BuildContext context) {
     final t = AppTokens.of(context);
-    final e = widget.entry;
+    final e = entry;
     final hasDetails = e.details != null && e.details!.trim().isNotEmpty;
 
     final (String levelLabel, Color? levelColor) = switch (e.level) {
@@ -155,17 +163,17 @@ class _LogEntryTileState extends State<_LogEntryTile> {
         if (hasDetails) ...[
           const SizedBox(height: 6),
           InkWell(
-            onTap: () => setState(() => _expanded = !_expanded),
+            onTap: onToggle,
             borderRadius: BorderRadius.circular(6),
             splashFactory: NoSplash.splashFactory,
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 4),
               child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Text(_expanded ? 'Hide details' : 'Show details',
+                Text(expanded ? 'Hide details' : 'Show details',
                     style: t.small.copyWith(fontWeight: FontWeight.w600)),
                 const SizedBox(width: 2),
                 AnimatedRotation(
-                  turns: _expanded ? 0.5 : 0,
+                  turns: expanded ? 0.5 : 0,
                   duration: const Duration(milliseconds: 180),
                   child:
                       Icon(Icons.expand_more_rounded, size: 16, color: t.muted),
@@ -177,7 +185,7 @@ class _LogEntryTileState extends State<_LogEntryTile> {
             duration: const Duration(milliseconds: 180),
             curve: Curves.easeOutCubic,
             alignment: Alignment.topCenter,
-            child: _expanded
+            child: expanded
                 ? Container(
                     width: double.infinity,
                     margin: const EdgeInsets.only(top: 6),

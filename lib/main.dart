@@ -8,16 +8,21 @@ import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 import 'package:get/get.dart';
 import 'package:hive_flutter/hive_flutter.dart';
+import 'package:path_provider/path_provider.dart';
 // import 'firebase_options.dart';
 import 'controllers/settings_controller.dart';
 import 'controllers/cloud_model_controller.dart';
 import 'controllers/server_controller.dart';
 import 'controllers/model_controller.dart';
+import 'core/app_text_scaler.dart';
 import 'core/theme.dart';
+import 'core/ui.dart';
 import 'views/privacy_view.dart';
+import 'views/startup_problem_view.dart';
 //////
 import 'core/routes.dart';
 import 'services/hive_service.dart';
+import 'services/instance_lock.dart';
 import 'services/inference_service.dart';
 import 'services/cluster_service.dart';
 import 'services/comfy/comfy_studio_service.dart';
@@ -34,6 +39,7 @@ import 'services/local_image_service.dart';
 import 'services/app_log_service.dart';
 import 'services/crash_reporting_service.dart';
 import 'services/lan_model_share_service.dart';
+import 'services/model_finder.dart';
 import 'services/image_generation_notification_service.dart';
 import 'services/node_background_service.dart';
 import 'services/phone_agent/phone_agent_service.dart';
@@ -81,23 +87,7 @@ void main() {
       ]);
     }
 
-    // Initialize Hive. A headless node can point PRIVATELM_DATA_DIR at an
-    // absolute directory; otherwise use the platform documents directory.
-    final dataDir = Platform.environment['PRIVATELM_DATA_DIR'];
-    if (dataDir != null && dataDir.isNotEmpty) {
-      Hive.init(dataDir);
-    } else {
-      await Hive.initFlutter();
-    }
-
-    // Register global services
-    await Get.putAsync(() => HiveService().init().timeout(
-          const Duration(seconds: 10),
-          onTimeout: () {
-            appLog.error('HiveService.init timed out');
-            return HiveService();
-          },
-        ));
+    if (!await _openStorage(appLog)) return;
     final turboProfile = !kIsWeb && Platform.isLinux &&
         Platform.environment['PLM_LMX_ISOLATED'] == '1';
     if (turboProfile) {
@@ -116,6 +106,9 @@ void main() {
             return DeviceInfoService();
           },
         ));
+
+    // Writes the first-launch defaults that SettingsController then reads.
+    _autoConfigureForDevice();
 
     // Settings controller must be initialized before runApp for theme support
     final settingsController = Get.put(SettingsController());
@@ -189,22 +182,33 @@ void main() {
       Get.put(PhoneAgentService(), permanent: true);
     }
     Get.put(ServerController(), permanent: true);
+    if (ModelFinder.supported) {
+      String? ownModels;
+      try {
+        ownModels = await Get.find<DownloadService>()
+            .modelsDir
+            .timeout(const Duration(seconds: 5));
+      } catch (e) {
+        appLog.warning('The model folder is not reachable', details: e);
+      }
+      // ModelController only listens to a finder that already exists.
+      Get.put(ModelFinder(ownModelsDir: ownModels), permanent: true);
+    }
     Get.put(ModelController());
     Get.put(RuntimeManager.instance);
     final tarkh = Get.put(TarkhLocalEngineService());
-    if (!kIsWeb && Platform.isLinux) {
+    if (!kIsWeb && Platform.isAndroid) {
+      // An engine left over from an earlier run still holds its model.
+      await tarkh.stop().timeout(const Duration(seconds: 3), onTimeout: () {});
+    }
+    if (_isDesktop) {
+      Future<void>? closing;
       AppLifecycleListener(onExitRequested: () async {
-        await tarkh.stop();
-        if (Get.isRegistered<ComfyStudioService>()) {
-          await Get.find<ComfyStudioService>().stop();
-        }
+        await (closing ??= _shutDown(appLog));
         return ui.AppExitResponse.exit;
       });
     }
     appLog.info('All services initialized, launching app');
-
-    // Auto-configure inference settings based on device RAM
-    _autoConfigureForDevice();
 
     // Headless worker ("slave") start for desktop, e.g. a PC started with
     // PRIVATELM_WORKER=1 to lend its CPU/RAM/GPU to a phone master.
@@ -226,7 +230,12 @@ void main() {
         await mesh.enableCluster();
         final autoLoad = Platform.environment['PRIVATELM_AUTOLOAD'];
         if (autoLoad != null && autoLoad.isNotEmpty) {
-          final result = await Get.find<InferenceService>().loadModel(autoLoad);
+          final hive = Get.find<HiveService>();
+          final result = await Get.find<InferenceService>().loadModel(autoLoad,
+              modelRuntime: autoLoad ==
+                      hive.getSetting<String>(AppConstants.keyLocalModelPath)
+                  ? hive.getSetting<String>(AppConstants.keyLocalModelRuntime)
+                  : null);
           Get.find<AppLogService>().info('[Mesh] autoload $autoLoad → $result');
         }
       }());
@@ -275,7 +284,18 @@ void main() {
         }
       });
     }
+    if (Get.isRegistered<ModelFinder>()) {
+      unawaited(Get.find<ModelFinder>().scan(automatic: true));
+    }
     unawaited(_debugAutoScreenshot());
+    if (Get.find<HiveService>().damagedBoxes.any((b) => !b.incompleteWrite)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => showToast(
+          'Some saved data was damaged',
+          'The damaged part was kept in the data folder. See the log for '
+              'the file names.',
+          tone: ToastTone.warning,
+          duration: const Duration(seconds: 10)));
+    }
 
     final startupTarkhModel =
         Platform.environment['PRIVATELM_TARKH_AUTOLOAD']?.trim();
@@ -312,6 +332,99 @@ void main() {
       parent.print(zone, line);
     },
   ));
+}
+
+bool get _isDesktop =>
+    !kIsWeb && (Platform.isLinux || Platform.isWindows || Platform.isMacOS);
+
+/// Opens the saved data and registers [HiveService]. A headless node can
+/// point PRIVATELM_DATA_DIR at an absolute directory; otherwise the platform
+/// documents directory is used.
+///
+/// Returns false when another PrivateLM already uses that folder.
+Future<bool> _openStorage(AppLogService appLog) async {
+  while (true) {
+    try {
+      String? directory;
+      if (!kIsWeb) {
+        final custom = Platform.environment['PRIVATELM_DATA_DIR'];
+        directory = custom != null && custom.isNotEmpty
+            ? custom
+            : (await getApplicationDocumentsDirectory()).path;
+        Hive.init(directory);
+        if (_isDesktop &&
+            !await InstanceLock.acquire(directory,
+                boxes: HiveService.boxNames)) {
+          appLog.warning('Another PrivateLM already uses $directory');
+          runApp(StartupProblemApp(
+            title: 'PrivateLM is already running',
+            message: 'Another PrivateLM window uses the same data folder. '
+                'Please use that window.',
+            onClose: () => unawaited(ServicesBinding.instance
+                .exitApplication(ui.AppExitType.required)),
+          ));
+          return false;
+        }
+      }
+      final slow = Timer(const Duration(seconds: 10),
+          () => appLog.warning('Opening the saved data takes unusually long'));
+      final HiveService hive;
+      try {
+        hive = await HiveService(null, directory).init();
+      } finally {
+        slow.cancel();
+      }
+      for (final damaged in hive.damagedBoxes) {
+        appLog.warning(
+          damaged.incompleteWrite
+              ? 'The last write to "${damaged.box}" was incomplete'
+              : 'Saved data "${damaged.box}" was damaged',
+          details: 'Removed part: ${damaged.savedTo ?? 'not saved'}',
+        );
+      }
+      Get.put(hive);
+      return true;
+    } catch (e, stack) {
+      appLog.error('Opening the saved data failed', details: '$e\n$stack');
+      final retry = Completer<void>();
+      runApp(StartupProblemApp(
+        title: 'PrivateLM cannot open its data',
+        message: 'Nothing was deleted. Check that the disk has free space and '
+            'that the data folder can be written, then try again.',
+        details: '$e',
+        onRetry: () {
+          if (!retry.isCompleted) retry.complete();
+        },
+      ));
+      await retry.future;
+    }
+  }
+}
+
+/// Stops engines and frees the model before the app closes. Never keeps the
+/// window open for more than a few seconds.
+Future<void> _shutDown(AppLogService appLog) async {
+  Future<void> step(String name, Future<void> Function() run) async {
+    try {
+      await run();
+    } catch (e) {
+      appLog.warning('Closing: $name failed', details: e);
+    }
+  }
+
+  await Future.wait([
+    if (Get.isRegistered<ModelFinder>())
+      step('model search', () async => Get.find<ModelFinder>().onClose()),
+    step('Tarkh', Get.find<TarkhLocalEngineService>().stop),
+    if (Get.isRegistered<ComfyStudioService>())
+      step('ComfyUI', () => Get.find<ComfyStudioService>().stop()),
+    step('chat model', () => Get.find<InferenceService>().unloadModel()),
+  ]).timeout(const Duration(seconds: 8), onTimeout: () => const []);
+  await step(
+      'saving',
+      () => Get.find<HiveService>()
+          .flush()
+          .timeout(const Duration(seconds: 2)));
 }
 
 Future<void> _autoloadTarkhModel(
@@ -458,7 +571,7 @@ class PrivateLMApp extends StatelessWidget {
         builder: (ctx, child) {
           return MediaQuery(
             data: MediaQuery.of(ctx).copyWith(
-              textScaler: TextScaler.linear(scale),
+              textScaler: AppTextScaler(MediaQuery.textScalerOf(ctx), scale),
             ),
             child: child!,
           );

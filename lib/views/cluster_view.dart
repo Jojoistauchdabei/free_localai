@@ -71,7 +71,8 @@ class _ClusterViewState extends State<ClusterView> {
       body: Obx(() {
         final on = mesh.clusterEnabled.value;
         return ListView(
-          padding: kPagePadding,
+          padding: centredPadding(MediaQuery.sizeOf(context).width,
+              base: kPagePadding),
           children: [
             const SizedBox(height: 8),
             AppSegmented<bool>(
@@ -337,7 +338,6 @@ class _ClusterViewState extends State<ClusterView> {
   /// platform system models phones and tablets offer. Visible from every
   /// device, not just the master.
   Widget _hostedModelsSection(BuildContext context) {
-    final t = AppTokens.of(context);
     return Obx(() {
       final models = mesh.hostedModels;
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -351,33 +351,10 @@ class _ClusterViewState extends State<ClusterView> {
             )
           else
             for (final m in models)
-              AppRow(
-                icon: m.isSystem
-                    ? Icons.auto_awesome_rounded
-                    : Icons.memory_rounded,
-                title: m.modelName,
-                subtitle: [
-                  m.nodeName,
-                  if (m.isLocal) 'this device',
-                  m.isSystem ? 'system model' : 'GGUF',
-                  if (m.controlEndpoint != null) m.controlEndpoint!,
-                ].join(' · '),
-                trailing: m.isLocal
-                    ? StatusDot(t.green, size: 10)
-                    : Row(mainAxisSize: MainAxisSize.min, children: [
-                        if (!m.isSystem) ...[
-                          PillButton(
-                            label: 'Join pool',
-                            primary: true,
-                            onPressed: () => _joinPool(m),
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                        PillButton(
-                          label: 'Manage',
-                          onPressed: () => _managePool(m),
-                        ),
-                      ]),
+              HostedModelRow(
+                model: m,
+                onJoin: () => _joinPool(m),
+                onManage: () => _managePool(m),
               ),
         ]),
       ]);
@@ -517,13 +494,17 @@ class _ClusterViewState extends State<ClusterView> {
         );
       }),
     );
-    switch (action) {
-      case 'join':
-        await cluster.startWorker();
-      case 'leave':
-        await cluster.stopWorker();
-      case 'unload':
-        await Get.find<ModelController>().unloadModel();
+    try {
+      switch (action) {
+        case 'join':
+          await cluster.startWorker();
+        case 'leave':
+          await cluster.stopWorker();
+        case 'unload':
+          await Get.find<ModelController>().unloadModel();
+      }
+    } catch (e) {
+      showToast('That did not work', '$e', tone: ToastTone.error);
     }
   }
 
@@ -704,13 +685,12 @@ class _ClusterViewState extends State<ClusterView> {
           style: t.caption,
         ),
       const SizedBox(height: 10),
-      Row(children: [
+      Wrap(spacing: 10, runSpacing: 8, children: [
         PillButton(
           label: cluster.isScanning.value ? 'Searching…' : 'Find nearby',
           icon: Icons.wifi_find_rounded,
           onPressed: cluster.isScanning.value ? null : cluster.scanNearby,
         ),
-        const SizedBox(width: 10),
         PillButton(
           label: 'Enter IP',
           icon: Icons.keyboard_rounded,
@@ -787,6 +767,13 @@ class _ClusterViewState extends State<ClusterView> {
               icon: Icons.select_all_rounded,
               onPressed: cluster.selectAllLocalGpus,
             ),
+            if (cluster.localGpuDevices.isNotEmpty)
+              PillButton(
+                label: cluster.gpuTesting.value ? 'Testing…' : 'Test speed',
+                icon: Icons.network_check_rounded,
+                onPressed:
+                    cluster.gpuTesting.value ? null : cluster.testLocalGpus,
+              ),
           ]),
           const SizedBox(height: 4),
           for (final gpu in cluster.localGpuDevices)
@@ -803,9 +790,9 @@ class _ClusterViewState extends State<ClusterView> {
                   : gpu.name),
               subtitle: Text(
                 [
-                  '${_gb(gpu.freeMemoryBytes / (1024 * 1024))} frei von '
+                  '${_gb(gpu.freeMemoryBytes / (1024 * 1024))} free of '
                   '${_gb(gpu.totalMemoryBytes / (1024 * 1024))}'
-                  ' · ${gpu.totalMemoryBytes > 0 ? ((1 - gpu.freeMemoryBytes / gpu.totalMemoryBytes) * 100).round() : 0}% used',
+                  ' · ${gpu.totalMemoryBytes > 0 ? ((1 - gpu.freeMemoryBytes / gpu.totalMemoryBytes) * 100).round() : 0}% in use',
                   if (gpu.memorySpeedGbps > 0)
                     '${gpu.memorySpeedGbps.toStringAsFixed(1)} GB/s',
                   if (gpu.memoryCheckSpeedGbps > 0)
@@ -832,9 +819,7 @@ class _ClusterViewState extends State<ClusterView> {
                   '${_gb(cluster.localCpuDevice.value!.usableMemoryBytes / (1024 * 1024))} free for the CPU'
                       ' · '
                       '${cluster.localCpuDevice.value!.effectiveCores} of '
-                      '${cluster.localCpuDevice.value!.logicalCores} cores'
-                      ' · '
-                      '${cluster.localCpuDevice.value!.computeTops.toStringAsFixed(3)} TOPS',
+                      '${cluster.localCpuDevice.value!.logicalCores} cores',
                 ].join('\n'),
               ),
             ),
@@ -1076,6 +1061,52 @@ class _ClusterViewState extends State<ClusterView> {
   }
 }
 
+/// A model served in the mesh. The actions go below the name on narrow
+/// screens and with large text, where they would squeeze it to a few letters.
+class HostedModelRow extends StatelessWidget {
+  const HostedModelRow(
+      {super.key,
+      required this.model,
+      required this.onJoin,
+      required this.onManage});
+  final MeshHostedModel model;
+  final VoidCallback onJoin;
+  final VoidCallback onManage;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = model;
+    final narrow = MediaQuery.sizeOf(context).width <
+        MediaQuery.textScalerOf(context).scale(480);
+    final actions = Wrap(spacing: 6, runSpacing: 6, children: [
+      if (!m.isSystem)
+        PillButton(label: 'Join pool', primary: true, onPressed: onJoin),
+      PillButton(label: 'Manage', onPressed: onManage),
+    ]);
+    final row = AppRow(
+      icon: m.isSystem ? Icons.auto_awesome_rounded : Icons.memory_rounded,
+      title: m.modelName,
+      subtitle: [
+        m.nodeName,
+        if (m.isLocal) 'this device',
+        m.isSystem ? 'system model' : 'GGUF',
+        if (m.controlEndpoint != null) m.controlEndpoint!,
+      ].join(' · '),
+      trailing: m.isLocal
+          ? StatusDot(AppTokens.of(context).green, size: 10)
+          : narrow
+              ? null
+              : actions,
+    );
+    if (m.isLocal || !narrow) return row;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      row,
+      Padding(
+          padding: const EdgeInsets.fromLTRB(60, 0, 16, 12), child: actions),
+    ]);
+  }
+}
+
 class _WorkerIpEntrySheet extends StatefulWidget {
   const _WorkerIpEntrySheet();
 
@@ -1289,7 +1320,9 @@ class _QrScanPageState extends State<_QrScanPage> {
         .firstWhere((v) => v.isNotEmpty, orElse: () => '');
     if (value.isEmpty) return;
     _done = true;
-    Get.back(result: value);
+    // Not Get.back(): with a toast open it only closes the toast, and the
+    // camera page would stay and ignore every further code.
+    if (mounted) Navigator.of(context).pop(value);
   }
 
   @override

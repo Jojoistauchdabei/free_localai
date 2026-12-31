@@ -49,6 +49,7 @@ class _SlowInference extends InferenceService {
     String? audioPath,
     int? maxTokens,
     double? temperature,
+    Map<String, dynamic>? jsonSchema,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     GenerationHandle? handle,

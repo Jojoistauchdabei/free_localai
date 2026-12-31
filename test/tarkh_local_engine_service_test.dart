@@ -75,6 +75,80 @@ void main() {
     expect(service.port.value, isNull);
   });
 
+  test('a new session stops the engine left over from the last one', () async {
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return true;
+    });
+    TarkhLocalEngineService().onInit();
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, ['stop']);
+  });
+
+  test('an Android engine that dies is reported once', () async {
+    messenger.setMockMethodCallHandler(
+        channel, (call) async => call.method == 'start' ? {'port': 18080} : true);
+    var exits = 0;
+    final service = TarkhLocalEngineService()
+      ..onInit()
+      ..onExit = () {
+        exits++;
+      };
+    await service.start(modelPath: '/models/test.gguf');
+    for (var i = 0; i < 2; i++) {
+      await messenger.handlePlatformMessage(
+          channel.name,
+          channel.codec.encodeMethodCall(const MethodCall('exited', 'killed')),
+          null);
+    }
+    expect(exits, 1);
+    expect(service.running.value, isFalse);
+    expect(service.lastOutput.value, 'killed');
+  });
+
+  test('Linux uses the drafter and reports only unexpected exits', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    final dir = Directory.systemTemp.createTempSync('tarkh_test');
+    addTearDown(() {
+      TarkhLocalEngineService.debugBinary = null;
+      dir.deleteSync(recursive: true);
+    });
+    final fake = File('${dir.path}/quanta_core')
+      ..writeAsStringSync('#!/bin/sh\necho "args: \$*"\nexec sleep 60\n');
+    Process.runSync('chmod', ['+x', fake.path]);
+    TarkhLocalEngineService.debugBinary = fake.path;
+    var exits = 0;
+    final service = TarkhLocalEngineService()
+      ..onExit = () {
+        exits++;
+      };
+    addTearDown(service.stop);
+    Future<String> args() async {
+      for (var i = 0; i < 100 && !service.lastOutput.value.contains('\n'); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      return service.lastOutput.value;
+    }
+
+    await service.start(modelPath: '/m/a.tarkh', draftPath: '/m/x-dflash2.pack');
+    final withDrafter = await args();
+    expect(withDrafter, contains('--dflash2 /m/x-dflash2.pack'));
+    expect(withDrafter, isNot(contains('--no-spec')));
+    await service.start(modelPath: '/m/a.tarkh');
+    expect(await args(), contains('--no-spec'));
+    expect(exits, 0);
+
+    fake.writeAsStringSync('#!/bin/sh\nexit 3\n');
+    await service.start(modelPath: '/m/a.tarkh');
+    for (var i = 0; i < 100 && exits == 0; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(exits, 1);
+    expect(service.running.value, isFalse);
+    expect(service.lastError.value, contains('exit code 3'));
+  }, skip: !Platform.isLinux);
+
   test('platform errors are surfaced', () async {
     messenger.setMockMethodCallHandler(channel, (call) async {
       throw PlatformException(code: 'tarkh_start_failed', message: 'kaputt');

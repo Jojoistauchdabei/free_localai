@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io' show Platform, Directory, File;
+import 'dart:math' show max;
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter_litert_lm/flutter_litert_lm.dart';
 import 'package:get/get.dart';
@@ -9,6 +10,7 @@ import 'package:llama_flutter_android/llama_flutter_android.dart';
 
 import 'cluster_service.dart';
 import 'generation_handle.dart';
+import 'gpu_probe.dart';
 import 'hive_service.dart';
 import 'inference_linux_engine.dart';
 import 'local_tools.dart';
@@ -65,6 +67,7 @@ class InferenceEngine {
       try {
         print('[LocalMaxxer] engine is gone, starting it again');
         await current.close();
+        if (_disposed) return;
         final fresh = await _openLmx?.call();
         if (fresh == null) throw StateError('LocalMaxxer unavailable');
         if (_disposed || !identical(_lmx, current)) {
@@ -80,6 +83,11 @@ class InferenceEngine {
     if (engine == null || engine.isDead) throw StateError('LocalMaxxer unavailable');
     return engine;
   }
+
+  /// A LocalMaxxer process that still loads its model.
+  LocalMaxxerEngine? _openingLmx;
+  Future<LocalMaxxerEngine?>? _openLmxDone;
+
   LlamaController? _controller;
   // Linux & Windows desktop: local GGUF via the plm_bridge library instead
   // of the llama_flutter_android method channel.
@@ -93,7 +101,12 @@ class InferenceEngine {
   bool _isLiteRt = false;
   // GGUF model loaded together with a working vision projector.
   bool _ggufVisionLoaded = false;
-  bool get ggufVisionLoaded => isDesktopBridge ? false : _ggufVisionLoaded;
+  bool get ggufVisionLoaded => _ggufVisionLoaded;
+
+  /// Whether an answer can be forced into a JSON schema.
+  bool get supportsJsonSchema =>
+      _linux != null && _lmx == null && PlmBridge.supportsJsonSchema;
+
   bool _disposed = false;
 
   /// Answers this engine can generate at once. The phone runtimes hold one
@@ -112,6 +125,10 @@ class InferenceEngine {
   }
 
   bool _hasLoadedModel = false;
+
+  static final _cancelled =
+      LoadResult(success: false, message: 'The load was cancelled.');
+
   String? _liteConversationSystemPrompt;
   double? _liteConversationTemperature;
   bool _liteConversationHasMessages = false;
@@ -134,7 +151,7 @@ class InferenceEngine {
     String? extraShardPath,
     void Function(double)? onProgress,
   }) async {
-    _disposed = false;
+    if (_disposed) return _cancelled;
     final runtime = _runtimeFor(modelPath, modelRuntime);
     if (runtime == 'litert') {
       if (isDesktopBridge) {
@@ -158,10 +175,21 @@ class InferenceEngine {
     if (isDesktopBridge) {
       return _loadLinuxModel(
         modelPath,
+        // Without a choice only the Turbo profile picks LocalMaxxer.
+        localMaxxer: runtime == 'localmaxxer' ||
+            (modelRuntime ?? '').isEmpty &&
+                LocalMaxxerEngine.handles(modelPath),
         contextSize: contextSize,
         mmprojPath: mmprojPath,
         extraShardPath: extraShardPath,
         onProgress: onProgress,
+      );
+    }
+
+    if (runtime == 'localmaxxer') {
+      return LoadResult(
+        success: false,
+        message: 'LocalMaxxer runs on Linux desktops only.',
       );
     }
 
@@ -253,6 +281,24 @@ class InferenceEngine {
           '[Inference] Tensor SoC + Gemma detected â€” forcing single-threaded inference');
     }
 
+    if (allowGgufGpu) {
+      final choice = await GpuProbe.choose(
+        controller: _controller!,
+        modelPath: modelPath,
+        gpuName: gpuNameStr,
+        gpuLayers: gpuLayers,
+        fixedThreads: threads == 1
+            ? 1
+            : configuredThreads > 0
+                ? threads
+                : 0,
+        isCancelled: () => _disposed,
+      );
+      if (_disposed) return _cancelled;
+      gpuLayers = choice.gpuLayers;
+      threads = choice.threads;
+    }
+
     // â”€â”€ Load Progress â”€â”€
     await _loadProgressSub?.cancel();
     _loadProgressSub = null;
@@ -290,7 +336,9 @@ class InferenceEngine {
     final nUbatch = settingInt('tps_n_ubatch',
         TpsOptimizerService.ubatchForDevice(availableRamMb: freeRamMb));
 
-    final visionError = await _controller!.loadModel(
+    final controller = _controller;
+    if (_disposed || controller == null) return _cancelled;
+    final visionError = await controller.loadModel(
       modelPath: modelPath,
       threads: threads,
       contextSize: contextSize,
@@ -303,6 +351,13 @@ class InferenceEngine {
       kvTypeK: settingString('tps_kv_cache_type_k', kvType),
       kvTypeV: settingString('tps_kv_cache_type_v', kvType),
     );
+    if (_disposed) {
+      // Unloaded while the native side was loading: nobody else frees it.
+      try {
+        await controller.dispose();
+      } catch (_) {}
+      return _cancelled;
+    }
     _hasLoadedModel = true;
     _ggufVisionLoaded = mmprojPath != null && visionError == null;
     if (visionError != null) {
@@ -327,6 +382,7 @@ class InferenceEngine {
   /// Linux desktop GGUF load: bridge-based, CPU threads scaled to the host.
   Future<LoadResult> _loadLinuxModel(
     String modelPath, {
+    required bool localMaxxer,
     required int contextSize,
     String? mmprojPath,
     String? extraShardPath,
@@ -349,15 +405,28 @@ class InferenceEngine {
     // A restart after a crash keeps the hardware this load was started with.
     LocalMaxxerHardware? hardware;
     _openLmx = () async {
-      if (!LocalMaxxerEngine.handles(modelPath)) return null;
       hardware ??= await LocalMaxxerHardware.resolve(
           Get.isRegistered<ClusterService>()
               ? Get.find<ClusterService>().localGpuDevices.toList()
               : const []);
-      return LocalMaxxerEngine.open(modelPath, extraShardPath, contextSize,
-          hardware: hardware);
+      if (_disposed) return null;
+      try {
+        return await (_openLmxDone = LocalMaxxerEngine.open(
+            modelPath, extraShardPath, contextSize,
+            hardware: hardware, onStarted: (engine) {
+          _openingLmx = engine;
+          if (_disposed) unawaited(engine.close());
+        }));
+      } finally {
+        _openingLmx = null;
+        _openLmxDone = null;
+      }
     };
-    final turbo = await _openLmx!();
+    final turbo = localMaxxer ? await _openLmx!() : null;
+    if (_disposed) {
+      await turbo?.close();
+      return _cancelled;
+    }
     if (turbo != null) {
       _lmx = turbo;
       onProgress?.call(1);
@@ -376,6 +445,13 @@ class InferenceEngine {
       );
     }
 
+    if (localMaxxer) {
+      return LoadResult(
+        success: false,
+        message: 'LocalMaxxer Turbo is not installed.',
+      );
+    }
+
     // Respect the core count configured in the cluster view (0 = auto).
     // The old default was every logical CPU; on the i5-8350U that measured
     // 0.8 TPS vs 9.6 TPS at 6 threads (SMT siblings thrash the shared cache).
@@ -386,7 +462,25 @@ class InferenceEngine {
       final configured = Get.find<ClusterService>().cpuThreads.value;
       if (configured > 0) threads = configured;
     } catch (_) {}
+    // Reading prompts gains from more cores, unless the user set a limit.
+    var batchThreads = TpsOptimizerService.batchThreadsFor(logical, threads);
+    try {
+      if (Get.find<ClusterService>().cpuThreads.value > 0) {
+        batchThreads = threads;
+      }
+    } catch (_) {}
     threads = threads.clamp(1, 256);
+    // The bridge offloads every layer to the selected GPUs, but keeps models
+    // with an extra shard on the CPU.
+    var gpus = '';
+    try {
+      if ((extraShardPath ?? '').isEmpty) {
+        gpus = Get.find<ClusterService>()
+            .selectedLocalGpus
+            .map((d) => d.name)
+            .join(' + ');
+      }
+    } catch (_) {}
 
     // Tuning overrides stay user-tunable through Hive settings (no UI needed):
     // tps_n_batch, tps_n_ubatch, tps_threads_batch, tps_flash_attn,
@@ -413,17 +507,19 @@ class InferenceEngine {
     final flashAttn = settingInt('tps_flash_attn', 1);
     final kvType = settingString('tps_kv_cache_type', 'f16');
 
-    if (mmprojPath != null) {
-      print('[Inference] Linux bridge is text-only â€” mmproj ignored');
-    }
-
+    await LinuxLlamaEngine.settled();
+    if (_disposed) return _cancelled;
+    final progress = engine.loadProgress.listen((p) => onProgress?.call(p));
     final error = await engine.loadModel(
       modelPath: modelPath,
-      mmprojPath: null,
+      mmprojPath: mmprojPath,
       extraShardPath: extraShardPath,
       threads: threads,
-      threadsBatch: settingInt('tps_threads_batch', 0),
-      nBatch: settingInt('tps_n_batch', 0),
+      threadsBatch:
+          settingInt('tps_threads_batch', batchThreads.clamp(1, 256)),
+      // A CPU needs minutes for the default 2048 tokens. The engine reports
+      // progress and reacts to a stop only between batches.
+      nBatch: settingInt('tps_n_batch', gpus.isEmpty ? 512 : 0),
       nUbatch: nUbatch,
       flashAttn: flashAttn,
       kvTypeK: settingString('tps_kv_cache_type_k', kvType),
@@ -437,18 +533,17 @@ class InferenceEngine {
       contextSize: contextSize,
       gpuLayers: 0,
     );
+    unawaited(progress.cancel());
+    if (_disposed) return _cancelled;
     if (error != null) {
       return LoadResult(success: false, message: error);
     }
 
-    // The bridge offloads every layer to the selected GPUs.
-    var gpus = '';
-    try {
-      gpus = Get.find<ClusterService>()
-          .selectedLocalGpus
-          .map((d) => d.name)
-          .join(' + ');
-    } catch (_) {}
+    final wantsVision = (mmprojPath ?? '').isNotEmpty;
+    _ggufVisionLoaded = wantsVision && PlmBridge.visionLoaded;
+    final visionNote = wantsVision && !_ggufVisionLoaded
+        ? ' Images are off: ${PlmBridge.visionError}.'
+        : '';
     final accel = gpus.isEmpty ? 'CPU' : 'GPU $gpus';
     print(
         '[Inference] âœ“ Model loaded: $accel ($threads threads, ubatch $nUbatch, '
@@ -456,8 +551,8 @@ class InferenceEngine {
     return LoadResult(
       success: true,
       message: gpus.isEmpty
-          ? 'Model loaded (CPU, $threads threads).'
-          : 'Model loaded ($accel).',
+          ? 'Model loaded (CPU, $threads threads).$visionNote'
+          : 'Model loaded ($accel).$visionNote',
       gpuName: gpus,
       gpuLayers: 0,
       runtime: 'llama',
@@ -604,6 +699,7 @@ class InferenceEngine {
     String? imagePath,
     String? audioPath,
     String conversationKey = 'chat:',
+    Map<String, dynamic>? jsonSchema,
     GenerationHandle? handle,
     void Function(String token)? onToken,
   }) async {
@@ -658,6 +754,9 @@ class InferenceEngine {
         if (fromServer && reply.isNotEmpty) onToken?.call(reply);
         return reply;
       } finally {
+        handle?.promptTokens = engine.promptTokens;
+        handle?.completionTokens = engine.completionTokens;
+        handle?.truncated = engine.truncated;
         unregister?.call();
       }
     }
@@ -668,6 +767,8 @@ class InferenceEngine {
       maxTokens: maxTokens,
       temperature: temperature,
       imagePath: imagePath,
+      audioPath: audioPath,
+      jsonSchema: jsonSchema,
       handle: handle,
       onToken: onToken,
     );
@@ -713,6 +814,8 @@ class InferenceEngine {
     final completer = Completer<String>();
     final buffer = StringBuffer();
     bool completed = false;
+    int tokenCount = 0;
+    Timer? hardTimer;
     final controller = _controller;
 
     // Timeouts and stop must halt the native engine too; cancelling the Dart
@@ -720,6 +823,9 @@ class InferenceEngine {
     void finish(String result, {bool stopNative = true}) {
       if (!completed && !_disposed) {
         completed = true;
+        hardTimer?.cancel();
+        handle?.completionTokens = tokenCount;
+        handle?.truncated = tokenCount >= maxTokens;
         _idleTimer?.cancel();
         _subscription?.cancel();
         _onStop = null;
@@ -776,7 +882,6 @@ class InferenceEngine {
       );
     }
 
-    int tokenCount = 0;
     _subscription = stream.listen(
       (token) {
         if (tokenCount == 0) {
@@ -806,10 +911,10 @@ class InferenceEngine {
       },
     );
 
-    // Prefill timeout. Phones prefill at roughly 15-20 tok/s, so a 60 s
-    // budget already failed prompts around 1K tokens; once the first token
-    // arrives the per-token stall timeout takes over.
-    _idleTimer = Timer(const Duration(seconds: 180), () {
+    // Once the first token arrives the per-token stall timeout takes over.
+    final promptLimit =
+        _promptLimit(prompt, conversationHistory, systemPrompt);
+    _idleTimer = Timer(promptLimit, () {
       if (tokenCount == 0) {
         finish(
             'ERROR: Model did not respond. Try a smaller model or shorter conversation.');
@@ -817,7 +922,7 @@ class InferenceEngine {
     });
 
     // Hard timeout: prefill plus the requested tokens must fit.
-    Future.delayed(_hardTimeout(maxTokens, minSeconds: 300), () {
+    hardTimer = Timer(_hardTimeout(maxTokens, minSeconds: 300) + promptLimit, () {
       if (!completed) {
         final partial = buffer.toString();
         finish(partial.isEmpty
@@ -848,9 +953,10 @@ class InferenceEngine {
           ? const ToolsUnsupportedException()
           : StateError(error);
     }
+    if (!answer.complete) throw StateError('Incomplete tool turn');
     // The bridge can return partial calls when the token budget runs out.
-    if (!answer.complete || generation.tokens >= maxTokens) {
-      throw StateError('Incomplete tool turn');
+    if (answer.cut) {
+      return (content: answer.text, calls: <JsonObject>[]);
     }
     final calls = jsonDecode(generation.toolCallsJson) as List;
     return (content: answer.text, calls: calls.cast<JsonObject>().toList());
@@ -918,7 +1024,7 @@ class InferenceEngine {
         return 'ERROR: Generation failed — $error';
       }
       reply = answer.text;
-      if (!answer.complete) break;
+      if (!answer.complete || answer.cut) break;
 
       final calls = jsonDecode(generation.toolCallsJson) as List<dynamic>;
       if (calls.isEmpty) break;
@@ -954,6 +1060,8 @@ class InferenceEngine {
     required int maxTokens,
     required double temperature,
     String? imagePath,
+    String? audioPath,
+    Map<String, dynamic>? jsonSchema,
     GenerationHandle? handle,
     void Function(String token)? onToken,
   }) async {
@@ -961,24 +1069,61 @@ class InferenceEngine {
     if (engine == null || !engine.isModelLoaded) {
       throw Exception('No model loaded');
     }
-    if (imagePath != null && imagePath.isNotEmpty) {
-      return 'Vision is not available on Linux desktop yet. Use a text-only prompt.';
+    final hasImage = (imagePath ?? '').isNotEmpty;
+    if (hasImage && !_ggufVisionLoaded) {
+      return 'ERROR: This model can\'t read images. Load a vision model (one '
+          'marked Vision in Models) to ask about photos.';
+    }
+    if ((audioPath ?? '').isNotEmpty) {
+      return 'ERROR: Audio input is not available on the desktop.';
     }
     if (handle?.isCancelled ?? false) return '';
 
     // Everything below is local to this answer: several run side by side.
-    final generation = engine.generateChat(
-      messages: _buildChatMessages(prompt, conversationHistory, systemPrompt,
-          imagePath: null),
-      template: null,
-      maxTokens: maxTokens,
-      temperature: temperature,
-      topP: 0.9,
-      topK: 40,
-      minP: 0.05,
-      repeatPenalty: 1.1,
-      repeatLastN: 64,
-    );
+    final messages =
+        _buildChatMessages(prompt, conversationHistory, systemPrompt);
+    final generation = hasImage || jsonSchema != null
+        ? engine.generateChatJson(
+            messages: [
+              for (final m in messages.take(messages.length - 1))
+                {'role': m.role, 'content': m.content},
+              {
+                'role': 'user',
+                'content': hasImage
+                    ? [
+                        {
+                          'type': 'image_url',
+                          'image_url': {
+                            'url': File(imagePath!).absolute.uri.toString()
+                          },
+                        },
+                        {'type': 'text', 'text': prompt},
+                      ]
+                    : prompt,
+              },
+            ],
+            jsonSchema: jsonSchema,
+            localFiles: hasImage,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            topP: 0.9,
+            topK: 40,
+            minP: 0.05,
+            // A penalty on repeats would work against JSON punctuation.
+            repeatPenalty: jsonSchema != null ? 1.0 : 1.1,
+            repeatLastN: 64,
+          )
+        : engine.generateChat(
+            messages: messages,
+            template: null,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            topP: 0.9,
+            topK: 40,
+            minP: 0.05,
+            repeatPenalty: 1.1,
+            repeatLastN: 64,
+          );
     final answer = await _follow(generation,
         maxTokens: maxTokens,
         parallel: engine.parallel,
@@ -990,8 +1135,9 @@ class InferenceEngine {
   }
 
   /// Collects one answer of the bridge and watches over it. `complete` is
-  /// true only when the engine itself finished the answer.
-  Future<({String text, String? error, bool complete})> _follow(
+  /// true only when the engine itself finished the answer, `cut` when the
+  /// token limit or the context ended it.
+  Future<({String text, String? error, bool complete, bool cut})> _follow(
     LinuxGeneration generation, {
     required int maxTokens,
     required int parallel,
@@ -999,7 +1145,7 @@ class InferenceEngine {
     void Function(String token)? onToken,
   }) async {
     final completer =
-        Completer<({String text, String? error, bool complete})>();
+        Completer<({String text, String? error, bool complete, bool cut})>();
     final buffer = StringBuffer();
     var tokenCount = 0;
     StreamSubscription<String>? subscription;
@@ -1011,11 +1157,21 @@ class InferenceEngine {
         _hardTimeout(maxTokens, minSeconds: 180) * parallel;
 
     // Cancelling the subscription stops the native job, too.
-    void finish(String result, {String? error, bool complete = false}) {
+    void finish(String result,
+        {String? error, bool complete = false, bool cut = false}) {
       if (completer.isCompleted) return;
       watchdog?.cancel();
+      // Cancelling closes the native job, which also reads its counters.
       unawaited(subscription?.cancel() ?? Future<void>.value());
-      completer.complete((text: result, error: error, complete: complete));
+      final tokens = generation.tokens;
+      if (tokens != null) {
+        handle?.completionTokens = (handle.completionTokens ?? 0) + tokens;
+        cut = cut || tokens >= maxTokens;
+      }
+      handle?.truncated = cut;
+      handle?.promptTokens = generation.promptTokens;
+      completer.complete(
+          (text: result, error: error, complete: complete, cut: cut));
     }
 
     subscription = generation.stream.listen(
@@ -1029,6 +1185,11 @@ class InferenceEngine {
       onDone: () => finish(buffer.toString(), complete: true),
       onError: (error) {
         print('[Inference] Stream error: $error');
+        // A full context ends the answer, but what was written still counts.
+        if ('$error'.contains('context full') && buffer.isNotEmpty) {
+          finish(buffer.toString(), complete: true, cut: true);
+          return;
+        }
         finish(buffer.toString(), error: '$error');
       },
     );
@@ -1050,7 +1211,7 @@ class InferenceEngine {
       }
       final partial = buffer.toString();
       if (tokenCount == 0 &&
-          now.difference(lastActivity) > const Duration(seconds: 60)) {
+          now.difference(lastActivity) > const Duration(seconds: 180)) {
         finish(
             'ERROR: Model did not respond. Try a smaller model or shorter conversation.');
       } else if (tokenCount > 0 &&
@@ -1101,6 +1262,9 @@ class InferenceEngine {
     bool completed = false;
     bool hasVisibleOutput = false;
     var tokenCount = 0;
+    Timer? hardTimer;
+    final promptLimit =
+        _promptLimit(prompt, conversationHistory, systemPrompt);
     final conversation = _liteConversation;
 
     // Unless the stream ended on its own, the native engine is still
@@ -1109,6 +1273,9 @@ class InferenceEngine {
     void finish(String result, {bool cancelNative = true}) {
       if (!completed && !_disposed) {
         completed = true;
+        hardTimer?.cancel();
+        handle?.completionTokens = tokenCount;
+        handle?.truncated = tokenCount >= maxTokens;
         _idleTimer?.cancel();
         _subscription?.cancel();
         _onStop = null;
@@ -1174,13 +1341,13 @@ class InferenceEngine {
         },
       );
 
-      _idleTimer = Timer(const Duration(seconds: 90), () {
+      _idleTimer = Timer(promptLimit, () {
         if (tokenCount == 0) {
           finish('ERROR: LiteRT-LM multimodal model did not respond.');
         }
       });
 
-      Future.delayed(_hardTimeout(maxTokens, minSeconds: 240), () {
+      hardTimer = Timer(_hardTimeout(maxTokens, minSeconds: 240) + promptLimit, () {
         if (!completed) {
           final partial = buffer.toString();
           finish(partial.isEmpty
@@ -1232,13 +1399,13 @@ class InferenceEngine {
       },
     );
 
-    _idleTimer = Timer(const Duration(seconds: 60), () {
+    _idleTimer = Timer(promptLimit, () {
       if (tokenCount == 0) {
         finish('ERROR: LiteRT-LM model did not respond. Try a smaller model.');
       }
     });
 
-    Future.delayed(_hardTimeout(maxTokens, minSeconds: 180), () {
+    hardTimer = Timer(_hardTimeout(maxTokens, minSeconds: 180) + promptLimit, () {
       if (!completed) {
         final partial = buffer.toString();
         finish(partial.isEmpty
@@ -1355,6 +1522,14 @@ class InferenceEngine {
     if (_disposed) return;
     await stop();
     _disposed = true;
+    // Wait for an engine that is still opening, or two would run at once.
+    final opening = _openLmxDone;
+    if (opening != null) {
+      await _openingLmx?.close();
+      try {
+        await (await opening)?.close();
+      } catch (_) {} // Its load was cut short.
+    }
     if (_lmx != null) {
       await _lmx!.close();
       _lmx = null;
@@ -1405,12 +1580,27 @@ class InferenceEngine {
             : seconds);
   }
 
+  /// How long the engine may read the prompt before its first token. Slow
+  /// phones read about 5 tokens per second, and nothing reports progress.
+  static Duration _promptLimit(String prompt,
+      List<Map<String, String>>? history, String systemPrompt) {
+    var chars = prompt.length + systemPrompt.length;
+    final messages = history ?? const <Map<String, String>>[];
+    // Only the last 16 messages are sent.
+    for (final m in messages.skip(max(0, messages.length - 16))) {
+      chars += (m['content'] ?? '').length;
+    }
+    return Duration(seconds: (chars ~/ 3 ~/ 5).clamp(180, 1800));
+  }
+
   static const _timeLimitNote =
       '\n\nâš ï¸ Stopped: this reply hit the time limit for one response.';
 
   String _runtimeFor(String modelPath, String? modelRuntime) {
     final runtime = modelRuntime?.toLowerCase();
-    if (runtime == 'litert' || runtime == 'llama') return runtime!;
+    if (const {'litert', 'llama', 'localmaxxer'}.contains(runtime)) {
+      return runtime!;
+    }
     final lower = modelPath.toLowerCase();
     if (lower.endsWith('.litertlm')) return 'litert';
     return 'llama';

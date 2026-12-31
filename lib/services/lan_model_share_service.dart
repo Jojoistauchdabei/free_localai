@@ -59,6 +59,9 @@ class LanModelShareService extends GetxService {
   final activeTransfers = <String, LanModelTransfer>{}.obs;
   final transferredBytes = 0.obs;
 
+  /// A suspended app still accepts connections but never answers.
+  static const answerTimeout = Duration(seconds: 5);
+
   HttpServer? _server;
   RawDatagramSocket? _discovery;
   Timer? _announceTimer;
@@ -215,12 +218,15 @@ class LanModelShareService extends GetxService {
         ..connectionTimeout = const Duration(milliseconds: 700);
       final request =
           await client.getUrl(Uri.http('$ip:$modelPort', '/models'));
-      final response = await request.close();
+      final response = await request.close().timeout(answerTimeout);
       if (response.statusCode != HttpStatus.ok) {
-        await response.drain<void>();
+        await response.drain<void>().timeout(answerTimeout);
         return;
       }
-      final body = await response.transform(utf8.decoder).join();
+      final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(answerTimeout);
       final models = (jsonDecode(body) as List? ?? const [])
           .whereType<String>()
           .where(_isShareable)
@@ -237,19 +243,20 @@ class LanModelShareService extends GetxService {
 
   Future<void> _refreshPeerModels() async {
     for (final peer in List<LanModelPeer>.from(peers)) {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 2);
       try {
-        final client = HttpClient()
-          ..connectionTimeout = const Duration(seconds: 2);
         final request = await client
             .getUrl(Uri.http('${peer.host}:${peer.port}', '/models'));
-        final response = await request.close();
+        final response = await request.close().timeout(answerTimeout);
         if (response.statusCode != HttpStatus.ok) {
-          await response.drain<void>();
-          client.close(force: true);
+          await response.drain<void>().timeout(answerTimeout);
           continue;
         }
-        final body = await response.transform(utf8.decoder).join();
-        client.close(force: true);
+        final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(answerTimeout);
         final models = (jsonDecode(body) as List? ?? const [])
             .whereType<String>()
             .where(_isShareable)
@@ -260,7 +267,10 @@ class LanModelShareService extends GetxService {
           name: peer.name,
           models: models,
         ));
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        client.close(force: true);
+      }
     }
   }
 
@@ -286,18 +296,19 @@ class LanModelShareService extends GetxService {
     var completed = false;
     try {
       final request = await client.getUrl(uri);
-      final response = await request.close();
+      final response = await request.close().timeout(answerTimeout);
       if (response.statusCode != HttpStatus.ok) {
-        await response.drain<void>();
+        await response.drain<void>().timeout(answerTimeout);
         return 'Remote device returned HTTP ${response.statusCode}';
       }
       transfer.totalBytes.value =
           response.contentLength > 0 ? response.contentLength : 0;
       transfer.status.value = 'Copying…';
-      path = await _downloads.modelPath(filename);
+      path = await _downloads.ownPath(filename);
       final output = File(path).openWrite();
       try {
-        await for (final chunk in response) {
+        await for (final chunk
+            in response.timeout(const Duration(seconds: 30))) {
           output.add(chunk);
           transfer.transferredBytes.value += chunk.length;
           transferredBytes.value += chunk.length;
@@ -344,7 +355,7 @@ class LanModelShareService extends GetxService {
     activeTransfers[filename] = transfer;
     String? path;
     try {
-      path = await _downloads.modelPath(filename);
+      path = await _downloads.ownPath(filename);
       var total = 0;
       for (final peer in peers) {
         total = await _peerSize(peer, filename);
@@ -393,8 +404,8 @@ class LanModelShareService extends GetxService {
     try {
       final request = await client
           .headUrl(Uri.http('${peer.host}:${peer.port}', '/models/$filename'));
-      final response = await request.close();
-      await response.drain<void>();
+      final response = await request.close().timeout(answerTimeout);
+      await response.drain<void>().timeout(answerTimeout);
       return response.contentLength > 0 ? response.contentLength : 0;
     } catch (_) {
       return 0;
@@ -420,7 +431,7 @@ class LanModelShareService extends GetxService {
         await request.response.close();
         return;
       }
-      final file = File(await _downloads.modelPath(filename));
+      final file = File(await _downloads.ownPath(filename));
       if (!await file.exists()) {
         request.response.statusCode = HttpStatus.notFound;
         await request.response.close();
@@ -448,6 +459,7 @@ class LanModelShareService extends GetxService {
             final bytes = await raf.read(remaining > block ? block : remaining);
             if (bytes.isEmpty) break;
             request.response.add(bytes);
+            await request.response.flush();
             remaining -= bytes.length;
           }
         } finally {
@@ -457,6 +469,10 @@ class LanModelShareService extends GetxService {
         return;
       }
       request.response.contentLength = total;
+      if (request.method == 'HEAD') {
+        await request.response.close();
+        return;
+      }
       await request.response.addStream(file.openRead());
       await request.response.close();
       return;

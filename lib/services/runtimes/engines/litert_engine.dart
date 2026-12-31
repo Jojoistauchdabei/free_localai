@@ -43,7 +43,7 @@ class LiteRtmEngine extends RuntimeEngine {
   Future<RuntimeAvailability> checkAvailability() async {
     if (kIsWeb || !Platform.isAndroid) {
       return RuntimeAvailability.unavailable(
-          'LiteRT-LM läuft auf dieser Plattform nicht (Android-only).');
+          'LiteRT-LM runs on Android only.');
     }
     final modelPath = await _firstLiteRtPath();
     if (modelPath == null) {
@@ -51,7 +51,7 @@ class LiteRtmEngine extends RuntimeEngine {
           'Kein .litertlm-Modell heruntergeladen.');
     }
     if (!await File(modelPath).exists()) {
-      return RuntimeAvailability.unavailable('Modelldatei nicht gefunden: $modelPath');
+      return RuntimeAvailability.unavailable('Model file not found: $modelPath');
     }
     return const RuntimeAvailability.available();
   }
@@ -70,7 +70,7 @@ class LiteRtmEngine extends RuntimeEngine {
     final availability = await _safeCheckAvailability();
     if (!availability.available) {
       return BenchmarkResult(
-          success: false, error: availability.reason ?? 'nicht verfügbar');
+          success: false, error: availability.reason ?? 'not available');
     }
     final modelPath = (await _firstLiteRtPath())!;
     LiteLmEngine? engine;

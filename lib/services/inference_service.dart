@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math' show max, min;
 import 'package:get/get.dart';
 import 'hive_service.dart';
 import '../core/constants.dart';
@@ -76,6 +78,10 @@ class InferenceService extends GetxService {
   /// The loaded GGUF model has a working vision projector (images allowed).
   bool get ggufVisionLoaded => _engine?.ggufVisionLoaded ?? false;
 
+  /// Whether [generate] can force an answer into a JSON schema.
+  bool get supportsJsonSchema =>
+      isModelLoaded.value && (_engine?.supportsJsonSchema ?? false);
+
   Future<String> Function()? _repeatLoad;
 
   /// Loads the current model again with the same files and options, e.g.
@@ -95,23 +101,12 @@ class InferenceService extends GetxService {
       return 'ERROR: Local inference is not available on this platform. Use Cloud mode.';
     }
     if (isLoadingModel.value) return 'ERROR: Model is already loading.';
-
-    if (platform.isRunning32Bit) {
-      final lower = modelPath.toLowerCase();
-      if (_runtimeFor(modelPath, modelRuntime) == 'litert') {
-        return 'ERROR: LiteRT models need 64-bit Android. This phone runs '
-            '32-bit Android; use a small GGUF model (under 1.5 GB) instead.';
-      }
-      // A 32-bit process can't map a model this large next to everything else.
-      if (lower.endsWith('.gguf') &&
-          await _fileBytes(modelPath) > 1536 * 1024 * 1024) {
-        return 'ERROR: This model is too large for 32-bit Android. Choose a '
-            'GGUF model under 1.5 GB (for example a 1B Q4 model).';
-      }
-    }
-
-    if (modelPath.toLowerCase().endsWith('.safetensors')) {
-      return 'ERROR: Cannot load image generation models (.safetensors) into the local text engine. Native local image generation requires the upcoming stable-diffusion engine update. Use Cloud Stability AI for now.';
+    // Set before the first await, so that a second load can't slip in.
+    isLoadingModel.value = true;
+    final problem = await _loadProblem(modelPath, modelRuntime);
+    if (problem != null) {
+      isLoadingModel.value = false;
+      return problem;
     }
 
     try {
@@ -136,11 +131,10 @@ class InferenceService extends GetxService {
       await _hive.setSetting(AppConstants.keyGgufGpuPending, false);
 
       await unloadModel();
-      isLoadingModel.value = true;
       loadingModelName.value = modelName ?? modelPath.split('/').last;
       modelLoadProgress.value = 0.0;
 
-      _engine = platform.InferenceEngine();
+      final engine = _engine = platform.InferenceEngine();
 
       final contextSize = _hive.getSetting<int>(
             AppConstants.keyContextSize,
@@ -162,7 +156,13 @@ class InferenceService extends GetxService {
       // Phone cluster: GGUF layers spread across worker phones. This phone
       // then runs its share on the CPU.
       var clusterWorkers = 0;
-      if (!isLiteRt && Get.isRegistered<ClusterService>()) {
+      if (runtime == 'localmaxxer' && Get.isRegistered<ClusterService>()) {
+        // It runs on this device alone and only needs the chosen GPU.
+        final cluster = Get.find<ClusterService>();
+        await cluster.ensureGpuSelection();
+        cluster.loadedGpuIndices
+            .assignAll([for (final d in cluster.selectedLocalGpus) d.index]);
+      } else if (!isLiteRt && Get.isRegistered<ClusterService>()) {
         // Last line of defence: cluster planning must never leave this load
         // flag set forever (a wedged worker used to block every later load).
         clusterWorkers = await Get.find<ClusterService>()
@@ -176,7 +176,9 @@ class InferenceService extends GetxService {
 
       final requestedModelName = modelName ?? modelPath.split('/').last;
       var activeModelName = requestedModelName;
+      if (!identical(engine, _engine)) throw StateError(_cancelledLoad);
       var result = await _loadModelOnEngine(
+        engine: engine,
         modelPath: modelPath,
         modelRuntime: modelRuntime,
         contextSize: finalContextSize,
@@ -192,6 +194,7 @@ class InferenceService extends GetxService {
         extraShardPath: extraShardPath,
       );
 
+      if (!identical(engine, _engine)) throw StateError(_cancelledLoad);
       if (!result.success) {
         isModelLoaded.value = false;
         isLoadingModel.value = false;
@@ -211,7 +214,7 @@ class InferenceService extends GetxService {
         return result.message;
       }
 
-      _gate = GenerationGate(_engine!.maxParallel);
+      _gate = GenerationGate(engine.maxParallel);
       isModelLoaded.value = result.success;
       _repeatLoad = () => loadModel(
             modelPath,
@@ -226,6 +229,10 @@ class InferenceService extends GetxService {
       modelLoadProgress.value = 1.0;
       loadedModelName.value = activeModelName;
       loadedModelRuntime.value = result.runtime;
+      isVisionLoaded.value = isLiteRt
+          ? enableLiteRtVision &&
+              !result.message.toLowerCase().contains('text-only')
+          : engine.ggufVisionLoaded;
       if (result.runtime == 'llama' || result.runtime == 'litert') {
         _sessionNativeRuntime = result.runtime;
       }
@@ -235,6 +242,7 @@ class InferenceService extends GetxService {
       isGpuAccelerated.value = result.backend == 'gpu' || result.gpuLayers > 0;
       contextTokensUsed.value = 0;
       contextTokensTotal.value = finalContextSize;
+      await refreshContextInfo(); // an engine may use less than requested
 
       await _hive.setSetting(AppConstants.keyLocalModelPath, modelPath);
       await _hive.setSetting(
@@ -265,6 +273,28 @@ class InferenceService extends GetxService {
     }
   }
 
+  /// Why this file can't run here, or null.
+  Future<String?> _loadProblem(String modelPath, String? modelRuntime) async {
+    if (platform.isRunning32Bit) {
+      final lower = modelPath.toLowerCase();
+      if (_runtimeFor(modelPath, modelRuntime) == 'litert') {
+        return 'ERROR: LiteRT models need 64-bit Android. This phone runs '
+            '32-bit Android; use a small GGUF model (under 1.5 GB) instead.';
+      }
+      // A 32-bit process can't map a model this large next to everything else.
+      if (lower.endsWith('.gguf') &&
+          await _fileBytes(modelPath) > 1536 * 1024 * 1024) {
+        return 'ERROR: This model is too large for 32-bit Android. Choose a '
+            'GGUF model under 1.5 GB (for example a 1B Q4 model).';
+      }
+    }
+
+    if (modelPath.toLowerCase().endsWith('.safetensors')) {
+      return 'ERROR: Cannot load image generation models (.safetensors) into the local text engine. Native local image generation requires the upcoming stable-diffusion engine update. Use Cloud Stability AI for now.';
+    }
+    return null;
+  }
+
   Future<void> unloadModel() async {
     final engine = _engine;
     _engine = null;
@@ -275,6 +305,8 @@ class InferenceService extends GetxService {
     if (engine != null || _requests.isNotEmpty) await stopGeneration();
     if (engine != null) {
       await engine.dispose();
+      // A new load that started meanwhile owns the state below.
+      if (_engine != null) return;
     }
     isModelLoaded.value = false;
     isVisionLoaded.value = false;
@@ -295,6 +327,7 @@ class InferenceService extends GetxService {
   ///
   /// [conversationId] keeps engines with native conversation state (LiteRT)
   /// from continuing another chat. Cancel [handle] to stop just this answer.
+  /// A [jsonSchema] forces the answer into that form ([supportsJsonSchema]).
   Future<String> generate({
     required String prompt,
     String? systemPrompt,
@@ -305,6 +338,7 @@ class InferenceService extends GetxService {
     String? audioPath,
     int? maxTokens,
     double? temperature,
+    Map<String, dynamic>? jsonSchema,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     GenerationHandle? handle,
@@ -319,6 +353,7 @@ class InferenceService extends GetxService {
         audioPath: audioPath,
         maxTokens: maxTokens,
         temperature: temperature,
+        jsonSchema: jsonSchema,
         stopSequences: stopSequences,
         onToken: onToken,
         handle: handle,
@@ -336,6 +371,7 @@ class InferenceService extends GetxService {
     String? systemPrompt,
     List<Map<String, String>>? conversationHistory,
     String source = 'agent',
+    String? conversationId,
     int? maxTokens,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
@@ -346,12 +382,32 @@ class InferenceService extends GetxService {
         systemPrompt: systemPrompt,
         conversationHistory: conversationHistory,
         source: source,
+        conversationId: conversationId,
         maxTokens: maxTokens,
         stopSequences: stopSequences,
         onToken: onToken,
         handle: handle,
         tools: true,
       );
+
+  /// Reply length for a request from an API client. An explicit [requested]
+  /// length counts even above the app's own [setting]; both end where the
+  /// context would overflow, which would cost the whole reply. The prompt is
+  /// estimated on the high side, at three bytes per token.
+  static int apiTokenLimit({
+    required int? requested,
+    required int setting,
+    required int contextTokens,
+    required int promptBytes,
+  }) {
+    final wanted = requested != null && requested > 0 ? requested : setting;
+    if (contextTokens <= 0) return wanted;
+    final free = max(256, contextTokens - promptBytes ~/ 3 - 64);
+    return min(wanted, free);
+  }
+
+  /// Coding tools write whole files in one tool turn.
+  static const _defaultToolTurnTokens = 8192;
 
   /// One client-owned turn. The HTTP client supplies any tool results.
   Future<ToolTurn> generateToolTurn(ToolRequest turn, int? maxTokens,
@@ -360,9 +416,16 @@ class InferenceService extends GetxService {
     if (engine == null || !isModelLoaded.value) {
       throw const ToolsUnsupportedException();
     }
-    final limit = _hive.getSetting<int>(AppConstants.keyMaxTokens,
+    final setting = _hive.getSetting<int>(AppConstants.keyMaxTokens,
             defaultValue: AppConstants.defaultMaxTokens) ??
         AppConstants.defaultMaxTokens;
+    final limit = apiTokenLimit(
+      requested: maxTokens,
+      setting: max(setting, _defaultToolTurnTokens),
+      contextTokens: contextTokensTotal.value,
+      promptBytes:
+          utf8.encode(jsonEncode([turn.messages, turn.tools])).length,
+    );
     final request = handle ?? GenerationHandle();
     _requests.add(request);
     isGenerating.value = true;
@@ -372,9 +435,7 @@ class InferenceService extends GetxService {
           throw StateError('The model was unloaded.');
         }
         generationSource.value = 'server';
-        return engine.generateToolTurn(
-            turn, maxTokens == null || maxTokens > limit ? limit : maxTokens,
-            handle: request);
+        return engine.generateToolTurn(turn, limit, handle: request);
       });
       if (result == null || request.isCancelled) {
         throw StateError('Interrupted');
@@ -405,11 +466,16 @@ class InferenceService extends GetxService {
     required List<String> stopSequences,
     required void Function(String token)? onToken,
     double? temperature,
+    Map<String, dynamic>? jsonSchema,
     required GenerationHandle? handle,
     bool tools = false,
   }) async {
     if (!supportsLocalInference || _engine == null || !isModelLoaded.value) {
       return 'ERROR: No model loaded. Go to Models tab to download and load one.';
+    }
+
+    if (jsonSchema != null && !supportsJsonSchema) {
+      return 'ERROR: The loaded model or engine cannot give structured answers.';
     }
 
     final request = handle ?? GenerationHandle();
@@ -433,6 +499,7 @@ class InferenceService extends GetxService {
           imagePath: imagePath,
           audioPath: audioPath,
           temperature: temperature,
+          jsonSchema: jsonSchema,
           maxTokens: maxTokens,
           stopSequences: stopSequences,
           onToken: onToken,
@@ -459,6 +526,7 @@ class InferenceService extends GetxService {
     required String? imagePath,
     required String? audioPath,
     required double? temperature,
+    required Map<String, dynamic>? jsonSchema,
     required int? maxTokens,
     required List<String> stopSequences,
     required void Function(String token)? onToken,
@@ -498,9 +566,20 @@ class InferenceService extends GetxService {
             defaultValue: AppConstants.defaultMaxTokens,
           ) ??
           AppConstants.defaultMaxTokens;
-      final effectiveMaxTokens = (maxTokens != null && maxTokens > 0)
-          ? (maxTokens < settingMaxTokens ? maxTokens : settingMaxTokens)
-          : settingMaxTokens;
+      final asked = maxTokens != null && maxTokens > 0;
+      final effectiveMaxTokens = asked && source == 'server'
+          ? apiTokenLimit(
+              requested: maxTokens,
+              setting: settingMaxTokens,
+              contextTokens: contextTokensTotal.value,
+              promptBytes: utf8.encode(prompt).length +
+                  utf8.encode(systemPrompt ?? AppConstants.systemPrompt).length +
+                  (conversationHistory ?? const []).fold(
+                      0, (n, m) => n + utf8.encode(m['content'] ?? '').length),
+            )
+          : asked
+              ? min(maxTokens, settingMaxTokens)
+              : settingMaxTokens;
 
       void handleToken(String rawToken) {
         if (request.isCancelled) return;
@@ -553,6 +632,7 @@ class InferenceService extends GetxService {
         imagePath: imagePath,
         audioPath: audioPath,
         conversationKey: '$source:${conversationId ?? ''}',
+        jsonSchema: jsonSchema,
         handle: run,
         onToken: handleToken,
       );
@@ -592,6 +672,9 @@ class InferenceService extends GetxService {
       return 'ERROR: $e';
     } finally {
       unregister();
+      request.promptTokens = run.promptTokens;
+      request.completionTokens = run.completionTokens;
+      request.truncated = run.truncated && !stopSequenceHit;
     }
   }
 
@@ -642,7 +725,10 @@ class InferenceService extends GetxService {
     }
   }
 
+  static const _cancelledLoad = 'The load was cancelled.';
+
   Future<platform.LoadResult> _loadModelOnEngine({
+    required platform.InferenceEngine engine,
     required String modelPath,
     required String? modelRuntime,
     required int contextSize,
@@ -662,7 +748,7 @@ class InferenceService extends GetxService {
     final fallbackToCpu = tryLiteRtGpu && liteRtPerformanceMode == 'auto_fast';
     Future<platform.LoadResult> loadOnCpu() {
       modelLoadProgress.value = 0.0;
-      return _engine!.loadModel(
+      return engine.loadModel(
         modelPath: modelPath,
         modelRuntime: modelRuntime,
         contextSize: contextSize,
@@ -678,7 +764,7 @@ class InferenceService extends GetxService {
     }
 
     try {
-      final result = await _engine!.loadModel(
+      final result = await engine.loadModel(
         modelPath: modelPath,
         modelRuntime: modelRuntime,
         contextSize: contextSize,
@@ -729,7 +815,9 @@ class InferenceService extends GetxService {
 
   String _runtimeFor(String modelPath, String? modelRuntime) {
     final runtime = modelRuntime?.toLowerCase();
-    if (runtime == 'litert' || runtime == 'llama') return runtime!;
+    if (const {'litert', 'llama', 'localmaxxer'}.contains(runtime)) {
+      return runtime!;
+    }
     return modelPath.toLowerCase().endsWith('.litertlm') ? 'litert' : 'llama';
   }
 }

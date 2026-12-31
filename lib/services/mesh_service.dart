@@ -246,6 +246,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
 
   static const defaultControlPort = 50061;
   static const _probeTimeout = Duration(seconds: 2);
+
+  /// A small request including connecting and reading the whole answer.
+  static const _exchangeTimeout = Duration(seconds: 4);
   static const _heartbeat = Duration(seconds: 4);
   static const _failoverAfterMisses = 3;
   static const _rebalanceCooldown = Duration(seconds: 30);
@@ -265,6 +268,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   Timer? _heartbeatTimer;
   Timer? _rebalanceTimer;
   Timer? _autoconnectTimer;
+  Timer? _netLogTimer;
   bool _ticking = false;
   final _loggedOnce = <String>{};
   int _autoconnectIdle = 0;
@@ -389,10 +393,16 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   /// Rate-limits network work triggered by repeated discovery announcements.
   final _lastDiscoveryAt = <String, int>{};
 
+  /// Endpoints that answered the last rejoin round.
+  Set<String> _rejoined = const {};
+
   /// Set when this device should (re)load the model as master: after a
   /// failover claim or a user master pick, so an idle master doesn't
   /// auto-load a model the user never asked for.
   bool _pendingMasterReload = false;
+
+  /// False while no device can be master, so that is logged only once.
+  bool _hasMasterCandidate = true;
 
   /// Set when a device was paired during a rebalance cooldown: retry the
   /// rebalance on the next heartbeat so the new device is pulled in.
@@ -478,6 +488,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     _autoconnectTimer?.cancel();
     _discovery?.stop();
     _controlServer?.close(force: true);
+    _saveNetLog();
     super.onClose();
   }
 
@@ -486,6 +497,8 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   /// re-announce right away instead of waiting for the next heartbeat.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The system may end a paused app without another word.
+    if (state == AppLifecycleState.paused) _saveNetLog();
     if (state != AppLifecycleState.resumed || !clusterEnabled.value) return;
     unawaited(() async {
       // Let every peer be handled again, even one seen just before suspend.
@@ -613,6 +626,12 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   final _mergedChatRev = <String, String>{};
   bool _syncingChats = false;
 
+  /// Devices whose last sync failed: when to try again and how long to wait
+  /// after the next failure.
+  final _syncRetry = <String, ({DateTime at, Duration wait})>{};
+  static const _firstSyncRetry = Duration(seconds: 30);
+  static const _maxSyncRetry = Duration(minutes: 10);
+
   /// Without a passcode anyone on the network could read the history.
   bool get _chatSyncReady => chatSyncEnabled.value && _passcodeKey != null;
 
@@ -620,6 +639,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     chatSyncEnabled.value = value;
     chatSyncStatus.value = '';
     _mergedChatRev.clear();
+    _syncRetry.clear();
     if (!value) _peerChatRev.clear();
     await _hive.setSetting('mesh_chat_sync', value);
     if (value) unawaited(_syncChats());
@@ -632,7 +652,8 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       return;
     }
     final codec = ChatSyncCodec(_passcodeKey!);
-    final answer = codec.seal(_chatSync.answer(codec.open(body)));
+    final question = await codec.openInBackground(body);
+    final answer = await codec.sealInBackground(_chatSync.answer(question));
     request.response.headers.contentType = ContentType.binary;
     request.response.add(answer);
     await request.response.close();
@@ -654,17 +675,27 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
             rev == _chatSync.revision()) {
           continue;
         }
+        final retry = _syncRetry[node.id];
+        if (retry != null && DateTime.now().isBefore(retry.at)) continue;
         final result = ChatSyncResult();
         try {
           final merged = await _chatSync.pullFrom(
               (request) => _askChatSync(endpoint, request), result);
           if (merged != null) _mergedChatRev[node.id] = merged;
+          _syncRetry.remove(node.id);
           final now = DateTime.now();
           chatSyncStatus.value = 'Synced with ${node.name} at '
               '${now.hour}:${now.minute.toString().padLeft(2, '0')}';
         } catch (e) {
           chatSyncStatus.value = 'Sync with ${node.name} failed';
-          _logOnce('sync-${node.id}-$e',
+          final wait = retry?.wait ?? _firstSyncRetry;
+          final longer = wait * 2;
+          _syncRetry[node.id] = (
+            at: DateTime.now().add(wait),
+            wait: longer > _maxSyncRetry ? _maxSyncRetry : longer,
+          );
+          // Without the text: it can hold a different port every time.
+          _logOnce('sync-${node.id}-${e.runtimeType}',
               'Chat sync with ${node.name} failed: $e');
         }
         // Also after a failure: what already arrived is valid.
@@ -680,12 +711,12 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     final codec = ChatSyncCodec(_passcodeKey!);
     // Ties the answer to this request, so an old one can't be replayed.
     final rid = MeshSecurity.newNonce();
+    final payload = codec.seal({...request, 'rid': rid});
     final client = HttpClient()..connectionTimeout = _probeTimeout;
     try {
       final req = await client
           .postUrl(Uri.parse('http://$endpoint/mesh/sync'))
           .timeout(_probeTimeout);
-      final payload = codec.seal({...request, 'rid': rid});
       req.headers.contentType = ContentType.binary;
       _signRequest(req, payload);
       req.add(payload);
@@ -699,7 +730,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
             ? 'chat sync is off there'
             : 'HTTP ${res.statusCode}');
       }
-      final answer = codec.open(bytes.takeBytes());
+      final answer = await codec.openInBackground(bytes.takeBytes());
       if (answer['rid'] != rid) throw StateError('unexpected answer');
       return answer;
     } finally {
@@ -871,7 +902,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       return;
     }
     _lastDiscoveryAt[peer.id] = now;
-    _noteAutoconnectActivity();
+    if (known == null || moved || !_nodeById(peer.id).online) {
+      _noteAutoconnectActivity();
+    }
 
     _rememberAnnounced(peer.id, peer.name, peer.controlEndpoint);
 
@@ -917,10 +950,12 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         final sameDevice = port == null
             ? null
             : cluster.workers.firstWhereOrNull((w) =>
-                w.id != null &&
-                (w.id == peer.id || _metaFor(w)?.id == peer.id));
+                w.id == peer.id || _metaFor(w)?.id == peer.id);
         var relocated = false;
         if (sameDevice != null) {
+          // The advertised address can be a VPN or Docker one. Keep the saved
+          // address then; the next announcement tries again.
+          if (!await cluster.probeEndpoint(rpc)) return;
           relocated = await cluster.moveWorker(sameDevice, host, port!);
           if (relocated) {
             final meta = _peerMeta.remove(sameDevice.endpoint);
@@ -1089,7 +1124,14 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     );
     if (targets.isEmpty) return;
     final results = await Future.wait(targets.map(_announceToEndpoint));
-    if (results.any((ok) => ok)) _noteAutoconnectActivity();
+    final reached = {
+      for (var i = 0; i < targets.length; i++)
+        if (results[i]) targets[i],
+    };
+    // Only a device that came back is news; otherwise the search for others
+    // would never slow down.
+    if (reached.difference(_rejoined).isNotEmpty) _noteAutoconnectActivity();
+    _rejoined = reached;
   }
 
   // ── Master selection ───────────────────────────────────────────────────
@@ -1359,7 +1401,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       {int? sinceMs}) {
     if (id.isEmpty || id == nodeId) return;
     final existing = _announced[id];
-    _announced[id] = MeshPeerMeta(
+    final next = MeshPeerMeta(
       id: id,
       name: name,
       controlEndpoint:
@@ -1371,9 +1413,15 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       pairedAtMs: existing?.pairedAtMs ??
           DateTime.now().millisecondsSinceEpoch,
     );
-    _hive.setSetting('mesh_announced', {
-      for (final e in _announced.entries) e.key: e.value.toMap(),
-    });
+    // Every heartbeat of every peer gets here: only write real changes.
+    if (existing != null &&
+        existing.name == next.name &&
+        existing.controlEndpoint == next.controlEndpoint &&
+        existing.sinceMs == next.sinceMs) {
+      return;
+    }
+    _announced[id] = next;
+    unawaited(_saveAnnounced());
   }
 
   /// Sets the master this device follows and remembers it across restarts,
@@ -1721,24 +1769,61 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     _log('security', message: message);
   }
 
+  /// One signed request to a peer. [timeout] covers everything up to the last
+  /// byte of the answer and the connection is always closed: a peer that
+  /// stops answering halfway must neither block the caller nor leak a socket.
+  Future<({int statusCode, String body})> _exchange(
+    String endpoint,
+    String path, {
+    List<int>? post,
+    Duration timeout = _exchangeTimeout,
+  }) async {
+    final client = HttpClient()..connectionTimeout = _probeTimeout;
+    Future<({int statusCode, String body})> run() async {
+      final uri = Uri.parse('http://$endpoint$path');
+      final req =
+          post == null ? await client.getUrl(uri) : await client.postUrl(uri);
+      if (post != null) req.headers.contentType = ContentType.json;
+      _signRequest(req, post ?? const []);
+      if (post != null) req.add(post);
+      final res = await req.close();
+      return (
+        statusCode: res.statusCode,
+        body: await res.transform(utf8.decoder).join(),
+      );
+    }
+
+    try {
+      return await run().timeout(timeout);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// A peer's resource figures (see NodeMetrics.fromMap), or null when it
+  /// doesn't answer within three seconds or rejects our passcode.
+  Future<Map<String, dynamic>?> fetchPeerMetrics(String endpoint) async {
+    try {
+      final res = await _exchange(endpoint, '/mesh/metrics',
+          timeout: const Duration(seconds: 3));
+      if (res.statusCode != HttpStatus.ok) return null;
+      return Map<String, dynamic>.from(jsonDecode(res.body) as Map);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<Map<String, dynamic>?> _fetchInfo(String? endpoint) async {
     if (endpoint == null) return null;
     try {
-      final client = HttpClient()..connectionTimeout = _probeTimeout;
-      final req = await client
-          .getUrl(Uri.parse('http://$endpoint/mesh/info'))
-          .timeout(_probeTimeout);
-      _signRequest(req, const []);
-      final res = await req.close().timeout(_probeTimeout);
-      final body = await res.transform(utf8.decoder).join();
-      client.close(force: true);
+      final res = await _exchange(endpoint, '/mesh/info');
       // The device answered but rejected our passcode: it is reachable, just
       // not trusted. Report that instead of treating it as offline.
       if (res.statusCode == HttpStatus.unauthorized) {
         return {'unauthorized': true};
       }
       if (res.statusCode != 200) return null;
-      final map = jsonDecode(body);
+      final map = jsonDecode(res.body);
       return map is Map<String, dynamic>
           ? map
           : Map<String, dynamic>.from(map as Map);
@@ -1758,15 +1843,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
 
   Future<bool> _ping(String endpoint) async {
     try {
-      final client = HttpClient()..connectionTimeout = _probeTimeout;
-      final req = await client
-          .getUrl(Uri.parse('http://$endpoint/mesh/ping'))
-          .timeout(_probeTimeout);
-      _signRequest(req, const []);
-      final res = await req.close().timeout(_probeTimeout);
-      await res.drain();
-      client.close(force: true);
-      return res.statusCode == 200;
+      return (await _exchange(endpoint, '/mesh/ping')).statusCode == 200;
     } catch (_) {
       return false;
     }
@@ -1804,6 +1881,8 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
           if (!_mayHost(n)) n.id,
       },
     );
+    final hadCandidate = _hasMasterCandidate;
+    _hasMasterCandidate = elected != null;
     if (elected != null && elected != masterId.value) {
       _followMaster(elected);
       if (elected == nodeId &&
@@ -1819,7 +1898,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
           message: elected == nodeId
               ? 'This device took over as master ($reason)'
               : '${_name(elected)} is the master now ($reason)');
-    } else if (elected == null && masterId.value != null) {
+    } else if (elected == null && hadCandidate && masterId.value != null) {
       _log('offline',
           deviceId: masterId.value,
           deviceName: _name(masterId.value),
@@ -1844,6 +1923,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         node.systemModels.isNotEmpty;
   }
 
+  @visibleForTesting
+  Future<void> maintainModelForTest() => _maintainModel();
+
   /// Master-side maintenance: keep the model healthy across device changes.
   Future<void> _maintainModel() async {
     if (!clusterEnabled.value || _reloading) return;
@@ -1861,12 +1943,16 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
               n.id != nodeId &&
               n.rpcEndpoint != null &&
               n.state == NodeState.offline &&
-              cluster.workers.any((w) => '${w.host}:${w.port}' == n.rpcEndpoint))
+              // Only a device that carries a part of the loaded model. Any
+              // other offline device would trigger reloads forever.
+              cluster.splitEndpoints.contains(n.rpcEndpoint))
           .toList();
       final holdingModel = inference.isModelLoaded.value;
-      final needsRebalance = (holdingModel && lostWorkers.isNotEmpty &&
-              cluster.split.isNotEmpty) ||
-          (_rebalancePending && holdingModel);
+      // Without the lost part no answer can finish, so that reload doesn't
+      // wait. Pulling in a new device must not cut off a running answer.
+      final needsRebalance = holdingModel &&
+          (lostWorkers.isNotEmpty ||
+              (_rebalancePending && !inference.isGenerating.value));
       if (needsRebalance && _cooldownOk(_lastRebalanceAt, _rebalanceCooldown)) {
         _lastRebalanceAt = DateTime.now();
         _rebalancePending = false;
@@ -2008,8 +2094,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   Future<void> _reloadModel({required String reason}) async {
     final inference = Get.find<InferenceService>();
     if (_reloading || inference.isLoadingModel.value) return;
+    final loaded = inference.isModelLoaded.value;
     final path = _findReloadableModel();
-    if (path == null) {
+    if (path == null && !loaded) {
       _log('error',
           message:
               'Cannot reload the model ($reason): the model file is not on '
@@ -2019,8 +2106,21 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     _reloading = true;
     try {
       _log('rebalance', message: 'Reloading model ($reason)…');
-      final result = await inference.loadModel(path,
-          modelName: _hive.getSetting<String>(AppConstants.keyLocalModelName));
+      final String result;
+      if (loaded || path == null) {
+        // Same files, engine and options as the user's own load.
+        result = await inference.reloadModel();
+      } else {
+        // The saved engine belongs to the saved model, not to a peer's file.
+        final own =
+            path == _hive.getSetting<String>(AppConstants.keyLocalModelPath);
+        final runtime = own
+            ? _hive.getSetting<String>(AppConstants.keyLocalModelRuntime) ?? ''
+            : '';
+        result = await inference.loadModel(path,
+            modelName: _hive.getSetting<String>(AppConstants.keyLocalModelName),
+            modelRuntime: runtime.isEmpty ? null : runtime);
+      }
       // Judge by the actual state: a failed engine load returns its message,
       // which doesn't necessarily start with "ERROR".
       final ok = inference.isModelLoaded.value;
@@ -2265,9 +2365,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
 
   int _freeRamMb() {
     try {
-      final cluster = Get.find<ClusterService>();
-      final cpu = cluster.localCpuDevice.value;
-      return (cpu?.freeMemoryBytes ?? 0) ~/ (1024 * 1024);
+      return Get.find<ClusterService>().freeSystemRamBytes ~/ (1024 * 1024);
     } catch (_) {
       return 0;
     }
@@ -2555,6 +2653,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     final senderImageBackend =
         MeshLogic.normalizeModelName(body['imageBackend']);
     final known = nodes.firstWhereOrNull((n) => n.id == senderId);
+    final wasOnline = known?.online ?? false;
     if (known != null) {
       known.state = NodeState.online;
       known.name = senderName;
@@ -2616,10 +2715,13 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     // one): re-point chat routing before anyone reads it, don't wait for the
     // next probe.
     _updateModelHost();
-    _log('online',
-        deviceId: senderId,
-        deviceName: senderName,
-        message: '$senderName announced itself');
+    // Devices announce themselves every few seconds; only the first is news.
+    if (!wasOnline) {
+      _log('online',
+          deviceId: senderId,
+          deviceName: senderName,
+          message: '$senderName announced itself');
+    }
     // Follow the sender's master when its claim is the better one. The
     // comparison is deterministic, so two devices that both think they are
     // master don't adopt each other and stop electing.
@@ -2663,7 +2765,12 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     if (senderMaster == senderId &&
         senderId != nodeId &&
         !selfIsMaster &&
-        senderModelPath != null) {
+        senderModelPath != null &&
+        senderModelPath !=
+            _hive.getSetting<String>(AppConstants.keyLocalModelPath) &&
+        // A path that is missing here would only lose this device's own model.
+        File(senderModelPath).existsSync()) {
+      await _hive.setSetting(AppConstants.keyLocalModelRuntime, null);
       await _hive.setSetting(
           AppConstants.keyLocalModelPath, senderModelPath);
       if (senderModelName != null) {
@@ -2916,7 +3023,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       case 'globalSystemPrompt':
         await c.setGlobalSystemPrompt(value as String);
       case 'stopSequences':
-        await c.setStopSequences((value as List).join('\n'), quiet: true);
+        // One per line, so line breaks inside a sequence have to be escaped.
+        await c.setStopSequences(
+            SettingsController.stopSequenceLines(
+                (value as List).whereType<String>()),
+            quiet: true);
       case 'litertPerformanceMode':
         await c.setLiteRtPerformanceMode(value as String);
       case 'imageSteps':
@@ -3528,6 +3639,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   }
 
   Future<Map<String, dynamic>> _metricsJson() async {
+    Get.find<ClusterService>().refreshLocalCpuDevice();
     final collector = _metrics ??
         MetricsCollector(
             nodeId: nodeId, name: nodeName, kind: _selfKind());
@@ -3695,10 +3807,6 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   Future<bool> _announceToEndpoint(String endpoint,
       {String? modelPathOverride}) async {
     try {
-      final client = HttpClient()..connectionTimeout = _probeTimeout;
-      final req = await client
-          .postUrl(Uri.parse('http://$endpoint/mesh/announce'))
-          .timeout(_probeTimeout);
       final inference = Get.find<InferenceService>();
       final loaded = inference.isModelLoaded.value;
       final payload = utf8.encode(jsonEncode({
@@ -3716,13 +3824,9 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         'sinceMs': _sinceMs(),
         'controlEndpoint': '${_selfLanAddress() ?? '127.0.0.1'}:$controlPort',
       }));
-      _signRequest(req, payload);
-      req.add(payload);
-      final res = await req.close().timeout(_probeTimeout);
-      final body = await res.transform(utf8.decoder).join();
-      client.close(force: true);
+      final res = await _exchange(endpoint, '/mesh/announce', post: payload);
       if (res.statusCode != 200) return false;
-      final info = jsonDecode(body);
+      final info = jsonDecode(res.body);
       if (info is Map && _sameGroup(info)) {
         final theirMaster = info['master'] as String?;
         final theirId = info['id'] as String?;
@@ -3773,10 +3877,6 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       final endpoint = node.controlEndpoint;
       if (endpoint == null) continue;
       try {
-        final client = HttpClient()..connectionTimeout = _probeTimeout;
-        final req = await client
-            .postUrl(Uri.parse('http://$endpoint/mesh/set-master'))
-            .timeout(_probeTimeout);
         final inference = Get.find<InferenceService>();
         final payload = utf8.encode(jsonEncode({
           'id': id,
@@ -3786,11 +3886,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
           'modelPath': _modelPath(),
           ..._imageAdvert(),
         }));
-        _signRequest(req, payload);
-        req.add(payload);
-        final res = await req.close().timeout(_probeTimeout);
-        await res.drain();
-        client.close(force: true);
+        await _exchange(endpoint, '/mesh/set-master', post: payload);
       } catch (_) {}
     }
   }
@@ -3800,19 +3896,12 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   /// true}` when it answered but rejected our passcode.
   Future<Map<String, dynamic>?> getRemoteSettings(String endpoint) async {
     try {
-      final client = HttpClient()..connectionTimeout = _probeTimeout;
-      final req = await client
-          .getUrl(Uri.parse('http://$endpoint/mesh/settings'))
-          .timeout(_probeTimeout);
-      _signRequest(req, const []);
-      final res = await req.close().timeout(_probeTimeout);
-      final body = await res.transform(utf8.decoder).join();
-      client.close(force: true);
+      final res = await _exchange(endpoint, '/mesh/settings');
       if (res.statusCode == HttpStatus.unauthorized) {
         return {'unauthorized': true};
       }
       if (res.statusCode != 200) return null;
-      final map = jsonDecode(body);
+      final map = jsonDecode(res.body);
       return map is Map ? Map<String, dynamic>.from(map) : null;
     } catch (_) {
       return null;
@@ -3825,19 +3914,12 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   Future<Map<String, dynamic>> applyRemoteSettings(
       String endpoint, Map<String, dynamic> patch) async {
     // A master change can push to every peer, so allow more than a probe.
-    const timeout = Duration(seconds: 8);
+    const timeout = Duration(seconds: 10);
     try {
-      final client = HttpClient()..connectionTimeout = _probeTimeout;
-      final req = await client
-          .postUrl(Uri.parse('http://$endpoint/mesh/settings'))
-          .timeout(_probeTimeout);
-      final payload = utf8.encode(jsonEncode({'settings': patch}));
-      _signRequest(req, payload);
-      req.add(payload);
-      final res = await req.close().timeout(timeout);
-      final body = await res.transform(utf8.decoder).join();
-      client.close(force: true);
-      final decoded = body.isEmpty ? null : jsonDecode(body);
+      final res = await _exchange(endpoint, '/mesh/settings',
+          post: utf8.encode(jsonEncode({'settings': patch})),
+          timeout: timeout);
+      final decoded = res.body.isEmpty ? null : jsonDecode(res.body);
       final out = decoded is Map
           ? Map<String, dynamic>.from(decoded)
           : <String, dynamic>{};
@@ -4112,32 +4194,20 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     String endpoint,
     String path,
     Map<String, dynamic> body, {
-    Duration timeout = _probeTimeout,
+    Duration timeout = _exchangeTimeout,
   }) async {
-    final client = HttpClient()..connectionTimeout = _probeTimeout;
+    final res = await _exchange(endpoint, path,
+        post: utf8.encode(jsonEncode(body)), timeout: timeout);
+    Map<String, dynamic> map = {};
     try {
-      final req = await client
-          .postUrl(Uri.parse('http://$endpoint$path'))
-          .timeout(_probeTimeout);
-      req.headers.contentType = ContentType.json;
-      final payload = utf8.encode(jsonEncode(body));
-      _signRequest(req, payload);
-      req.add(payload);
-      final res = await req.close().timeout(timeout);
-      final text = await res.transform(utf8.decoder).join();
-      Map<String, dynamic> map = {};
-      try {
-        final decoded = jsonDecode(text);
-        if (decoded is Map) map = Map<String, dynamic>.from(decoded);
-      } catch (_) {}
-      if (res.statusCode != 200) {
-        throw _MeshChatError(
-            res.statusCode, map['error']?.toString() ?? text.trim());
-      }
-      return map;
-    } finally {
-      client.close(force: true);
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map) map = Map<String, dynamic>.from(decoded);
+    } catch (_) {}
+    if (res.statusCode != 200) {
+      throw _MeshChatError(
+          res.statusCode, map['error']?.toString() ?? res.body.trim());
     }
+    return map;
   }
 
   /// Asks another mesh device to load an image model that is on its disk.
@@ -4308,11 +4378,15 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       // A diffusion render can take minutes on a phone.
       final res = await req.close().timeout(const Duration(minutes: 10));
       if (res.statusCode != 200) {
-        final body = await res.transform(utf8.decoder).join();
+        final body =
+            await res.transform(utf8.decoder).join().timeout(_probeTimeout);
         throw _MeshChatError(res.statusCode, body);
       }
-      await for (final chunk
-          in res.transform(utf8.decoder).transform(const LineSplitter())) {
+      await for (final chunk in res
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          // A host that vanished sends nothing, not even an error.
+          .timeout(const Duration(minutes: 10))) {
         yield chunk;
       }
     } finally {
@@ -4355,9 +4429,17 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     if (netEvents.length > _maxNetEvents) {
       netEvents.removeRange(_maxNetEvents, netEvents.length);
     }
-    _hive.setSetting(
-        'mesh_netlog', [for (final e in netEvents) e.toMap()]);
+    // The whole list is rewritten each time, so collect events for a while.
+    _netLogTimer ??= Timer(const Duration(seconds: 30), _saveNetLog);
     Get.find<AppLogService>().info('[Mesh] $message');
+  }
+
+  void _saveNetLog() {
+    if (_netLogTimer == null) return;
+    _netLogTimer?.cancel();
+    _netLogTimer = null;
+    unawaited(_hive.setSetting(
+        'mesh_netlog', [for (final e in netEvents) e.toMap()]));
   }
 
   /// Network analysis for the UI: recent events, grouped.

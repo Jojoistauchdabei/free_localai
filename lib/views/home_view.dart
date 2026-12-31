@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../controllers/home_controller.dart';
@@ -67,7 +68,10 @@ class HomeView extends GetView<HomeController> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Obx(() => Scaffold(
+    return _TabShortcuts(
+      count: _tabs.length,
+      onTab: controller.changeTab,
+      child: Obx(() => Scaffold(
           key: controller.scaffoldKey,
           backgroundColor: isDark ? Colors.black : Colors.white,
           drawer: const ChatDrawer(),
@@ -112,7 +116,8 @@ class HomeView extends GetView<HomeController> {
           }),
           bottomNavigationBar:
               _isWide ? null : _buildBottomNav(context, isDark),
-        ));
+        )),
+    );
   }
 
   Widget _buildBottomNav(BuildContext context, bool isDark) {
@@ -134,65 +139,69 @@ class HomeView extends GetView<HomeController> {
         top: false,
         child: SizedBox(
           height: 60,
-          child: Row(children: [
-            for (var i = 0; i < _tabs.length; i++)
-              Expanded(
-                child: Semantics(
-                  selected: current == i,
-                  button: true,
-                  excludeSemantics: true,
-                  label: _tabs[i].label,
-                  onTap: () => controller.changeTab(i),
-                  child: PlainTap(
-                    onTap: () {
-                      if (current != i) Haptics.selectionClick();
-                      controller.changeTab(i);
-                    },
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        AnimatedContainer(
-                          duration: const Duration(milliseconds: 160),
-                          width: 46,
-                          height: 30,
-                          decoration: BoxDecoration(
-                            color: current == i
-                                ? accent.withValues(alpha: 0.13)
-                                : Colors.transparent,
-                            borderRadius: BorderRadius.circular(15),
-                          ),
-                          child: AnimatedSwitcher(
+          // On wide windows the tabs stay together in the middle.
+          child: CentredWidth(
+            max: _tabs.length * 96,
+            child: Row(children: [
+              for (var i = 0; i < _tabs.length; i++)
+                Expanded(
+                  child: Semantics(
+                    selected: current == i,
+                    button: true,
+                    excludeSemantics: true,
+                    label: _tabs[i].label,
+                    onTap: () => controller.changeTab(i),
+                    child: PlainTap(
+                      onTap: () {
+                        if (current != i) Haptics.selectionClick();
+                        controller.changeTab(i);
+                      },
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          AnimatedContainer(
                             duration: const Duration(milliseconds: 160),
-                            child: Icon(
-                              current == i
-                                  ? _tabs[i].activeIcon
-                                  : _tabs[i].icon,
-                              key: ValueKey(current == i),
-                              size: 23,
-                              color: current == i ? accent : muted,
+                            width: 46,
+                            height: 30,
+                            decoration: BoxDecoration(
+                              color: current == i
+                                  ? accent.withValues(alpha: 0.13)
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(15),
+                            ),
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 160),
+                              child: Icon(
+                                current == i
+                                    ? _tabs[i].activeIcon
+                                    : _tabs[i].icon,
+                                key: ValueKey(current == i),
+                                size: 23,
+                                color: current == i ? accent : muted,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(height: 2),
-                        Flexible(
-                            child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text(_tabs[i].label,
-                                    maxLines: 1,
-                                    style: GoogleFonts.inter(
-                                        fontSize: 10.5,
-                                        letterSpacing: 0.1,
-                                        fontWeight: current == i
-                                            ? FontWeight.w600
-                                            : FontWeight.w500,
-                                        color:
-                                            current == i ? accent : muted)))),
-                      ],
+                          const SizedBox(height: 2),
+                          Flexible(
+                              child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(_tabs[i].label,
+                                      maxLines: 1,
+                                      style: GoogleFonts.inter(
+                                          fontSize: 10.5,
+                                          letterSpacing: 0.1,
+                                          fontWeight: current == i
+                                              ? FontWeight.w600
+                                              : FontWeight.w500,
+                                          color:
+                                              current == i ? accent : muted)))),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-          ]),
+            ]),
+          ),
         ),
       ),
     );
@@ -256,6 +265,63 @@ class HomeView extends GetView<HomeController> {
       ]),
     );
   }
+}
+
+/// Ctrl+1 to Ctrl+9 (Cmd on a Mac) open the tabs, whatever has the focus.
+class _TabShortcuts extends StatefulWidget {
+  final int count;
+  final ValueChanged<int> onTab;
+  final Widget child;
+  const _TabShortcuts(
+      {required this.count, required this.onTab, required this.child});
+
+  @override
+  State<_TabShortcuts> createState() => _TabShortcutsState();
+}
+
+class _TabShortcutsState extends State<_TabShortcuts> {
+  static final _digits = [
+    LogicalKeyboardKey.digit1,
+    LogicalKeyboardKey.digit2,
+    LogicalKeyboardKey.digit3,
+    LogicalKeyboardKey.digit4,
+    LogicalKeyboardKey.digit5,
+    LogicalKeyboardKey.digit6,
+    LogicalKeyboardKey.digit7,
+    LogicalKeyboardKey.digit8,
+    LogicalKeyboardKey.digit9,
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    HardwareKeyboard.instance.addHandler(_onKey);
+  }
+
+  @override
+  void dispose() {
+    HardwareKeyboard.instance.removeHandler(_onKey);
+    super.dispose();
+  }
+
+  bool _onKey(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    final keys = HardwareKeyboard.instance;
+    if (!(keys.isControlPressed || keys.isMetaPressed) ||
+        keys.isAltPressed ||
+        keys.isShiftPressed) {
+      return false;
+    }
+    final index = _digits.indexOf(event.logicalKey);
+    if (index < 0 || index >= widget.count) return false;
+    // Not behind an open sheet or dialog.
+    if (ModalRoute.isCurrentOf(context) == false) return false;
+    widget.onTab(index);
+    return true;
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 class _NavItem {

@@ -47,40 +47,48 @@ class _AppsViewState extends State<AppsView> {
   }
 
   Future<void> _select(AppEntry app) async {
+    if (!await _mayDiscardDraft()) return;
     await _controller.select(app);
     if (mounted) setState(() {});
   }
 
-  Future<String?> _askName({required String title, String initial = ''}) async {
-    final text = TextEditingController(text: initial);
-    final result = await showAppSheet<String>(
-      context,
-      title: title,
-      subtitle: 'Letters, digits, spaces, "-", "_" and "." are allowed.',
-      builder: (ctx) => Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          TextField(
-            controller: text,
-            autofocus: true,
-            textInputAction: TextInputAction.done,
-            onSubmitted: (value) => Navigator.pop(ctx, value),
-            decoration: appInputDecoration(ctx, hint: 'App name'),
-          ),
-          const SizedBox(height: 16),
-          PrimaryButton(
-            label: 'Continue',
-            onPressed: () => Navigator.pop(ctx, text.text),
-          ),
-        ],
-      ),
-    );
-    text.dispose();
-    return result;
+  Future<bool> _mayDiscardDraft() async =>
+      !_controller.draftEdited ||
+      await confirmSheet(
+        context,
+        title: 'Discard changes?',
+        message: 'Your changes to "${_controller.loadedDraftName}" are not '
+            'saved.',
+        confirmLabel: 'Discard',
+        destructive: true,
+      );
+
+  Future<void> _save() async {
+    if (_controller.draftOutdated) {
+      final ok = await confirmSheet(
+        context,
+        title: 'Replace the newer version?',
+        message: '"${_controller.loadedDraftName}" was changed after you '
+            'opened it here, for example by the agent.',
+        confirmLabel: 'Replace',
+        destructive: true,
+      );
+      if (!ok) return;
+    }
+    await _controller.saveDraft();
+    if (mounted) setState(() {});
   }
 
+  Future<String?> _askName({required String title, String initial = ''}) =>
+      showAppSheet<String>(
+        context,
+        title: title,
+        subtitle: 'Letters, digits, spaces, "-", "_" and "." are allowed.',
+        builder: (_) => _NameSheet(initial: initial),
+      );
+
   Future<void> _createApp() async {
+    if (!await _mayDiscardDraft() || !mounted) return;
     final name = await _askName(title: 'New app');
     if (name == null || name.trim().isEmpty) return;
     await _controller.createApp(name);
@@ -125,7 +133,9 @@ class _AppsViewState extends State<AppsView> {
           if (_controller.service.isLoading.value) {
             return const Center(child: CircularProgressIndicator());
           }
-          return EmptyState(
+          return Center(
+              child: SingleChildScrollView(
+                  child: EmptyState(
             icon: Icons.widgets_outlined,
             title: 'No apps yet',
             message:
@@ -137,7 +147,7 @@ class _AppsViewState extends State<AppsView> {
               onPressed: _createApp,
               expand: false,
             ),
-          );
+          )));
         }
         final current = _controller.current;
         if (current == null) return const SizedBox.shrink();
@@ -183,7 +193,10 @@ class _AppsViewState extends State<AppsView> {
                 selected: _controller.codeMode.value,
                 onChanged: (code) {
                   _controller.codeMode.value = code;
-                  if (code && _controller.loadedDraftName != current.name) {
+                  if (code &&
+                      (_controller.loadedDraftName != current.name ||
+                          (_controller.draftOutdated &&
+                              !_controller.draftEdited))) {
                     _controller.loadDraft(current);
                   }
                 },
@@ -209,8 +222,10 @@ class _AppsViewState extends State<AppsView> {
 
   Widget _buildPreview(BuildContext context, AppEntry app) {
     final handle = _ensurePreview();
-    if (handle.isSupported && _requestedPreview != app.entryPath) {
-      _requestedPreview = app.entryPath;
+    // The time makes a saved change reload the page, whoever saved it.
+    final version = '${app.entryPath}|${app.updatedAt.microsecondsSinceEpoch}';
+    if (handle.isSupported && _requestedPreview != version) {
+      _requestedPreview = version;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) handle.open(app.entryPath);
       });
@@ -282,14 +297,46 @@ class _AppsViewState extends State<AppsView> {
         PrimaryButton(
           label: 'Save app',
           icon: Icons.save_outlined,
-          onPressed: () async {
-            await _controller.saveDraft();
-            // Force the preview to reload the edited page next time.
-            _requestedPreview = null;
-            if (mounted) setState(() {});
-          },
+          onPressed: _save,
         ),
       ],
     );
   }
+}
+
+class _NameSheet extends StatefulWidget {
+  const _NameSheet({required this.initial});
+  final String initial;
+
+  @override
+  State<_NameSheet> createState() => _NameSheetState();
+}
+
+class _NameSheetState extends State<_NameSheet> {
+  late final _text = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  void _submit() => Navigator.pop(context, _text.text);
+
+  @override
+  Widget build(BuildContext context) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _text,
+            autofocus: true,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _submit(),
+            decoration: appInputDecoration(context, hint: 'App name'),
+          ),
+          const SizedBox(height: 16),
+          PrimaryButton(label: 'Continue', onPressed: _submit),
+        ],
+      );
 }

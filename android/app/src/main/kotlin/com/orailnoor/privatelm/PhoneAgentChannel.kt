@@ -2,6 +2,9 @@ package com.orailnoor.privatelm
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.ResolveInfo
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -22,18 +25,24 @@ class PhoneAgentChannel(private val activity: Activity, messenger: BinaryMesseng
     private var speechReady = false
     private var waitingSpeech: String? = null
 
+    private val onCommand = { command: String ->
+        mainHandler.post { channel.invokeMethod("command", command) }
+        Unit
+    }
+
     init {
         channel.setMethodCallHandler(this)
-        PhoneAgentService.onCommand = { command ->
-            mainHandler.post { channel.invokeMethod("command", command) }
-        }
+        PhoneAgentService.onCommand = onCommand
     }
 
     fun dispose() {
         channel.setMethodCallHandler(null)
-        PhoneAgentService.onCommand = null
-        // Nobody is left to answer its buttons.
-        PhoneAgentService.instance?.show(null)
+        // A newer activity may already have taken over the control.
+        if (PhoneAgentService.onCommand === onCommand) {
+            PhoneAgentService.onCommand = null
+            // Nobody is left to answer its buttons.
+            PhoneAgentService.instance?.show(null)
+        }
         speech?.shutdown()
         speech = null
     }
@@ -115,23 +124,37 @@ class PhoneAgentChannel(private val activity: Activity, messenger: BinaryMesseng
         val packages = service.packageManager
         val query = wanted.trim().lowercase().removeSuffix(" app").trim()
         if (query.isEmpty()) return null
+        val english = Configuration(service.resources.configuration).apply { setLocale(Locale.ENGLISH) }
+        class App(found: ResolveInfo) {
+            val activity: ActivityInfo = found.activityInfo
+            val label = found.loadLabel(packages).toString()
+            // The model says "Clock" also where the launcher shows "Uhr".
+            private val original by lazy {
+                val id = listOf(found.labelRes, activity.labelRes, activity.applicationInfo.labelRes)
+                    .firstOrNull { it != 0 }
+                if (id == null) null else runCatching {
+                    service.createPackageContext(activity.packageName, 0)
+                        .createConfigurationContext(english).getString(id)
+                }.getOrNull()
+            }
+            val names by lazy { listOfNotNull(label, original).map { it.trim().lowercase() }.distinct() }
+        }
         val apps = packages.queryIntentActivities(
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
-        ).map { it.activityInfo.packageName to it.loadLabel(packages).toString() }
-            .sortedBy { it.second.length }
-        val (name, label) = apps.firstOrNull { it.first == wanted.trim() }
-            ?: apps.firstOrNull { it.second.lowercase() == query }
-            ?: apps.firstOrNull { it.second.lowercase().startsWith(query) }
-            ?: apps.firstOrNull { it.second.lowercase().contains(query) }
+        ).map { App(it) }.sortedBy { it.label.length }
+        val app = apps.firstOrNull { it.activity.packageName == wanted.trim() }
+            ?: apps.firstOrNull { it.label.trim().lowercase() == query }
+            ?: apps.firstOrNull { query in it.names }
+            ?: apps.firstOrNull { it.names.any { name -> name.startsWith(query) } }
+            ?: apps.firstOrNull { it.names.any { name -> query in name } }
             // "Google Maps" for an app that is only called "Maps".
-            ?: apps.filter { it.second.length > 2 }
-                .lastOrNull { " $query ".contains(" ${it.second.lowercase()} ") }
+            ?: apps.lastOrNull { it.names.any { name -> name.length > 2 && " $name " in " $query " } }
             ?: return null
-        val intent = packages.getLaunchIntentForPackage(name) ?: return null
-        // Start at the app's first screen, not where it was left.
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        service.startActivity(intent)
-        return label
+        // The matched activity: one package can have several launcher icons.
+        service.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            .setClassName(app.activity.packageName, app.activity.name)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        return app.label
     }
 
     private fun speak(text: String) {

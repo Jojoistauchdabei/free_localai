@@ -17,6 +17,10 @@ class InferenceService : Service() {
     private val channelName = "AI Inference Service"
     private val channelDescription = "Foreground service for AI model inference"
 
+    companion object {
+        const val ACTION_STOP = "com.write4me.llama_flutter_android.STOP_INFERENCE"
+    }
+
     inner class InferenceBinder : Binder() {
         fun getService(): InferenceService = this@InferenceService
     }
@@ -27,10 +31,17 @@ class InferenceService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            // Not the plain stopSelf(): a load started meanwhile keeps it.
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val notification = createNotification().build()
         startForeground(notificationId, notification)
 
-        return START_STICKY  // Restart if killed
+        // The model is gone when Android kills the process, so a restarted
+        // service would only show a notification for nothing.
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder {
@@ -61,4 +72,4 @@ class InferenceService : Service() {
             notificationManager.createNotificationChannel(channel)
         }
     }
-}
+}

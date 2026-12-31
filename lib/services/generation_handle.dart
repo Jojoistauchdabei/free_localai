@@ -18,6 +18,13 @@ class GenerationHandle {
   double tokensPerSecond = 0;
   DateTime? _firstTokenAt;
 
+  /// Counts reported by the engine, null when it does not report them.
+  int? promptTokens;
+  int? completionTokens;
+
+  /// The answer ended at the token limit, not by itself.
+  bool truncated = false;
+
   bool get isCancelled => _cancelled;
 
   void cancel() {

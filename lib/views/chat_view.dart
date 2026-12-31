@@ -29,11 +29,13 @@ import '../widgets/chat_drawer.dart';
 import '../widgets/computer_button.dart';
 import '../services/phone_agent/phone_agent_service.dart';
 import 'phone_agent_view.dart';
+import '../widgets/markdown_blocks.dart';
 import '../widgets/noca_button.dart';
 import '../widgets/home_empty_state.dart';
 import 'workspace_view.dart';
 import '../core/ui.dart';
 import '../widgets/send_shortcut.dart';
+import '../widgets/t3_approval_card.dart';
 import '../widgets/thought_disclosure.dart';
 import '../core/haptics.dart';
 
@@ -49,6 +51,9 @@ Color _aiBubble(BuildContext c) => Theme.of(c).brightness == Brightness.dark
 Color _sep(BuildContext c) => Theme.of(c).brightness == Brightness.dark
     ? Colors.white.withValues(alpha: 0.08)
     : Colors.black.withValues(alpha: 0.08);
+
+/// Longer lines are hard to read on wide windows.
+const double _maxContentWidth = 820;
 
 class ChatView extends GetView<ChatController> {
   const ChatView({super.key});
@@ -68,28 +73,23 @@ class ChatView extends GetView<ChatController> {
               return _emptyState(context, isDark);
             }
             final streaming = controller.isStreaming.value;
-            final text = controller.streamingResponse.value;
             final n = controller.messages.length;
             final lastAssistant =
                 controller.messages.lastIndexWhere((m) => m.role == 'assistant');
-            return NotificationListener<ScrollUpdateNotification>(
-              onNotification: (note) {
-                if (note.dragDetails != null && streaming) {
-                  if ((note.scrollDelta ?? 0) < 0) {
-                    controller.pauseStreamingFollow();
-                  } else {
-                    controller.resumeStreamingFollowIfNearBottom();
-                  }
-                }
-                return false;
-              },
-              child: ListView.builder(
+            return LayoutBuilder(
+              builder: (context, box) => ListView.builder(
                 controller: controller.scrollController,
-                padding: const EdgeInsets.only(top: 8, bottom: 8),
+                // The list keeps the full width, so its scrollbar sits at the
+                // window edge.
+                padding: EdgeInsets.symmetric(
+                    vertical: 8,
+                    horizontal: math.max(0, (box.maxWidth - _maxContentWidth) / 2)),
                 itemCount: n + (streaming ? 1 : 0),
                 itemBuilder: (_, i) {
                   if (i == n && streaming) {
-                    return _streamBubble(context, text, isDark);
+                    // Its own Obx: a new token must not rebuild the chat.
+                    return Obx(() => _streamBubble(
+                        context, controller.streamingResponse.value, isDark));
                   }
                   return ChatBubble(
                     message: controller.messages[i],
@@ -447,11 +447,13 @@ class ChatView extends GetView<ChatController> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
       backgroundColor: isDark ? const Color(0xFF1C1C1E) : Colors.white,
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
       builder: (ctx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
           child: Obx(() {
             final info = _modelInfo(ctx);
@@ -653,9 +655,8 @@ class ChatView extends GetView<ChatController> {
           if (_hasPrintable(answer))
             Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
               Expanded(
-                  child: MarkdownBody(
+                  child: MarkdownBlocks(
                       data: answer,
-                      selectable: true,
                       styleSheet: _streamMd(context, isDark))),
               _BlinkingCursor(color: Theme.of(context).hintColor),
             ]),
@@ -713,7 +714,22 @@ class ChatView extends GetView<ChatController> {
       color: isDark ? Colors.black : Colors.white,
       child: SafeArea(
           top: false,
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
+          child: Center(
+            heightFactor: 1,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: _maxContentWidth - 24),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Obx(() {
+              final chat = controller.currentSessionId.value;
+              if (!Get.isRegistered<T3AgentService>()) {
+                return const SizedBox.shrink();
+              }
+              final request = Get.find<T3AgentService>()
+                  .approvals
+                  .firstWhereOrNull((r) => r.chatId == chat);
+              if (request == null) return const SizedBox.shrink();
+              return T3ApprovalCard(key: ValueKey(request.id), request: request);
+            }),
             // Attachment preview
             Obx(() {
               final name = controller.selectedFileName.value;
@@ -1224,7 +1240,7 @@ class ChatView extends GetView<ChatController> {
                     );
                   }),
                 ])),
-          ])),
+          ])))),
     );
   }
 

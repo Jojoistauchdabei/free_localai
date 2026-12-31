@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -18,7 +19,11 @@ class UnkernelShell {
     required this.onOutput,
     required this.onStatus,
     required this.onExit,
+    @visibleForTesting this.guestCommand,
   });
+
+  /// Runs this instead of unkernel.
+  final List<String>? guestCommand;
 
   final void Function(String data) onOutput;
   final void Function(String status) onStatus;
@@ -43,13 +48,33 @@ class UnkernelShell {
   int _cols = 80;
   int _rows = 24;
 
-  // Command execution: writes a command and resolves with the guest output
-  // once the shell prompt comes back (or on timeout / exit).
-  static final RegExp _promptEnd = RegExp(r'[#$][ \t]*$');
-  Completer<String> _commandCompleter = Completer<String>();
-  StringBuffer _commandBuffer = StringBuffer();
-  bool _commandActive = false;
+  // Command execution: the command runs between two printed markers. The
+  // prompt text differs between guest images, so it only serves as a hint.
+  static final RegExp _promptEnd = RegExp(
+      r'(?:\x1b\[6n|[#$⇒][ \t]*(?:\x1b\[[0-9;]*m[ \t]*)*)$');
+  static final RegExp _ansi =
+      RegExp(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])');
+  static final RegExp _terminalReply = RegExp(r'^\x1b\[[?>]?[\d;]*[Rcnt]$');
+
+  /// Longest output kept per command: its start plus its last part.
+  static const _keepHead = 16000;
+  static const _keepTail = 4000;
+
+  Completer<String>? _command;
   Timer? _commandTimer;
+  int _commandId = 0;
+  var _head = StringBuffer();
+  var _tail = '';
+  var _outputLength = 0;
+  var _started = false;
+  var _pending = '';
+
+  /// The end of the terminal output, to recognise the prompt.
+  var _recent = '';
+  var _prompt = Completer<void>();
+  var _input = _Input.booting;
+  late StringBuffer _decoded;
+  late ByteConversionSink _decoder;
 
   bool get isRunning => _process != null;
 
@@ -59,13 +84,20 @@ class UnkernelShell {
     final generation = ++_generation;
     _finished = false;
     _parser = UnkernelFrameParser();
+    _decoded = StringBuffer();
+    // Keeps characters whole that are split between two reads.
+    _decoder = const Utf8Decoder(allowMalformed: true)
+        .startChunkedConversion(StringConversionSink.fromStringSink(_decoded));
+    _recent = '';
+    _input = _Input.booting;
+    if (_prompt.isCompleted) _prompt = Completer<void>();
     onStatus('Booting');
     try {
       if (!isSupported) {
         throw StateError(unsupportedMessage);
       }
       final python = await _which('python3');
-      final npx = await _which('npx');
+      final npx = guestCommand?.first ?? await _which('npx');
       if (python == null) {
         throw StateError('python3 was not found.');
       }
@@ -82,19 +114,22 @@ class UnkernelShell {
       );
 
       final home = Platform.environment['HOME'];
-      final args = <String>[
-        script.path,
-        '--',
-        npx,
-        '--yes',
-        'unkernel',
-        '--mem',
-        '384',
-        '--data',
-        '${dir.path}/alpine-data.img',
-      ];
-      if (home != null && home.isNotEmpty && !home.contains(':')) {
-        args.addAll(['--mount', '$home:/host']);
+      final args = <String>[script.path, '--'];
+      if (guestCommand != null) {
+        args.addAll(guestCommand!);
+      } else {
+        args.addAll([
+          npx,
+          '--yes',
+          'unkernel',
+          '--mem',
+          '384',
+          '--data',
+          '${dir.path}/alpine-data.img',
+        ]);
+        if (home != null && home.isNotEmpty && !home.contains(':')) {
+          args.addAll(['--mount', '$home:/host']);
+        }
       }
 
       final process = await Process.start(
@@ -111,6 +146,8 @@ class UnkernelShell {
         return;
       }
       _process = process;
+      // Writing to a guest that just exited must not be an uncaught error.
+      unawaited(process.stdin.done.then((_) {}, onError: (_) {}));
       _stdoutSub = process.stdout.listen(
         (chunk) {
           if (generation != _generation) return;
@@ -122,7 +159,7 @@ class UnkernelShell {
         },
       );
       _stderrSub = process.stderr
-          .transform(utf8.decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
           .listen((line) {
         if (generation != _generation || line.trim().isEmpty) return;
@@ -149,7 +186,18 @@ class UnkernelShell {
     // the header button restarts the session instead.
     final filtered = data.replaceAll('\x1d', '');
     if (filtered.isEmpty) return;
+    if (!_terminalReply.hasMatch(filtered)) _noteInput(filtered);
     _send(UnkernelFrames.encode(UnkernelFrames.data, utf8.encode(filtered)));
+  }
+
+  /// Remembers whether somebody is in the middle of a line, so an agent
+  /// command is never glued to it.
+  void _noteInput(String data) {
+    if (_input == _Input.booting) return;
+    _input = data.contains(RegExp(r'[\r\n\x03\x04]'))
+        ? _Input.running
+        : _Input.typing;
+    if (_prompt.isCompleted) _prompt = Completer<void>();
   }
 
   void resize(int cols, int rows) {
@@ -160,44 +208,127 @@ class UnkernelShell {
     _send(UnkernelFrames.resizeFrame(cols, rows));
   }
 
-  /// Runs a command inside the guest shell and resolves with its output once
-  /// the prompt is back. `timeout` bounds how long we wait.
+  /// Runs a command inside the guest shell and resolves with its output.
+  /// `timeout` bounds how long we wait; a late command is interrupted.
   Future<String> execute(String command,
-      {Duration timeout = const Duration(seconds: 60)}) {
-    if (_process == null) {
-      return Future.value('Shell is not running.');
+      {Duration timeout = const Duration(seconds: 60)}) async {
+    if (_process == null) return 'Shell is not running.';
+    if (_command != null) {
+      return 'Shell is busy. Wait for the previous command.';
     }
-    if (_commandActive) {
-      return Future.value('Shell is busy. Wait for the previous command.');
-    }
-    _commandActive = true;
-    _commandBuffer = StringBuffer();
-    final completer = Completer<String>();
-    _commandCompleter = completer;
-    _commandTimer?.cancel();
-    _commandTimer = Timer(timeout, () {
-      if (!_commandActive) return;
-      _commandActive = false;
-      if (!completer.isCompleted) {
-        completer.complete(
-            'Command timed out after ${timeout.inSeconds}s.\n$_commandBuffer');
+    final completer = _command = Completer<String>();
+    final id = ++_commandId;
+    if (_input != _Input.ready) {
+      final wait = _input == _Input.booting ? timeout : _promptWait;
+      if (_input != _Input.typing) {
+        await Future.any([_prompt.future, completer.future])
+            .timeout(wait, onTimeout: () {});
       }
+      if (completer.isCompleted) return completer.future;
+      if (_input != _Input.ready) {
+        _command = null;
+        return _input == _Input.booting
+            ? 'The shell is still starting. Try again in a moment.'
+            : 'The Shell tab is in use. Finish what is running there or clear '
+                'the typed line first.';
+      }
+    }
+    _head = StringBuffer();
+    _tail = '';
+    _outputLength = 0;
+    _started = false;
+    _pending = '';
+    _commandTimer = Timer(timeout, () {
+      _interrupt('Command timed out after ${timeout.inSeconds}s and was '
+          'interrupted.');
     });
-    write('$command\r');
+    // eval keeps a trailing `&`, a comment or an open quote away from the
+    // markers. The echoed line has `%s` where the output has the number.
+    final quoted = command.replaceAll("'", r"'\''");
+    write("printf '\\n__PLM%s__\\n' ${id}b; eval '$quoted'; "
+        "printf '\\n__PLM%s__\\n' ${id}e\r");
     return completer.future;
   }
+
+  static const _promptWait = Duration(seconds: 3);
+
+  /// Stops the running agent command, if any.
+  void cancelCommand() => _interrupt('Stopped.');
+
+  void _interrupt(String reason) {
+    if (_command == null) return;
+    // Only a command that was already sent can be interrupted.
+    final sent = _commandTimer != null;
+    final output = _output();
+    _finishCommand(output.isEmpty ? reason : '$reason\n$output');
+    if (sent) write('\x03');
+  }
+
+  void _finishCommand(String result) {
+    _commandTimer?.cancel();
+    _commandTimer = null;
+    final completer = _command;
+    _command = null;
+    if (completer != null && !completer.isCompleted) completer.complete(result);
+  }
+
+  void _keep(String text) {
+    _outputLength += text.length;
+    final room = _keepHead - _head.length;
+    if (room >= text.length) {
+      _head.write(text);
+      return;
+    }
+    if (room > 0) _head.write(text.substring(0, room));
+    final rest = _tail + text.substring(room > 0 ? room : 0);
+    _tail = rest.length > _keepTail
+        ? rest.substring(rest.length - _keepTail)
+        : rest;
+  }
+
+  String _output() {
+    final skipped = _outputLength - _head.length - _tail.length;
+    final text = skipped > 0
+        ? '$_head\n[... $skipped characters left out ...]\n$_tail'
+        : '$_head$_tail';
+    return text.replaceAll(_ansi, '').replaceAll('\r', '').trim();
+  }
+
+  void _readCommand(String text) {
+    if (_commandTimer == null) return;
+    _pending += text;
+    if (!_started) {
+      final marker = '__PLM${_commandId}b__';
+      final at = _pending.indexOf(marker);
+      if (at < 0) {
+        _pending = _last(_pending, marker.length);
+        return;
+      }
+      _started = true;
+      _pending = _pending.substring(at + marker.length);
+    }
+    final marker = '__PLM${_commandId}e__';
+    final end = _pending.indexOf(marker);
+    // A syntax error returns to the prompt without the end marker.
+    if (end >= 0 || _pending.endsWith('\x1b[6n')) {
+      _keep(end >= 0 ? _pending.substring(0, end) : _pending);
+      _finishCommand(_output());
+      return;
+    }
+    // Hold back what may be the start of the marker.
+    final rest = _last(_pending, marker.length);
+    _keep(_pending.substring(0, _pending.length - rest.length));
+    _pending = rest;
+  }
+
+  static String _last(String text, int length) =>
+      text.length <= length ? text : text.substring(text.length - length);
 
   Future<void> stop() async {
     _generation++;
     final process = _process;
     _process = null;
-    _commandTimer?.cancel();
-    _commandTimer = null;
-    final completer = _commandCompleter;
-    if (_commandActive && !completer.isCompleted) {
-      _commandActive = false;
-      completer.complete('Shell stopped while a command was running.');
-    }
+    _finishCommand('Shell stopped while a command was running.');
     await _stdoutSub?.cancel();
     await _stderrSub?.cancel();
     _stdoutSub = null;
@@ -230,21 +361,15 @@ class UnkernelShell {
     for (final frame in frames) {
       if (frame.type == UnkernelFrames.data && frame.payload.isNotEmpty) {
         onStatus('Running');
-        final text = utf8.decode(frame.payload, allowMalformed: true);
-        if (_commandActive) {
-          _commandBuffer.write(text);
-          final snapshot = _commandBuffer.toString();
-          final prompt = _promptEnd.firstMatch(snapshot);
-          if (prompt != null) {
-            _commandActive = false;
-            _commandTimer?.cancel();
-            _commandTimer = null;
-            final result = prompt.start > 0
-                ? snapshot.substring(0, prompt.start)
-                : snapshot;
-            final completer = _commandCompleter;
-            if (!completer.isCompleted) completer.complete(result);
-          }
+        _decoder.add(frame.payload);
+        final text = _decoded.toString();
+        _decoded.clear();
+        if (text.isEmpty) continue;
+        _readCommand(text);
+        _recent = _last(_recent + text, 64);
+        if (_input != _Input.typing && _promptEnd.hasMatch(_recent)) {
+          _input = _Input.ready;
+          if (!_prompt.isCompleted) _prompt.complete();
         }
         onOutput(text);
       } else if (frame.type == UnkernelFrames.exit) {
@@ -260,13 +385,7 @@ class UnkernelShell {
     if (_finished || _process == null) return;
     _finished = true;
     _process = null;
-    _commandTimer?.cancel();
-    _commandTimer = null;
-    final completer = _commandCompleter;
-    if (_commandActive && !completer.isCompleted) {
-      _commandActive = false;
-      completer.complete('Shell exited while a command was running.');
-    }
+    _finishCommand('Shell exited while a command was running.');
     onStatus('Stopped');
     onExit(code);
   }
@@ -282,3 +401,5 @@ class UnkernelShell {
     }
   }
 }
+
+enum _Input { booting, ready, typing, running }

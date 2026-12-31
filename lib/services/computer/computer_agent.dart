@@ -152,7 +152,7 @@ Example: {"thought":"The browser is needed.","action":"open","target":"Firefox"}
       _setStatus(action.label);
 
       final signature = jsonEncode({...action.args}..remove('thought'));
-      repeats = signature == previous ? repeats + 1 : 0;
+      repeats = signature == previous && !action.mayRepeat ? repeats + 1 : 0;
       previous = signature;
       if (repeats == 4) {
         throw StateError('The model kept repeating "${action.label}".');

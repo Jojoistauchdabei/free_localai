@@ -28,7 +28,14 @@ it for payments or anything you cannot undo.
 By default the agent asks before buttons such as Send, Pay or Delete, before
 buttons without a name, and before Enter outside of search fields. This is a
 word list in English and German, not a guarantee. "Ask before every step" is
-the safe choice. Password fields are never read or filled.
+the safe choice. Password fields are never read or filled, also while the
+password is shown.
+
+The screen is read again right before each tap. If the chosen button is gone,
+the step counts as failed instead of hitting whatever is there now.
+
+Apps are found by the name on the phone and by their English name, so "Clock"
+also opens "Uhr".
 
 ## Features
 

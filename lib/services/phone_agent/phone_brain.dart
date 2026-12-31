@@ -58,6 +58,7 @@ class LocalPhoneBrain implements PhoneBrain {
 class CloudPhoneBrain implements PhoneBrain {
   CloudPhoneBrain(this._cloud);
   final CloudService _cloud;
+  GenerationHandle? _handle;
 
   @override
   String get label => 'Cloud model from Models';
@@ -68,10 +69,11 @@ class CloudPhoneBrain implements PhoneBrain {
 
   @override
   Future<String> next(String system, String user) async {
+    final handle = _handle = GenerationHandle();
     final reply = await _cloud.sendMessage(messages: [
       {'role': 'system', 'content': system},
       {'role': 'user', 'content': user},
-    ], temperature: 0.1, maxTokens: 2048);
+    ], temperature: 0.1, maxTokens: 2048, handle: handle);
     if (reply.startsWith('ERROR:')) {
       throw StateError(reply.substring(6).trim());
     }
@@ -79,5 +81,5 @@ class CloudPhoneBrain implements PhoneBrain {
   }
 
   @override
-  void cancel() => _cloud.cancel();
+  void cancel() => _handle?.cancel();
 }

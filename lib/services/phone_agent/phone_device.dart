@@ -66,6 +66,11 @@ class AndroidPhoneDevice implements PhoneDevice {
   Future<bool> _do(String method, [Map<String, Object?>? arguments]) async =>
       await _channel.invokeMethod<bool>(method, arguments) ?? false;
 
+  /// Android reports no end when screen control is turned off meanwhile.
+  Future<bool> _gesture(String method, Map<String, Object?> arguments) =>
+      _do(method, arguments)
+          .timeout(const Duration(seconds: 10), onTimeout: () => false);
+
   @override
   Future<bool> get enabled => _do('isEnabled');
 
@@ -95,7 +100,7 @@ class AndroidPhoneDevice implements PhoneDevice {
   }
 
   @override
-  Future<bool> tap(int x, int y) => _do('tap', {'x': x, 'y': y});
+  Future<bool> tap(int x, int y) => _gesture('tap', {'x': x, 'y': y});
   @override
   Future<bool> type(String text) => _do('type', {'text': text});
   @override
@@ -103,7 +108,7 @@ class AndroidPhoneDevice implements PhoneDevice {
       _do('scroll', {'direction': direction});
   @override
   Future<bool> swipe(String direction) =>
-      _do('swipe', {'direction': direction});
+      _gesture('swipe', {'direction': direction});
   @override
   Future<bool> key(String name) => _do('key', {'name': name});
 
@@ -113,7 +118,9 @@ class AndroidPhoneDevice implements PhoneDevice {
 
   @override
   Future<Uint8List?> screenshot() async {
-    final image = await _channel.invokeMethod<String>('screenshot');
+    final image = await _channel
+        .invokeMethod<String>('screenshot')
+        .timeout(const Duration(seconds: 10), onTimeout: () => null);
     return image == null ? null : base64Decode(image);
   }
 

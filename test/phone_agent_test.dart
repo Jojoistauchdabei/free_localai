@@ -20,6 +20,7 @@ ScreenNode button(int index, String text,
         {int y = 0,
         bool password = false,
         bool editable = false,
+        bool focused = false,
         String description = ''}) =>
     ScreenNode(
         index: index,
@@ -29,6 +30,7 @@ ScreenNode button(int index, String text,
         clickable: true,
         editable: editable,
         password: password,
+        focused: focused,
         left: 0,
         top: y,
         right: 100,
@@ -373,6 +375,101 @@ void main() {
       expect(phone.calls, isEmpty);
     });
 
+    test('judges Enter by the focused field, not by what is typed', () async {
+      Future<int> asked(List<ScreenNode> nodes) async {
+        create([PhoneScreen(nodes)]);
+        var count = 0;
+        agent.onQuestion = (_) {
+          count++;
+          scheduleMicrotask(() => agent.answer(false));
+        };
+        await agent.run(
+            'x', FakeBrain([act('press_enter'), done]), PhonePolicy.sensitive);
+        return count;
+      }
+
+      ScreenNode field(int index, String text, String hint,
+              {bool focused = false}) =>
+          button(index, text,
+              editable: true, focused: focused, description: hint);
+      for (final typed in ['Besuchst du mich morgen?', "I'll find out"]) {
+        expect(await asked([field(0, typed, 'Message')]), 1, reason: typed);
+      }
+      final search = field(0, '', 'Suchen');
+      expect(await asked([search, field(1, 'Hi', 'Message', focused: true)]), 1);
+      expect(await asked([search, field(1, 'Hi', 'Message')]), 1);
+      expect(
+          await asked([
+            field(0, 'Tee', 'Suchen', focused: true),
+            field(1, '', 'Message')
+          ]),
+          0);
+    });
+
+    test('asks before long labels and shows them in full', () async {
+      const label = 'Mit einem Klick auf diese Schaltfläche jetzt '
+          'kostenpflichtig bestellen';
+      create([PhoneScreen([button(0, label)])]);
+      final asked = <String>[];
+      agent.onQuestion = (question) {
+        asked.add(question);
+        scheduleMicrotask(() => agent.answer(false));
+      };
+      await agent.run('x', FakeBrain([tap(0), done]), PhonePolicy.sensitive);
+      expect(asked.single, contains(label));
+      expect(phone.calls, isEmpty);
+    });
+
+    test('never taps where another button is by now', () async {
+      for (final now in [
+        button(0, 'Delete'),
+        button(0, '', y: 300),
+      ]) {
+        create([PhoneScreen([button(0, now.text.isEmpty ? '' : 'Timer')]),
+          PhoneScreen([now])]);
+        final brain = FakeBrain([done])..hang = Completer<String>();
+        final run = agent.run('x', brain, PhonePolicy.autonomous);
+        await pumpEventQueue();
+        agent.pause();
+        phone.at = 1;
+        brain.hang!.complete(tap(0));
+        brain.hang = null;
+        await pumpEventQueue();
+        agent.resume();
+        await run;
+        expect(phone.calls, isEmpty);
+        expect(brain.prompts.last, contains('-> FAILED'));
+      }
+    });
+
+    test('follows a button that moved while the model was thinking', () async {
+      create([PhoneScreen([button(0, 'Timer')]),
+        PhoneScreen([button(0, 'News'), button(1, 'Timer', y: 100)])]);
+      final brain = FakeBrain([done])..hang = Completer<String>();
+      final run = agent.run('x', brain, PhonePolicy.sensitive);
+      await pumpEventQueue();
+      phone.at = 1;
+      brain.hang!.complete(tap(0));
+      brain.hang = null;
+      await run;
+      expect(phone.calls, ['tap 50 125']);
+    });
+
+    test('works again after a paused task was stopped', () async {
+      create([home]);
+      final brain = FakeBrain([])..hang = Completer<String>();
+      final first = agent.run('x', brain, PhonePolicy.sensitive);
+      await pumpEventQueue();
+      agent
+        ..pause()
+        ..stop();
+      expect((await first)!.outcome, PhoneOutcome.stopped);
+      final second = await agent
+          .run('y', FakeBrain([done]), PhonePolicy.sensitive)
+          .timeout(const Duration(seconds: 2));
+      expect(second!.outcome, PhoneOutcome.done);
+    });
+
     test('does not tap when the screen changed during the question', () async {
       create([PhoneScreen([button(0, 'Send')]), PhoneScreen([button(0, 'Pay')])]);
       agent.onQuestion = (_) => scheduleMicrotask(() {
@@ -566,6 +663,59 @@ void main() {
         (9, 'CODE', Duration.zero),
       ]);
       expect(bot.chat, isEmpty);
+    });
+
+    test('does not count /start as a wrong code', () async {
+      final (bot, _, _) = await poll([
+        for (var i = 0; i < 6; i++) (7, '/start', Duration.zero),
+        (7, 'CODE', Duration.zero),
+      ]);
+      expect(bot.chat, '7');
+    });
+
+    test('takes /stop while an answer is stuck, and starts over per bot',
+        () async {
+      final received = <String>[], polls = <String>[];
+      late final PhoneTelegram bot;
+      bot = PhoneTelegram(
+          onMessage: (text) async {
+            received.add(text);
+            await bot.send('Starting');
+          },
+          onPaired: (_) async {},
+          now: () => now,
+          client: () => MockClient((request) async {
+                if (!request.url.path.endsWith('getUpdates')) {
+                  return Completer<http.Response>().future;
+                }
+                polls.add('${request.url.pathSegments.first} '
+                    '${jsonDecode(request.body)['offset']}');
+                if (polls.length > 1) return Completer<http.Response>().future;
+                return http.Response(
+                    jsonEncode({
+                      'result': [
+                        for (final (i, text) in ['Open the clock', '/stop'].indexed)
+                          {
+                            'update_id': 900 + i,
+                            'message': {
+                              'chat': {'id': 7},
+                              'date': now.millisecondsSinceEpoch ~/ 1000,
+                              'text': text,
+                            }
+                          }
+                      ]
+                    }),
+                    200);
+              }));
+      bot.start('A', '7');
+      await pumpEventQueue();
+      expect(received, ['Open the clock', '/stop']);
+      final code = bot.pairingCode;
+      bot.start('B', '');
+      await pumpEventQueue();
+      expect(polls, ['botA 0', 'botA 902', 'botB 0']);
+      expect(bot.pairingCode, isNot(code));
+      bot.stop();
     });
 
     test('ignores tasks sent while the phone was away', () async {

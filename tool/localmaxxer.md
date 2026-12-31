@@ -1,7 +1,10 @@
 # LocalMaxxer Turbo (experimental, optional Linux profile)
 
-Use the regular PrivateLM launcher for native inference. The separate
-`tool/privatelm-localmaxxer` launcher opts into Turbo. Choose a Qwen file
+In the regular app, "Choose engine" offers LocalMaxxer Turbo next to
+llama.cpp when the engine is installed under `$PLM_LMX_ROOT` (default root
+below) and the chosen file is the one its model folder links to. The separate
+`tool/privatelm-localmaxxer` launcher starts an own profile in which Turbo is
+the default engine. Choose a Qwen file
 explicitly if needed. No automatic Qwen or cloud fallback is provided by
 this adapter. Keep client approval enabled and verify model output.
 

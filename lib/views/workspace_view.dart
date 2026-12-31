@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -103,7 +105,8 @@ class _WorkspaceSheetBody extends StatelessWidget {
             icon: Icons.add_rounded,
             onPressed: () async {
               final ws = await service.create();
-              await Get.to(() => WorkspaceEditorView(workspaceId: ws.id));
+              await Get.to(
+                  () => WorkspaceEditorView(workspaceId: ws.id, isNew: true));
             },
           ),
           const SectionFootnote(
@@ -119,7 +122,11 @@ class _WorkspaceSheetBody extends StatelessWidget {
 class WorkspaceEditorView extends StatefulWidget {
   final String workspaceId;
 
-  const WorkspaceEditorView({super.key, required this.workspaceId});
+  /// Just created: removed again when it is left empty.
+  final bool isNew;
+
+  const WorkspaceEditorView(
+      {super.key, required this.workspaceId, this.isNew = false});
 
   @override
   State<WorkspaceEditorView> createState() => _WorkspaceEditorViewState();
@@ -128,6 +135,8 @@ class WorkspaceEditorView extends StatefulWidget {
 class _WorkspaceEditorViewState extends State<WorkspaceEditorView> {
   final _name = TextEditingController();
   final _instructions = TextEditingController();
+  String _initialName = '';
+  bool _deleted = false;
 
   WorkspaceService get _service => Get.find<WorkspaceService>();
   Workspace? get _workspace => _service.byId(widget.workspaceId);
@@ -136,7 +145,7 @@ class _WorkspaceEditorViewState extends State<WorkspaceEditorView> {
   void initState() {
     super.initState();
     final ws = _workspace;
-    _name.text = ws?.name ?? '';
+    _name.text = _initialName = ws?.name ?? '';
     _instructions.text = ws?.instructions ?? '';
   }
 
@@ -150,10 +159,22 @@ class _WorkspaceEditorViewState extends State<WorkspaceEditorView> {
   Future<void> _save() async {
     final ws = _workspace;
     if (ws == null) return;
-    await _service.save(ws.copyWith(
-      name: _name.text.trim().isEmpty ? 'Workspace' : _name.text.trim(),
-      instructions: _instructions.text.trim(),
-    ));
+    final name = _name.text.trim().isEmpty ? 'Workspace' : _name.text.trim();
+    final instructions = _instructions.text.trim();
+    if (name == ws.name && instructions == ws.instructions) return;
+    await _service.save(ws.copyWith(name: name, instructions: instructions));
+  }
+
+  /// Every way out (Done, back button, swipe) keeps the edits.
+  Future<void> _leave() async {
+    final ws = _workspace;
+    if (_deleted || ws == null) return;
+    final untouched = widget.isNew &&
+        ws.files.isEmpty &&
+        !_service.isImporting.value &&
+        _name.text.trim() == _initialName &&
+        _instructions.text.trim().isEmpty;
+    await (untouched ? _service.delete(ws.id) : _save());
   }
 
   Future<void> _addFiles() async {
@@ -171,114 +192,117 @@ class _WorkspaceEditorViewState extends State<WorkspaceEditorView> {
   @override
   Widget build(BuildContext context) {
     final t = AppTokens.of(context);
-    return Scaffold(
-      backgroundColor: t.bg,
-      appBar: appScreenBar(
-        context,
-        title: 'Workspace',
-        showBack: true,
-        actions: [
-          TextButton(
-            onPressed: () async {
-              await _save();
-              Get.back();
-            },
-            child: Text('Done',
-                style: GoogleFonts.inter(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    color: t.accent)),
-          ),
-        ],
-      ),
-      body: ListView(
-        padding: kPagePadding,
-        children: [
-          AppField(
-            label: 'Name',
-            child: TextField(
-              controller: _name,
-              decoration: appInputDecoration(context, hint: 'Workspace name'),
-              style: GoogleFonts.inter(fontSize: 15, color: t.text),
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) unawaited(_leave());
+      },
+      child: Scaffold(
+        backgroundColor: t.bg,
+        appBar: appScreenBar(
+          context,
+          title: 'Workspace',
+          showBack: true,
+          actions: [
+            TextButton(
+              // Not Get.back(): with a toast open it only closes the toast.
+              onPressed: () => Navigator.of(context).pop(),
+              child: Text('Done',
+                  style: GoogleFonts.inter(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      color: t.accent)),
             ),
-          ),
-          const SizedBox(height: 16),
-          AppField(
-            label: 'Instructions',
-            helper: 'Context the model should keep in mind for every chat '
-                'in this workspace.',
-            child: TextField(
-              controller: _instructions,
-              maxLines: 6,
-              minLines: 3,
-              decoration: appInputDecoration(
-                context,
-                hint: 'e.g. You are reviewing our Flutter app. '
-                    'Prefer concise answers and cite file names.',
+          ],
+        ),
+        body: ListView(
+          padding: centredPadding(MediaQuery.sizeOf(context).width,
+              base: kPagePadding),
+          children: [
+            AppField(
+              label: 'Name',
+              child: TextField(
+                controller: _name,
+                decoration: appInputDecoration(context, hint: 'Workspace name'),
+                style: GoogleFonts.inter(fontSize: 15, color: t.text),
               ),
-              style: GoogleFonts.inter(fontSize: 15, color: t.text),
             ),
-          ),
-          const SectionHeader('Files'),
-          Obx(() {
-            final ws = _workspace;
-            if (ws == null) {
-              return const AppNotice('This workspace no longer exists.');
-            }
-            return AppGroup(children: [
-              for (final file in ws.files)
-                AppRow(
-                  icon: Icons.description_outlined,
-                  title: file.name,
-                  subtitle:
-                      '${file.extension.toUpperCase()} · ${file.content.length} chars',
-                  trailing: IconButton(
-                    tooltip: 'Remove',
-                    icon: Icon(Icons.close_rounded,
-                        size: 18, color: t.muted),
-                    onPressed: () => _service.removeFile(ws, file.id),
-                  ),
+            const SizedBox(height: 16),
+            AppField(
+              label: 'Instructions',
+              helper: 'Context the model should keep in mind for every chat '
+                  'in this workspace.',
+              child: TextField(
+                controller: _instructions,
+                maxLines: 6,
+                minLines: 3,
+                decoration: appInputDecoration(
+                  context,
+                  hint: 'e.g. You are reviewing our Flutter app. '
+                      'Prefer concise answers and cite file names.',
                 ),
-              AppRow(
-                icon: Icons.add_rounded,
-                title: _service.isImporting.value
-                    ? 'Importing…'
-                    : 'Add files',
-                subtitle: 'PDF, DOCX, text and code files',
-                onTap: _service.isImporting.value ? null : _addFiles,
+                style: GoogleFonts.inter(fontSize: 15, color: t.text),
               ),
-            ]);
-          }),
-          const SectionFootnote(
-            'File text is capped per file and in total so it fits the '
-            'model context. Images can still be attached per message.',
-          ),
-          const SizedBox(height: 28),
-          TextButton.icon(
-            onPressed: () async {
+            ),
+            const SectionHeader('Files'),
+            Obx(() {
               final ws = _workspace;
-              if (ws == null) return;
-              final ok = await confirmSheet(
-                context,
-                title: 'Delete workspace?',
-                message: 'The workspace and its files will be removed.',
-                confirmLabel: 'Delete',
-                destructive: true,
-              );
-              if (!ok) return;
-              final chat = Get.find<ChatController>();
-              if (chat.currentWorkspaceId.value == ws.id) {
-                chat.assignWorkspace(null);
+              if (ws == null) {
+                return const AppNotice('This workspace no longer exists.');
               }
-              await _service.delete(ws.id);
-              Get.back();
-            },
-            icon: Icon(Icons.delete_outline_rounded, size: 18, color: t.red),
-            label: Text('Delete workspace',
-                style: GoogleFonts.inter(
-                    fontSize: 14, fontWeight: FontWeight.w500, color: t.red)),
-          ),
-        ],
+              return AppGroup(children: [
+                for (final file in ws.files)
+                  AppRow(
+                    icon: Icons.description_outlined,
+                    title: file.name,
+                    subtitle:
+                        '${file.extension.toUpperCase()} · ${file.content.length} chars',
+                    trailing: IconButton(
+                      tooltip: 'Remove',
+                      icon: Icon(Icons.close_rounded, size: 18, color: t.muted),
+                      onPressed: () => _service.removeFile(ws, file.id),
+                    ),
+                  ),
+                AppRow(
+                  icon: Icons.add_rounded,
+                  title:
+                      _service.isImporting.value ? 'Importing…' : 'Add files',
+                  subtitle: 'PDF, DOCX, text and code files',
+                  onTap: _service.isImporting.value ? null : _addFiles,
+                ),
+              ]);
+            }),
+            const SectionFootnote(
+              'File text is capped per file and in total so it fits the '
+              'model context. Images can still be attached per message.',
+            ),
+            const SizedBox(height: 28),
+            TextButton.icon(
+              onPressed: () async {
+                final ws = _workspace;
+                if (ws == null) return;
+                final ok = await confirmSheet(
+                  context,
+                  title: 'Delete workspace?',
+                  message: 'The workspace and its files will be removed.',
+                  confirmLabel: 'Delete',
+                  destructive: true,
+                );
+                if (!ok) return;
+                final chat = Get.find<ChatController>();
+                if (chat.currentWorkspaceId.value == ws.id) {
+                  chat.assignWorkspace(null);
+                }
+                _deleted = true;
+                await _service.delete(ws.id);
+                if (context.mounted) Navigator.of(context).pop();
+              },
+              icon: Icon(Icons.delete_outline_rounded, size: 18, color: t.red),
+              label: Text('Delete workspace',
+                  style: GoogleFonts.inter(
+                      fontSize: 14, fontWeight: FontWeight.w500, color: t.red)),
+            ),
+          ],
+        ),
       ),
     );
   }

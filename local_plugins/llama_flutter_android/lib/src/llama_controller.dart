@@ -5,6 +5,7 @@ import 'llama_api.dart';
 /// User-friendly controller for llama.cpp
 class LlamaController implements LlamaFlutterApi {
   final _api = LlamaHostApi();
+  static const _engine = MethodChannel('llama_flutter_android/engine');
   StreamController<String>? _tokenController;
   final _progressController = StreamController<double>.broadcast();
   
@@ -93,7 +94,7 @@ class LlamaController implements LlamaFlutterApi {
     _tokenController = StreamController<String>.broadcast();
     
     // Start generation
-    _api.generate(GenerateRequest(
+    _follow(_api.generate(GenerateRequest(
       prompt: prompt,
       maxTokens: maxTokens,
       temperature: temperature,
@@ -110,9 +111,18 @@ class LlamaController implements LlamaFlutterApi {
       mirostatEta: mirostatEta,
       seed: seed,
       penalizeNewline: penalizeNewline,
-    ));
+    )));
 
     return _tokenController!.stream;
+  }
+
+  /// Ends the stream when the native side refuses the call without telling
+  /// [onError] (e.g. the model was unloaded meanwhile).
+  void _follow(Future<void> call) {
+    final mine = _tokenController;
+    call.catchError((Object error) {
+      if (identical(mine, _tokenController)) onError('$error');
+    });
   }
 
   /// Stop current generation
@@ -120,6 +130,32 @@ class LlamaController implements LlamaFlutterApi {
     if (!_isGenerating) return;
     await _api.stop();
     _isGenerating = false;
+  }
+
+  /// Android only: speed of the loaded model with [threads] CPU threads, in
+  /// tokens per second. Takes a few seconds and clears the context.
+  Future<({double prompt, double generate})> bench(int threads) async {
+    final speeds = await _engine
+        .invokeMethod<List<Object?>>('bench', {'threads': threads});
+    return (prompt: speeds![0] as double, generate: speeds[1] as double);
+  }
+
+  /// Android only. `activity` grows with every finished piece of native work
+  /// (also of an answer that is still stopping), so an unchanged value for a
+  /// long time means the engine is stuck.
+  Future<({int activity, int promptDone, int promptTotal})> progress() async {
+    final v = await _engine.invokeMethod<List<Object?>>('progress');
+    return (
+      activity: v![0] as int,
+      promptDone: v[1] as int,
+      promptTotal: v[2] as int,
+    );
+  }
+
+  /// Unload the model but keep this controller usable for another load.
+  Future<void> unload() async {
+    await stop();
+    await _api.dispose();
   }
 
   /// Unload model and free resources
@@ -175,7 +211,7 @@ class LlamaController implements LlamaFlutterApi {
     _tokenController = StreamController<String>.broadcast();
     
     // Start chat generation
-    _api.generateChat(ChatRequest(
+    _follow(_api.generateChat(ChatRequest(
       messages: messages,
       template: template,
       maxTokens: maxTokens,
@@ -193,7 +229,7 @@ class LlamaController implements LlamaFlutterApi {
       mirostatEta: mirostatEta,
       seed: seed,
       penalizeNewline: penalizeNewline,
-    ));
+    )));
 
     return _tokenController!.stream;
   }
@@ -258,7 +294,8 @@ class LlamaController implements LlamaFlutterApi {
   // Implementation of LlamaFlutterApi interface methods
   @override
   void onToken(String token) {
-    _tokenController?.add(token);
+    final tokens = _tokenController;
+    if (tokens != null && !tokens.isClosed) tokens.add(token);
   }
 
   @override
@@ -271,12 +308,16 @@ class LlamaController implements LlamaFlutterApi {
   @override
   void onError(String error) {
     _isGenerating = false;
-    _tokenController?.addError(Exception(error));
-    _tokenController?.close();
+    final tokens = _tokenController;
+    if (tokens != null && !tokens.isClosed) {
+      tokens.addError(Exception(error));
+      tokens.close();
+    }
     _tokenController = null;
   }
 
   @override
   void onLoadProgress(double progress) {
-    _progressController.add(progress);
-  }}
+    if (!_progressController.isClosed) _progressController.add(progress);
+  }
+}

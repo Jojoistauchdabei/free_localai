@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.text.TextUtils
 import android.util.Base64
 import android.view.Display
@@ -67,6 +68,19 @@ class PhoneAgentService : AccessibilityService() {
 
     fun showsOwnApp(): Boolean = root()?.packageName == packageName
 
+    /** Also true while the user has the password shown: isPassword is false then. */
+    private fun isSecret(node: AccessibilityNodeInfo): Boolean {
+        if (node.isPassword) return true
+        val variation = node.inputType and InputType.TYPE_MASK_VARIATION
+        return when (node.inputType and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
+    }
+
     fun screen(): List<Map<String, Any>> {
         val nodes = mutableListOf<Map<String, Any>>()
         val screen = Rect(0, 0, 0, 0).also { root()?.getBoundsInScreen(it) }
@@ -81,9 +95,12 @@ class PhoneAgentService : AccessibilityService() {
                 Rect.intersects(area, screen) &&
                 (interactive || text.isNotBlank() || description.isNotBlank())
             ) {
+                // Taps go to the middle of what can be seen.
+                area.intersect(screen)
+                val secret = isSecret(node)
                 nodes += mapOf(
                     "index" to nodes.size,
-                    "text" to if (node.isPassword) "" else text,
+                    "text" to if (secret) "" else text,
                     "description" to description,
                     "className" to node.className?.toString().orEmpty(),
                     "packageName" to node.packageName?.toString().orEmpty(),
@@ -92,7 +109,8 @@ class PhoneAgentService : AccessibilityService() {
                     "scrollable" to node.isScrollable,
                     "checkable" to node.isCheckable,
                     "checked" to node.isChecked,
-                    "password" to node.isPassword,
+                    "password" to secret,
+                    "focused" to node.isFocused,
                     "enabled" to node.isEnabled,
                     "left" to area.left,
                     "top" to area.top,
@@ -129,16 +147,22 @@ class PhoneAgentService : AccessibilityService() {
     private fun gesture(path: Path, millis: Long, done: (Boolean) -> Unit) {
         val start = RectF().also { path.computeBounds(it, true) }
         val covered = panel?.covers(start) == true
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, millis)).build()
         // The floating control must not catch a tap meant for the app below.
         if (covered) panel?.setTouchable(false)
+        var finished = false
         fun finish(ok: Boolean) {
+            if (finished) return
+            finished = true
             if (covered) panel?.setTouchable(true)
             done(ok)
         }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, millis)).build()
+        val handler = Handler(Looper.getMainLooper())
+        // Android never calls back when screen control is turned off meanwhile.
+        handler.postDelayed({ finish(false) }, millis + 3000)
         // The window manager needs a moment to let touches through.
-        Handler(Looper.getMainLooper()).postDelayed({
+        handler.postDelayed({
             val accepted = dispatchGesture(gesture, object : GestureResultCallback() {
                 override fun onCompleted(description: GestureDescription?) = finish(true)
                 override fun onCancelled(description: GestureDescription?) = finish(false)
@@ -179,7 +203,7 @@ class PhoneAgentService : AccessibilityService() {
         val root = root() ?: return false
         val field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
             ?: firstField(root) ?: return false
-        if (field.isPassword) return false
+        if (isSecret(field)) return false
         field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)

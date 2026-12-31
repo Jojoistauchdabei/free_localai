@@ -467,7 +467,7 @@ async function streamMaster(onToken) {
   }).catch(() => { throw unavailable(); });
   if (!res.ok) {
     if (res.status === 429) {
-      throw new MasterFailure('Server busy', 'Wait for the current response to finish, then retry.', true);
+      throw new MasterFailure('Server busy', 'Too many requests are waiting. Try again in a moment.', true);
     }
     let message = '';
     try {
@@ -483,6 +483,7 @@ async function streamMaster(onToken) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let thinking = false;
   while (true) {
     const { done, value } = await reader.read().catch(() => { throw unavailable(); });
     // The local server always sends [DONE] on success, even for an empty answer.
@@ -498,8 +499,18 @@ async function streamMaster(onToken) {
         if (payload === '[DONE]') return;
         const chunk = JSON.parse(payload);
         if (chunk.error) throw new Error(chunk.error.message || 'Generation was interrupted');
-        const token = chunk.choices?.[0]?.delta?.content || '';
-        if (token) onToken(token);      }
+        const delta = chunk.choices?.[0]?.delta;
+        if (delta?.reasoning_content && !thinking) {
+          thinking = true;
+          setStatus('orange', 'Thinking…');
+        }
+        if (!delta?.content) continue;
+        if (thinking) {
+          thinking = false;
+          setStatus('orange', 'Generating on the master…');
+        }
+        onToken(delta.content);
+      }
     }
   }
 }

@@ -381,13 +381,6 @@ void main() {
         await send('POST', '/v1/chat/completions', headers: json, body: '{');
         expect(monitor.finished.first.httpStatus, 400);
 
-        fake.isGenerating.value = true;
-        await send('POST', '/v1/chat/completions',
-            headers: json, body: chatBody());
-        expect(monitor.finished.first.httpStatus, 429);
-        expect(monitor.finished.first.reason, 'Model is busy');
-        fake.isGenerating.value = false;
-
         fake.tokensToEmit = 0;
         fake.resultOverride = 'ERROR: engine failed';
         for (final stream in [true, false]) {
@@ -492,11 +485,11 @@ void main() {
           reason: 'non-strings dropped, at most 4 like OpenAI');
     });
 
-    test('rejects with 429 while the app is generating', () async {
+    test('waits in line while the app is generating', () async {
       fake.isGenerating.value = true;
       final res = await send('POST', '/v1/chat/completions',
           headers: json, body: chatBody());
-      expect(res.statusCode, 429);
+      expect(res.statusCode, 200);
     });
 
     test('runs a repeated web client attempt only once', () async {
@@ -885,12 +878,14 @@ class FakeInference extends GetxService implements InferenceService {
     String? audioPath,
     int? maxTokens,
     double? temperature,
+    Map<String, dynamic>? jsonSchema,
     List<String> stopSequences = const [],
     void Function(String token)? onToken,
     String? conversationId,
     GenerationHandle? handle,
   }) async {
     handle?.onCancel(stopGeneration);
+    handle?.onWaiting?.call(false);
     lastMaxTokens = maxTokens;
     lastSystemPrompt = systemPrompt;
     lastStop = stopSequences;

@@ -181,4 +181,33 @@ void main() {
     sealed[sealed.length - 1] ^= 1;
     expect(() => codec.open(sealed), throwsA(anything));
   });
+
+  test('a big chat arrives in parts, an older device still gets it whole',
+      () async {
+    await pc.chat('gross');
+    final big = 'x' * (ChatSyncStore.maxBatchChars ~/ 2);
+    for (var i = 0; i < 6; i++) {
+      await pc.say('gross', 'm$i', '$i$big');
+    }
+    final ops = <String>[];
+    await phone.pull(pc, ops: ops);
+    expect(phone.texts('gross'), hasLength(6));
+    expect(ops.where((op) => op == 'pull').length, greaterThan(1));
+    expect(phone.store.index(), pc.store.index());
+
+    final old = pc.store.answer({
+      'op': 'pull',
+      'ids': ['gross'],
+    });
+    final chat = (old['chats'] as List).single as Map;
+    expect(chat['messages'], hasLength(6));
+    expect(chat.containsKey('more'), isFalse);
+  });
+
+  test('encryption works outside the UI thread', () async {
+    final codec = ChatSyncCodec(MeshSecurity.deriveKey('geheim'));
+    final sealed = await codec.sealInBackground({'a': 1});
+    expect(await codec.openInBackground(sealed), {'a': 1});
+    expect(codec.open(sealed), {'a': 1});
+  });
 }

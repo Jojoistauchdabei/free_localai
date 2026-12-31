@@ -2,7 +2,6 @@
 /// live CPU/RAM/GPU/disk, what's running, and resource locks.
 library;
 
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -33,6 +32,9 @@ class _ResourcesViewState extends State<ResourcesView> {
   final _loading = false.obs;
   final _error = ''.obs;
 
+  /// Names of the devices that did not answer.
+  final _missing = <String>[].obs;
+
   @override
   void initState() {
     super.initState();
@@ -48,14 +50,13 @@ class _ResourcesViewState extends State<ResourcesView> {
   }
 
   Future<void> _reload() async {
+    if (_loading.value) return;
     _loading.value = true;
     _error.value = '';
     try {
       cluster.refreshLocalCpuDevice();
       await cluster.refreshLocalMetrics();
-      await cluster.refreshLocalGpuDevices(benchmark: false);
-
-      final results = <NodeMetrics>[];
+      await cluster.refreshLocalGpuDevices();
 
       // ── local node ──────────────────────────────────────────────────
       final base = await _local.collect();
@@ -101,32 +102,39 @@ class _ResourcesViewState extends State<ResourcesView> {
         taskCount: mesh.tasksLocal().length,
         lockCount: mesh.lockStore.list().length,
       );
-      results.add(local);
+      if (!mounted) return;
+      _nodes.assignAll([
+        local,
+        for (final n in _nodes)
+          if (n.nodeId != local.nodeId) n,
+      ]);
 
       // ── peers ───────────────────────────────────────────────────────
-      for (final peer in mesh.nodes.where((n) => n.id != mesh.nodeId)) {
-        final ep = peer.controlEndpoint;
-        if (ep == null) continue;
-        try {
-          final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
-          final req = await client.getUrl(Uri.http(ep, '/mesh/metrics'));
-          final resp = await req.close();
-          if (resp.statusCode == 200) {
-            final body = await utf8.decoder.bind(resp).join();
-            final map = jsonDecode(body) as Map;
-            results.add(NodeMetrics.fromMap(map));
-          } else {
-            await resp.drain<void>();
-          }
-          client.close(force: true);
-        } catch (_) {/* peer unreachable */}
-      }
-
-      _nodes.assignAll(results);
+      final peers = mesh.nodes
+          .where((n) => n.id != mesh.nodeId && n.controlEndpoint != null)
+          .toList();
+      final answers = await Future.wait([
+        for (final peer in peers) _peerMetrics(peer.controlEndpoint!),
+      ]);
+      if (!mounted) return;
+      _nodes.assignAll([local, ...answers.nonNulls]);
+      _missing.assignAll([
+        for (var i = 0; i < peers.length; i++)
+          if (answers[i] == null) peers[i].name,
+      ]);
     } catch (e) {
       _error.value = '$e';
     } finally {
       _loading.value = false;
+    }
+  }
+
+  Future<NodeMetrics?> _peerMetrics(String endpoint) async {
+    try {
+      final map = await mesh.fetchPeerMetrics(endpoint);
+      return map == null ? null : NodeMetrics.fromMap(map);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -136,15 +144,25 @@ class _ResourcesViewState extends State<ResourcesView> {
     return Scaffold(
       backgroundColor: t.bg,
       appBar: appScreenBar(context, title: 'Resources', showBack: true, actions: [
-        IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: _reload),
+        AppBarIcon(
+            icon: Icons.refresh_rounded,
+            tooltip: 'Refresh',
+            onPressed: _reload),
       ]),
       body: Obx(() {
         return ListView(
-          padding: kPagePadding,
+          padding: centredPadding(MediaQuery.sizeOf(context).width,
+              base: kPagePadding),
           children: [
             if (_loading.value) const LinearProgressIndicator(),
             if (_error.value.isNotEmpty)
               AppNotice(_error.value, icon: Icons.error_outline_rounded, color: t.orange),
+            if (_missing.isNotEmpty)
+              AppNotice(
+                  'No answer from ${_missing.join(', ')}. The device may be '
+                  'offline, asleep or use another mesh passcode.',
+                  icon: Icons.cloud_off_rounded,
+                  color: t.orange),
             // ── global pool ───────────────────────────────────────────
             SectionHeader('Total (${_nodes.length} '
                 '${_nodes.length == 1 ? 'device' : 'devices'})'),

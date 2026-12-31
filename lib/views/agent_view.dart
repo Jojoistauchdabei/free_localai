@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:get/get.dart';
@@ -14,6 +15,7 @@ import '../services/agent_webview_service.dart';
 import '../services/unkernel_shell.dart';
 import '../utils/thought_parser.dart';
 import '../widgets/chat_bubble.dart';
+import '../widgets/send_shortcut.dart';
 import '../widgets/thought_disclosure.dart';
 
 /// Agent tab. The top switch chooses Shell (unkernel, desktop), Agent, or
@@ -34,8 +36,9 @@ class AgentView extends GetView<AgentController> {
         const _AgentSegment('Web', 2),
       ];
       final mode = controller.modeIndex.value;
-      final selected =
-          segments.any((segment) => segment.mode == mode) ? mode : segments.first.mode;
+      final selected = segments.any((segment) => segment.mode == mode)
+          ? mode
+          : segments.first.mode;
       final index = segments.indexWhere((segment) => segment.mode == selected);
       return ColoredBox(
         color: isDark ? Colors.black : Colors.white,
@@ -45,6 +48,9 @@ class AgentView extends GetView<AgentController> {
               segments: segments,
               selected: selected,
               onChanged: controller.setMode,
+              onNew: selected == 1 && controller.messages.isNotEmpty
+                  ? () => _confirmNew(context)
+                  : null,
             ),
             Expanded(
               child: IndexedStack(
@@ -65,6 +71,27 @@ class AgentView extends GetView<AgentController> {
       );
     });
   }
+
+  Future<void> _confirmNew(BuildContext context) async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('New conversation?'),
+        content: const Text('The current agent conversation will be deleted.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Start new'),
+          ),
+        ],
+      ),
+    );
+    if (yes == true) controller.newConversation();
+  }
 }
 
 class _AgentSegment {
@@ -77,15 +104,19 @@ class _AgentHeader extends StatelessWidget {
   final List<_AgentSegment> segments;
   final int selected;
   final ValueChanged<int> onChanged;
+  final VoidCallback? onNew;
 
   const _AgentHeader(
-      {required this.segments, required this.selected, required this.onChanged});
+      {required this.segments,
+      required this.selected,
+      required this.onChanged,
+      this.onNew});
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final accent = isDark ? const Color(0xFF0A84FF) : const Color(0xFF007AFF);
-    final muted = isDark ? const Color(0xFF8E8E93) : const Color(0xFF8E8E93);
+    final muted = isDark ? const Color(0xFF8E8E93) : const Color(0xFF6E6E73);
     final track = isDark ? const Color(0xFF1C1C1E) : const Color(0xFFF2F2F7);
     final sep = isDark
         ? Colors.white.withValues(alpha: 0.08)
@@ -100,8 +131,15 @@ class _AgentHeader extends StatelessWidget {
             border: Border(bottom: BorderSide(color: sep, width: 0.5)),
           ),
           padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Center(
-            child: DecoratedBox(
+          child: NavigationToolbar(
+            trailing: onNew == null
+                ? null
+                : IconButton(
+                    tooltip: 'New conversation',
+                    onPressed: onNew,
+                    icon: Icon(Icons.edit_square, size: 20, color: accent),
+                  ),
+            middle: DecoratedBox(
               decoration: BoxDecoration(
                 color: track,
                 borderRadius: BorderRadius.circular(9),
@@ -202,6 +240,8 @@ class _ShellPaneState extends State<_ShellPane> {
     _terminal = Terminal(maxLines: 5000);
     _focus = FocusNode();
     agent.setShellOutputHandler(_terminal.write);
+    _terminal.onOutput = agent.writeShell;
+    _terminal.onResize = (cols, rows, _, __) => agent.resizeShell(cols, rows);
     // Never boot unkernel on a platform that can't run it (defensive: this
     // pane is only built when UnkernelShell.isSupported).
     if (UnkernelShell.isSupported) agent.startShell();
@@ -209,7 +249,9 @@ class _ShellPaneState extends State<_ShellPane> {
 
   @override
   void dispose() {
-    Get.find<AgentController>().stopShell();
+    final agent = Get.find<AgentController>();
+    agent.setShellOutputHandler(null);
+    agent.stopShell();
     _focus.dispose();
     super.dispose();
   }
@@ -228,7 +270,6 @@ class _ShellPaneState extends State<_ShellPane> {
     final sep = isDark
         ? Colors.white.withValues(alpha: 0.08)
         : Colors.black.withValues(alpha: 0.08);
-    final stopped = agent.shellExited.value;
     return ColoredBox(
       color: Colors.black,
       child: Column(
@@ -242,28 +283,28 @@ class _ShellPaneState extends State<_ShellPane> {
             ),
             child: Row(
               children: [
-                Container(
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    color: agent.shellStatus.value == 'Running'
-                        ? const Color(0xFF30D158)
-                        : stopped
-                            ? const Color(0xFFFF453A)
-                            : const Color(0xFFFFD60A),
-                    shape: BoxShape.circle,
-                  ),
-                ),
+                Obx(() => Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: agent.shellStatus.value == 'Running'
+                            ? const Color(0xFF30D158)
+                            : agent.shellExited.value
+                                ? const Color(0xFFFF453A)
+                                : const Color(0xFFFFD60A),
+                        shape: BoxShape.circle,
+                      ),
+                    )),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    agent.shellExited.value
-                        ? 'Stopped (${agent.shellExitCode.value == 0 ? 'exit unknown' : 'exit ${agent.shellExitCode.value}'}) · home is /host'
-                        : '${agent.shellStatus.value} · home is /host',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.inter(fontSize: 11, color: muted),
-                  ),
+                  child: Obx(() => Text(
+                        agent.shellExited.value
+                            ? 'Stopped (${agent.shellExitCode.value == -1 ? 'exit unknown' : 'exit ${agent.shellExitCode.value}'}) · home is /host'
+                            : '${agent.shellStatus.value} · home is /host',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.inter(fontSize: 11, color: muted),
+                      )),
                 ),
                 Tooltip(
                   message: 'Restart shell',
@@ -314,6 +355,7 @@ class _AgentPane extends StatelessWidget {
       children: [
         Expanded(
             child: _AgentMessageList(controller: controller, isDark: isDark)),
+        _CommandRequestCard(controller: controller),
         _AgentComposer(controller: controller, isDark: isDark),
       ],
     );
@@ -454,8 +496,8 @@ class _ConsolePanel extends StatelessWidget {
               tooltip: 'Clear console',
               visualDensity: VisualDensity.compact,
               onPressed: service.clearConsole,
-              icon: Icon(Icons.delete_outline_rounded,
-                  size: 18, color: t.muted),
+              icon:
+                  Icon(Icons.delete_outline_rounded, size: 18, color: t.muted),
             ),
           ]),
         ),
@@ -463,7 +505,8 @@ class _ConsolePanel extends StatelessWidget {
           child: Obx(() {
             final lines = service.consoleLines;
             if (lines.isEmpty) {
-              return Center(child: Text('No console output yet.', style: t.small));
+              return Center(
+                  child: Text('No console output yet.', style: t.small));
             }
             return ListView.builder(
               reverse: true,
@@ -491,6 +534,72 @@ class _ConsolePanel extends StatelessWidget {
   }
 }
 
+/// Lines longer than this are hard to read on a wide window.
+const double _contentWidth = kReadingWidth;
+
+/// Asks before the model runs anything that is not plain reading.
+class _CommandRequestCard extends StatelessWidget {
+  final AgentController controller;
+
+  const _CommandRequestCard({required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    return Obx(() {
+      final request = controller.commandRequest.value;
+      if (request == null) return const SizedBox.shrink();
+      return Center(
+        heightFactor: 1,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: _contentWidth),
+          child: Container(
+            width: double.infinity,
+            margin: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: t.hairline),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('Run this command in the shell?', style: t.label),
+                const SizedBox(height: 4),
+                Text('Your home folder is available there as /host.',
+                    style: t.small),
+                const SizedBox(height: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 160),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      request.command,
+                      style: GoogleFonts.firaCode(fontSize: 13, color: t.text),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Wrap(spacing: 8, runSpacing: 8, children: [
+                  PillButton(
+                    label: 'Allow',
+                    primary: true,
+                    onPressed: () => controller.answerCommand(request, true),
+                  ),
+                  PillButton(
+                    label: 'Deny',
+                    onPressed: () => controller.answerCommand(request, false),
+                  ),
+                ]),
+              ],
+            ),
+          ),
+        ),
+      );
+    });
+  }
+}
+
 class _AgentMessageList extends StatelessWidget {
   final AgentController controller;
   final bool isDark;
@@ -507,29 +616,39 @@ class _AgentMessageList extends StatelessWidget {
       if (messages.isEmpty) {
         return _AgentEmptyState(context: context, isDark: isDark);
       }
-      return NotificationListener<ScrollUpdateNotification>(
+      return NotificationListener<ScrollNotification>(
         onNotification: (note) {
-          if (note.dragDetails != null && streaming) {
-            // Dragging up pauses follow; dragging down resumes.
-            if ((note.scrollDelta ?? 0) < 0) {
+          if (!streaming) return false;
+          // Following the answer never scrolls up, so any upward move is the
+          // user's: finger, wheel, scrollbar or keyboard.
+          if (note is ScrollUpdateNotification) {
+            final delta = note.scrollDelta ?? 0;
+            if (delta < 0) {
               controller.pauseStreamingFollow();
-            } else {
+            } else if (delta > 0) {
               controller.resumeStreamingFollowIfNearBottom();
             }
+          } else if (note is UserScrollNotification &&
+              note.direction == ScrollDirection.forward) {
+            controller.pauseStreamingFollow();
           }
           return false;
         },
-        child: ListView.builder(
-          controller: controller.scrollController,
-          padding: const EdgeInsets.only(top: 8, bottom: 8),
-          itemCount: messages.length + (showStream ? 1 : 0),
-          itemBuilder: (_, i) {
-            if (showStream && i == messages.length) {
-              return _AgentStreamBubble(text: text, isDark: isDark);
-            }
-            return ChatBubble(message: messages[i]);
-          },
-        ),
+        child: LayoutBuilder(builder: (context, constraints) {
+          final side = ((constraints.maxWidth - _contentWidth) / 2)
+              .clamp(0.0, double.infinity);
+          return ListView.builder(
+            controller: controller.scrollController,
+            padding: EdgeInsets.fromLTRB(side, 8, side, 8),
+            itemCount: messages.length + (showStream ? 1 : 0),
+            itemBuilder: (_, i) {
+              if (showStream && i == messages.length) {
+                return _AgentStreamBubble(text: text, isDark: isDark);
+              }
+              return ChatBubble(message: messages[i]);
+            },
+          );
+        }),
       );
     });
   }
@@ -660,104 +779,117 @@ class _AgentComposer extends StatelessWidget {
       color: isDark ? Colors.black : Colors.white,
       child: SafeArea(
         top: false,
-        child: Container(
-          padding: const EdgeInsets.all(5),
-          decoration: BoxDecoration(
-            color: isDark ? const Color(0xFF141416) : const Color(0xFFF5F5F7),
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: isDark
-                  ? Colors.white.withValues(alpha: 0.09)
-                  : Colors.black.withValues(alpha: 0.07),
-              width: 0.5,
-            ),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Expanded(
-                child: Obx(() {
-                  final mode =
-                      Get.find<SettingsController>().inferenceMode.value;
-                  final noModel = mode != 'local' && mode != 'system' && mode != 'tarkh';
-                  return TextField(
-                    controller: controller.textController,
-                    focusNode: controller.inputFocus,
-                    onChanged: (v) => controller.inputText.value = v,
-                    onSubmitted: (_) => _send(),
-                    textCapitalization: TextCapitalization.sentences,
-                    enabled: !noModel,
-                    maxLines: 5,
-                    minLines: 1,
-                    style: GoogleFonts.inter(
-                      fontSize: 15,
-                      color: isDark ? Colors.white : Colors.black,
-                    ),
-                    decoration: InputDecoration(
-                      hintText: controller.isRunning.value
-                          ? 'Agent is working…'
-                          : 'Describe a goal or ask the agent…',
-                      hintStyle: GoogleFonts.inter(
-                        fontSize: 15,
-                        color: Theme.of(context).hintColor,
-                      ),
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                      disabledBorder: InputBorder.none,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      isDense: true,
-                      filled: false,
-                    ),
-                  );
-                }),
+        child: Center(
+          heightFactor: 1,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: _contentWidth),
+            child: Container(
+              padding: const EdgeInsets.all(5),
+              decoration: BoxDecoration(
+                color:
+                    isDark ? const Color(0xFF141416) : const Color(0xFFF5F5F7),
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.09)
+                      : Colors.black.withValues(alpha: 0.07),
+                  width: 0.5,
+                ),
               ),
-              const SizedBox(width: 6),
-              Obx(() {
-                final running = controller.isRunning.value;
-                return GestureDetector(
-                  onTap: running ? () => controller.stop() : () => _send(),
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 200),
-                    curve: Curves.easeInOut,
-                    margin: const EdgeInsets.symmetric(vertical: 3),
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: running
-                          ? isDark
-                              ? Colors.white
-                              : Colors.black
-                          : controller.inputText.value.trim().isNotEmpty
-                              ? (isDark
-                                  ? const Color(0xFF0A84FF)
-                                  : const Color(0xFF007AFF))
-                              : Colors.transparent,
-                      shape: BoxShape.circle,
-                    ),
-                    child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 180),
-                      transitionBuilder: (child, anim) =>
-                          ScaleTransition(scale: anim, child: child),
-                      child: Icon(
-                        running
-                            ? Icons.stop_rounded
-                            : Icons.arrow_upward_rounded,
-                        key: ValueKey(running),
-                        color: running ||
-                                controller.inputText.value.trim().isNotEmpty
-                            ? (isDark ? Colors.black : Colors.white)
-                            : Theme.of(context).hintColor,
-                        size: 20,
-                      ),
-                    ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: Obx(() {
+                      final mode =
+                          Get.find<SettingsController>().inferenceMode.value;
+                      final noModel =
+                          !AgentController.supportedModes.contains(mode);
+                      return SendShortcut(
+                        onSend: _send,
+                        child: TextField(
+                          controller: controller.textController,
+                          focusNode: controller.inputFocus,
+                          onChanged: (v) => controller.inputText.value = v,
+                          onSubmitted: (_) => _send(),
+                          textCapitalization: TextCapitalization.sentences,
+                          enabled: !noModel,
+                          maxLines: 5,
+                          minLines: 1,
+                          style: GoogleFonts.inter(
+                            fontSize: 15,
+                            color: isDark ? Colors.white : Colors.black,
+                          ),
+                          decoration: InputDecoration(
+                            hintText: noModel
+                                ? 'Use the Chat tab for this model'
+                                : controller.isRunning.value
+                                    ? 'Agent is working…'
+                                    : 'Describe a goal or ask the agent…',
+                            hintStyle: GoogleFonts.inter(
+                              fontSize: 15,
+                              color: Theme.of(context).hintColor,
+                            ),
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            disabledBorder: InputBorder.none,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            isDense: true,
+                            filled: false,
+                          ),
+                        ),
+                      );
+                    }),
                   ),
-                );
-              }),
-            ],
+                  const SizedBox(width: 6),
+                  Obx(() {
+                    final running = controller.isRunning.value;
+                    return GestureDetector(
+                      onTap: running ? () => controller.stop() : () => _send(),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 200),
+                        curve: Curves.easeInOut,
+                        margin: const EdgeInsets.symmetric(vertical: 3),
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: running
+                              ? isDark
+                                  ? Colors.white
+                                  : Colors.black
+                              : controller.inputText.value.trim().isNotEmpty
+                                  ? (isDark
+                                      ? const Color(0xFF0A84FF)
+                                      : const Color(0xFF007AFF))
+                                  : Colors.transparent,
+                          shape: BoxShape.circle,
+                        ),
+                        child: AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 180),
+                          transitionBuilder: (child, anim) =>
+                              ScaleTransition(scale: anim, child: child),
+                          child: Icon(
+                            running
+                                ? Icons.stop_rounded
+                                : Icons.arrow_upward_rounded,
+                            key: ValueKey(running),
+                            color: running ||
+                                    controller.inputText.value.trim().isNotEmpty
+                                ? (isDark ? Colors.black : Colors.white)
+                                : Theme.of(context).hintColor,
+                            size: 20,
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -766,7 +898,7 @@ class _AgentComposer extends StatelessWidget {
 
   void _send() {
     final text = controller.textController.text.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty || controller.isRunning.value) return;
     controller.textController.clear();
     controller.inputText.value = '';
     controller.send(text);

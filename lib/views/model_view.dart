@@ -8,6 +8,7 @@ import '../controllers/model_controller.dart';
 import '../controllers/settings_controller.dart';
 import '../services/local_network_access.dart';
 import '../services/mesh_service.dart';
+import '../services/model_finder.dart';
 import '../core/ui.dart';
 import '../models/ai_model.dart';
 import '../services/download_service.dart';
@@ -37,8 +38,89 @@ InputDecoration _sheetInput(BuildContext context,
 Color _sheetSurface(AppTokens t) =>
     t.isDark ? Colors.white.withValues(alpha: 0.05) : t.surface;
 
-class ModelView extends GetView<ModelController> {
+class ModelView extends StatefulWidget {
   const ModelView({super.key});
+
+  @override
+  State<ModelView> createState() => _ModelViewState();
+}
+
+class _ModelViewState extends State<ModelView> {
+  ModelController get controller => Get.find<ModelController>();
+
+  final _searchField = TextEditingController();
+  final _search = ''.obs;
+
+  @override
+  void dispose() {
+    _searchField.dispose();
+    super.dispose();
+  }
+
+  void _clearSearch() {
+    _searchField.clear();
+    _search.value = '';
+  }
+
+  /// Every typed word must appear in the name or the file name.
+  bool _matchesSearch(AiModel m) {
+    final text = '${m.name} ${m.filename}'.toLowerCase();
+    return _search.value
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .every(text.contains);
+  }
+
+  Widget _buildSearch(BuildContext context) {
+    final t = AppTokens.of(context);
+    return Padding(
+      key: const ValueKey('model-search'),
+      padding: const EdgeInsets.only(bottom: 16),
+      child: TextField(
+        controller: _searchField,
+        onChanged: (value) => _search.value = value.trim(),
+        autocorrect: false,
+        textInputAction: TextInputAction.search,
+        style: t.body,
+        decoration: appInputDecoration(
+          context,
+          hint: 'Search models',
+          prefix: Icon(Icons.search_rounded, size: 20, color: t.muted),
+          suffix: _search.value.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: 'Clear search',
+                  onPressed: _clearSearch,
+                  icon: Icon(Icons.close_rounded, size: 18, color: t.muted),
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNoMatch() => const EmptyState(
+      icon: Icons.search_off_rounded,
+      title: 'No matching models',
+      message: 'Try another name or a shorter search.');
+
+  /// One list, or two side by side on wide windows.
+  Widget _columns(BuildContext context, List<Widget> rows,
+      {double dividerIndent = 16}) {
+    if (rows.length < 2 ||
+        MediaQuery.sizeOf(context).width < kTwoColumnWidth) {
+      return AppGroup(dividerIndent: dividerIndent, children: rows);
+    }
+    Widget half(int first) => Expanded(
+          child: AppGroup(dividerIndent: dividerIndent, children: [
+            for (var i = first; i < rows.length; i += 2) rows[i],
+          ]),
+        );
+    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      half(0),
+      const SizedBox(width: 16),
+      half(1),
+    ]);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -76,19 +158,25 @@ class ModelView extends GetView<ModelController> {
         color: t.accent,
         child: Obx(() {
           final scope = controller.modelScope.value;
+          final searching = _search.value.isNotEmpty;
+          final width = MediaQuery.sizeOf(context).width;
           return ListView(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+            padding: centredPadding(width,
+                max: pageMaxWidth(width), base: kPagePadding),
             children: [
-              _buildScopeToggle(context),
+              CentredWidth(max: 560, child: _buildScopeToggle(context)),
               const SizedBox(height: 16),
               _buildActiveModelBanner(context),
               _buildActiveDownloadsBanner(context),
+              if (scope != 'online') _buildSearch(context),
               if (scope == 'local') ...[
                 _buildImportingProgress(context),
                 ..._buildLibrary(context),
               ] else if (scope == 'browse') ...[
-                _buildFeatured(context),
-                _buildLocalFilterChips(context),
+                if (!searching) ...[
+                  _buildFeatured(context),
+                  _buildLocalFilterChips(context),
+                ],
                 ..._buildBrowse(context),
               ] else
                 _buildOnlineProviders(context),
@@ -599,12 +687,13 @@ class ModelView extends GetView<ModelController> {
         children: [
           const SectionHeader('Providers',
               padding: EdgeInsets.fromLTRB(4, 20, 4, 8)),
-          AppGroup(
-            dividerIndent: 64,
-            children: [
+          _columns(
+            context,
+            [
               for (final provider in cloud.providers)
                 _buildOnlineProviderRow(context, cloud, provider),
             ],
+            dividerIndent: 64,
           ),
           const SectionFootnote(
               'Tap a provider to choose a model. Keys are stored on this device.'),
@@ -711,11 +800,11 @@ class ModelView extends GetView<ModelController> {
     );
   }
 
-  Future<void> _openProviderFlow(
+  void _openProviderFlow(
     BuildContext context,
     CloudModelController cloud,
     CloudProviderInfo provider,
-  ) async {
+  ) {
     if (!cloud.canSelectModel(provider.id)) {
       _showProviderKeyDialog(
         context,
@@ -726,17 +815,6 @@ class ModelView extends GetView<ModelController> {
       return;
     }
 
-    await cloud.refreshModels(provider.id);
-    if (!context.mounted) return;
-    if ((cloud.errorByProvider[provider.id] ?? '').isNotEmpty) {
-      _showProviderKeyDialog(
-        context,
-        cloud,
-        provider,
-        openModelsAfterSave: true,
-      );
-      return;
-    }
     _showModelSelectSheet(context, cloud, provider);
   }
 
@@ -908,9 +986,12 @@ class ModelView extends GetView<ModelController> {
                           if (value.isEmpty || isVerifying.value) return;
                           final nav = Navigator.of(ctx);
                           isVerifying.value = true;
-                          await cloud.saveApiKey(provider.id, value);
-                          await cloud.refreshModels(provider.id);
-                          isVerifying.value = false;
+                          try {
+                            await cloud.saveApiKey(provider.id, value);
+                            await cloud.refreshModels(provider.id);
+                          } finally {
+                            isVerifying.value = false;
+                          }
                           if ((cloud.errorByProvider[provider.id] ?? '')
                               .isNotEmpty) {
                             return;
@@ -918,7 +999,8 @@ class ModelView extends GetView<ModelController> {
                           if (!ctx.mounted) return;
                           nav.pop();
                           if (openModelsAfterSave && context.mounted) {
-                            _showModelSelectSheet(context, cloud, provider);
+                            _showModelSelectSheet(context, cloud, provider,
+                                refresh: false);
                           }
                         },
                       )),
@@ -1145,8 +1227,9 @@ class ModelView extends GetView<ModelController> {
   void _showModelSelectSheet(
     BuildContext context,
     CloudModelController cloud,
-    CloudProviderInfo provider,
-  ) {
+    CloudProviderInfo provider, {
+    bool refresh = true,
+  }) {
     if (!cloud.canSelectModel(provider.id)) {
       _showProviderKeyDialog(
         context,
@@ -1158,12 +1241,8 @@ class ModelView extends GetView<ModelController> {
     }
 
     cloud.searchByProvider[provider.id] = '';
-    if ((cloud.modelsByProvider[provider.id] ?? const <String>[]).isEmpty) {
-      cloud.refreshModels(provider.id);
-    } else if (cloud.canFetchModels(provider.id) &&
-        cloud.fetchedAtByProvider[provider.id] == null) {
-      cloud.refreshModels(provider.id);
-    }
+    // The sheet shows the saved list at once, plus progress or the error.
+    if (refresh) unawaited(cloud.refreshModels(provider.id));
 
     showAppSheet<void>(
       context,
@@ -1283,6 +1362,18 @@ class ModelView extends GetView<ModelController> {
                 if (error != null) ...[
                   const SizedBox(height: 8),
                   _buildErrorBox(ctx, error),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: _TextAction(
+                      icon: Icons.key_outlined,
+                      label: 'Update API key',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _showProviderKeyDialog(context, cloud, provider,
+                            openModelsAfterSave: true);
+                      },
+                    ),
+                  ),
                 ],
                 const SizedBox(height: 10),
                 Expanded(child: modelList),
@@ -1569,11 +1660,16 @@ class ModelView extends GetView<ModelController> {
 
   Future<void> _confirmDeleteModel(
       BuildContext context, String filename) async {
+    // A model found on another drive is never deleted, only hidden.
+    final found = controller.foundModel(filename);
     final confirmed = await confirmSheet(
       context,
-      title: 'Delete model?',
-      message: '$filename will be permanently removed from this device.',
-      confirmLabel: 'Delete',
+      title: found == null ? 'Delete model?' : 'Hide model?',
+      message: found == null
+          ? '$filename will be permanently removed from this device.'
+          : '$filename will only be removed from this list. '
+              'The file on ${found.location} stays where it is.',
+      confirmLabel: found == null ? 'Delete' : 'Hide',
       destructive: true,
     );
     if (confirmed) await controller.deleteModel(filename);
@@ -1609,6 +1705,14 @@ class ModelView extends GetView<ModelController> {
       final disableActions = controller.isImporting.value ||
           isAnyModelLoading ||
           isCurrentlyDownloading;
+      final found = controller.foundModel(actualFilename);
+      final problem = found == null
+          ? null
+          : !found.available
+              ? 'Not available'
+              : !found.complete
+                  ? 'Parts are missing'
+                  : null;
       final loadPercent = (inference.modelLoadProgress.value * 100)
           .clamp(0.0, 100.0)
           .toStringAsFixed(0);
@@ -1645,7 +1749,7 @@ class ModelView extends GetView<ModelController> {
         } else {
           primaryAction = _SoftButton(
             label: 'Load',
-            onPressed: disableActions
+            onPressed: disableActions || problem != null
                 ? null
                 : () => controller.loadModel(actualFilename),
           );
@@ -1658,13 +1762,14 @@ class ModelView extends GetView<ModelController> {
               disableActions ? null : () => _confirmDownload(context, model),
         );
       }
-      final VoidCallback? load = isDownloaded && !isActive && !disableActions
-          ? () => controller.loadModel(actualFilename)
-          : null;
+      final VoidCallback? load =
+          isDownloaded && !isActive && !disableActions && problem == null
+              ? () => controller.loadModel(actualFilename)
+              : null;
 
       // Secondary actions live in the ⋯ sheet.
       final secondary = <(IconData, String, bool, VoidCallback)>[
-        if (!isCurrentlyDownloading && isDownloaded)
+        if (!isCurrentlyDownloading && isDownloaded && found == null)
           (
             Icons.save_alt_rounded,
             model.hasVisionProjector
@@ -1675,8 +1780,10 @@ class ModelView extends GetView<ModelController> {
           ),
         if (!isCurrentlyDownloading && isDownloaded && !isActive)
           (
-            Icons.delete_outline_rounded,
-            'Delete model',
+            found == null
+                ? Icons.delete_outline_rounded
+                : Icons.visibility_off_outlined,
+            found == null ? 'Delete model' : 'Hide model',
             true,
             () => _confirmDeleteModel(context, actualFilename),
           ),
@@ -1718,12 +1825,16 @@ class ModelView extends GetView<ModelController> {
       final uncensored = controller.isUncensoredModel(model) &&
           (library || filter != 'uncensored');
       final subtitle = [
+        if (problem != null) problem,
         controller.modelSizeLabel(model),
         if (runtime == 'LiteRT' || runtime == 'Tarkh') runtime!,
         if (variant != null) variant,
         if (!library && controller.isVisionModel(model) && filter != 'vision')
           'Vision',
-        if (model.isImported) 'Imported',
+        if (found != null)
+          found.location
+        else if (model.isImported)
+          'Imported',
       ].join(' · ');
       void openDetails() => _showModelDetails(
           context, model, subtitle, secondary, disableActions, primaryAction,
@@ -1756,7 +1867,7 @@ class ModelView extends GetView<ModelController> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Row(children: [
+                          LayoutBuilder(builder: (_, box) => Row(children: [
                             Flexible(
                               child: Text(name,
                                   style: t.body
@@ -1766,9 +1877,13 @@ class ModelView extends GetView<ModelController> {
                             ),
                             if (uncensored) ...[
                               const SizedBox(width: 8),
-                              AppTag('Uncensored', color: t.orange),
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                    maxWidth: box.maxWidth * 0.6),
+                                child: AppTag('Uncensored', color: t.orange),
+                              ),
                             ],
-                          ]),
+                          ])),
                           const SizedBox(height: 3),
                           Row(children: [
                             Flexible(
@@ -1818,13 +1933,18 @@ class ModelView extends GetView<ModelController> {
 
   /// My models: everything on the phone. Tap a row to load it.
   List<Widget> _buildLibrary(BuildContext context) {
-    final models = controller.displayedModels
+    final downloaded = controller.displayedModels
         .where((m) => controller.isDownloaded(m.filename))
         .toList();
+    final models = downloaded.where(_matchesSearch).toList();
+    if (models.isEmpty && downloaded.isNotEmpty) {
+      return [_buildNoMatch(), ..._buildFinder(context)];
+    }
     if (models.isEmpty) {
       // Models of other devices matter most when there is none here.
       return [
         _buildEmptyLibrary(context),
+        ..._buildFinder(context),
         ..._buildSystemModels(context),
         ..._buildMeshModels(context),
       ];
@@ -1845,7 +1965,7 @@ class ModelView extends GetView<ModelController> {
       first = false;
       return [
         header,
-        AppGroup(children: [
+        _columns(context, [
           for (final m in list) _buildModelCard(context, m, library: true),
         ]),
       ];
@@ -1861,11 +1981,61 @@ class ModelView extends GetView<ModelController> {
           _sortAction(),
         ]),
       ),
+      ..._buildFinder(context),
       ..._buildSystemModels(context),
       ..._buildMeshModels(context),
       ...group('Chat', chat),
       ...group('Vision', vision),
       ...group('Image', image),
+    ];
+  }
+
+  /// Search for models on all drives, and the way back for hidden ones.
+  List<Widget> _buildFinder(BuildContext context) {
+    if (!ModelFinder.supported || !Get.isRegistered<ModelFinder>()) {
+      return const [];
+    }
+    final finder = Get.find<ModelFinder>();
+    return [
+      Obx(() {
+        final t = AppTokens.of(context);
+        controller.foundModels.length; // the count below is not observable
+        final hidden = controller.hiddenFoundCount;
+        return Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (finder.searching.value)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(
+                        strokeWidth: 1.6, color: t.accent),
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text('Searching all drives for models…',
+                        style: t.caption),
+                  ),
+                ]),
+              )
+            else
+              _TextAction(
+                icon: Icons.refresh_rounded,
+                label: 'Search all drives again',
+                onTap: () => unawaited(finder.scan()),
+              ),
+            if (hidden > 0)
+              _TextAction(
+                icon: Icons.visibility_outlined,
+                label: 'Show hidden models ($hidden)',
+                onTap: controller.showHiddenModels,
+              ),
+          ],
+        );
+      }),
     ];
   }
 
@@ -1897,16 +2067,21 @@ class ModelView extends GetView<ModelController> {
               size: 20,
             ),
             onTap: () async {
-              Get.find<SettingsController>().setInferenceMode('system');
-              if (downloadable) {
-                await service.prepare();
+              if (!ready && downloadable) {
+                showToast('System AI',
+                    'Downloading ${service.platformEngineName}. This can take a while.');
+              }
+              final now = await service.prepare();
+              if (now.available) {
+                await Get.find<SettingsController>()
+                    .setInferenceMode('system');
               }
               showToast(
                 'System AI',
-                ready
+                now.available
                     ? '${service.platformEngineName} is used for chat now.'
-                    : 'Switch to System AI in the chat settings to use it.',
-                tone: ToastTone.success,
+                    : now.label,
+                tone: now.available ? ToastTone.success : ToastTone.warning,
               );
             },
           ),
@@ -2181,7 +2356,12 @@ class ModelView extends GetView<ModelController> {
 
   /// Browse: the catalogue for the selected type, recommended pick first.
   List<Widget> _buildBrowse(BuildContext context) {
-    final models = controller.filteredDisplayedModels;
+    // A search looks through every type, not just the selected one.
+    final searching = _search.value.isNotEmpty;
+    final models = searching
+        ? controller.displayedModels.where(_matchesSearch).toList()
+        : controller.filteredDisplayedModels;
+    if (models.isEmpty && searching) return [_buildNoMatch()];
     if (models.isEmpty) {
       return [
         const EmptyState(
@@ -2191,10 +2371,11 @@ class ModelView extends GetView<ModelController> {
       ];
     }
     return [
-      SectionHeader('All ${models.length}',
+      SectionHeader(
+          searching ? 'Found ${models.length}' : 'All ${models.length}',
           padding: const EdgeInsets.fromLTRB(4, 20, 0, 8),
           trailing: _sortAction()),
-      AppGroup(children: [
+      _columns(context, [
         for (final m in models) _buildModelCard(context, m),
       ]),
     ];
@@ -2225,7 +2406,7 @@ class ModelView extends GetView<ModelController> {
         child: Text('Recommended', style: t.label),
       ),
       SizedBox(
-        height: 172,
+        height: 72 + MediaQuery.textScalerOf(context).scale(116),
         child: ListView.separated(
           scrollDirection: Axis.horizontal,
           clipBehavior: Clip.none,
@@ -2286,11 +2467,16 @@ class ModelView extends GetView<ModelController> {
                       overflow: TextOverflow.ellipsis,
                       style: t.bodyStrong.copyWith(height: 1.25)),
                   const SizedBox(height: 2),
-                  Text(_pitch[type]!, style: t.small),
+                  Text(_pitch[type]!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: t.small),
                   const SizedBox(height: 10),
                   Row(children: [
                     Expanded(
                       child: Text(controller.modelSizeLabel(model),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: t.small.copyWith(fontFeatures: _tabular)),
                     ),
                     action,

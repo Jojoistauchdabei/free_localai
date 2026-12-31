@@ -26,9 +26,15 @@ typedef TarkhConnectionSnapshot = ({
 /// Modell nutzen, ohne es jeweils herunterzuladen – das Modell liegt nur
 /// einmal auf dem Host-Gerät.
 class TarkhEngine extends RuntimeEngine {
-  TarkhEngine({String? baseUrl, String? apiKey})
-      : _baseUrlOverride = baseUrl,
+  TarkhEngine({
+    String? baseUrl,
+    String? apiKey,
+    this.generationTimeout = const Duration(minutes: 3),
+  })  : _baseUrlOverride = baseUrl,
         _apiKeyOverride = apiKey;
+
+  /// Longest time the server may stay silent before a chat gives up.
+  final Duration generationTimeout;
 
   final String? _baseUrlOverride;
   final String? _apiKeyOverride;
@@ -51,7 +57,6 @@ class TarkhEngine extends RuntimeEngine {
 
   /// Gemessene Geschwindigkeit der letzten Tarkh-Generierung.
   static final RxDouble lastTokensPerSecond = 0.0.obs;
-  static const Duration _generationTimeout = Duration(minutes: 3);
 
   int _bytesSent = 0;
   int _bytesReceived = 0;
@@ -61,6 +66,8 @@ class TarkhEngine extends RuntimeEngine {
   DateTime? _lastErrorAt;
   int _activeConnections = 0;
   final _activeChats = <GenerationHandle>{};
+  final _clock = Stopwatch()..start();
+  Duration _lastProgress = Duration.zero;
   bool get isGenerating => _activeChats.isNotEmpty;
 
   HiveService? get _hive =>
@@ -158,7 +165,7 @@ class TarkhEngine extends RuntimeEngine {
     final url = endpoint ?? baseUrl;
     final key = credential ?? apiKey;
     if (url.isEmpty) {
-      throw StateError('Tarkh-Server nicht konfiguriert.');
+      throw StateError('No Tarkh server configured.');
     }
     final uri = _uri(path, endpoint: url);
     final client = HttpClient()..connectionTimeout = timeout;
@@ -263,7 +270,7 @@ class TarkhEngine extends RuntimeEngine {
     final credential = apiKey;
     if (endpoint.isEmpty) {
       return const RuntimeAvailability.unavailable(
-        'Tarkh-Server nicht konfiguriert (Einstellungen → Tarkh server).',
+        'No Tarkh server configured (Settings → Tarkh server).',
       );
     }
     try {
@@ -281,7 +288,7 @@ class TarkhEngine extends RuntimeEngine {
                 status != 'ready' &&
                 json['loaded'] != true)) {
           return RuntimeAvailability.unavailable(
-            'Tarkh-Server läuft, Modell nicht bereit ($status).',
+            'Tarkh server is running, but its model is not ready ($status).',
           );
         }
         // Health alone can be publicly accessible even if inference needs
@@ -294,7 +301,7 @@ class TarkhEngine extends RuntimeEngine {
             );
             if (available.isEmpty) {
               return const RuntimeAvailability.unavailable(
-                'Tarkh bietet noch kein Modell an.',
+                'Tarkh does not offer a model yet.',
               );
             }
           } on HttpException catch (error) {
@@ -314,11 +321,11 @@ class TarkhEngine extends RuntimeEngine {
       return available.isNotEmpty
           ? const RuntimeAvailability.available()
           : const RuntimeAvailability.unavailable(
-              'Tarkh bietet noch kein Modell an.',
+              'Tarkh does not offer a model yet.',
             );
     } catch (error) {
       return RuntimeAvailability.unavailable(
-        'Tarkh-Server nicht erreichbar ($endpoint): $error',
+        'Tarkh server not reachable ($endpoint): $error',
       );
     }
   }
@@ -332,7 +339,7 @@ class TarkhEngine extends RuntimeEngine {
     if (!availability.available) {
       return BenchmarkResult(
         success: false,
-        error: availability.reason ?? 'Tarkh nicht verfügbar',
+        error: availability.reason ?? 'Tarkh is not available',
       );
     }
     final endpoint = baseUrl;
@@ -360,7 +367,7 @@ class TarkhEngine extends RuntimeEngine {
           'max_tokens': maxTokens,
           'stream': false,
         },
-        timeout: _generationTimeout,
+        timeout: generationTimeout,
         endpoint: endpoint,
         credential: credential,
       );
@@ -386,7 +393,7 @@ class TarkhEngine extends RuntimeEngine {
       stopwatch.stop();
       return BenchmarkResult(
         success: false,
-        error: 'Tarkh-Benchmark fehlgeschlagen: $e',
+        error: 'Tarkh benchmark failed: $e',
         latencyMs: stopwatch.elapsedMilliseconds.toDouble(),
       );
     }
@@ -400,14 +407,23 @@ class TarkhEngine extends RuntimeEngine {
     }
   }
 
-  /// Wartet auf [future]. Solange andere Chats denselben Server belegen, ist
-  /// eine späte Antwort kein Fehler: Tarkh arbeitet sie nacheinander ab.
-  Future<T> _awaitTurn<T>(Future<T> future) async {
+  /// Time left for a chat sent at [sentAt]. The server may answer chats one
+  /// after another, so progress of any chat counts for all of them; a server
+  /// that is silent for everyone runs out of time for everyone.
+  Duration _timeLeft(Duration sentAt) {
+    final since = _lastProgress > sentAt ? _lastProgress : sentAt;
+    return generationTimeout - (_clock.elapsed - since);
+  }
+
+  Future<T> _awaitTurn<T>(Future<T> future, Duration sentAt) async {
     while (true) {
+      final left = _timeLeft(sentAt);
       try {
-        return await future.timeout(_generationTimeout);
+        return await future.timeout(left.isNegative ? Duration.zero : left);
       } on TimeoutException {
-        if (_activeChats.length < 2) rethrow;
+        if (_timeLeft(sentAt) <= Duration.zero) {
+          throw TimeoutException('Tarkh did not respond', generationTimeout);
+        }
       }
     }
   }
@@ -464,7 +480,7 @@ class TarkhEngine extends RuntimeEngine {
     final credential = apiKey;
     if (endpoint.isEmpty) {
       throw StateError(
-        'Kein Tarkh-Server ausgewählt. Einstellungen → Tarkh server.',
+        'No Tarkh server selected. Settings → Tarkh server.',
       );
     }
     String? model = modelId?.trim();
@@ -478,9 +494,9 @@ class TarkhEngine extends RuntimeEngine {
         if (available.length == 1) {
           model = available.single;
         } else if (available.isNotEmpty) {
-          throw StateError('Bitte zuerst ein Tarkh-Modell auswählen.');
+          throw StateError('Choose a Tarkh model first.');
         } else {
-          throw StateError('Tarkh bietet noch kein Modell an.');
+          throw StateError('Tarkh does not offer a model yet.');
         }
       } on HttpException catch (error) {
         // Older single-model servers can use their default when /models is
@@ -489,7 +505,7 @@ class TarkhEngine extends RuntimeEngine {
       }
     }
     if (run.isCancelled) {
-      throw StateError('Tarkh-Anfrage abgebrochen.');
+      throw StateError('Tarkh request cancelled.');
     }
     final messages = <Map<String, String>>[
       if (systemPrompt.trim().isNotEmpty)
@@ -502,6 +518,7 @@ class TarkhEngine extends RuntimeEngine {
     final client = HttpClient()..connectionTimeout = _timeout;
     run.onCancel(() => client.close(force: true));
     final stopwatch = Stopwatch()..start();
+    final sentAt = _clock.elapsed;
     final buffer = StringBuffer();
     var tokenCount = 0;
     var finished = false;
@@ -531,7 +548,7 @@ class TarkhEngine extends RuntimeEngine {
         request.add(payload);
         _bytesSent += payload.length;
         // A local model can spend much longer than 5 seconds prefilling.
-        return _awaitTurn(request.close());
+        return _awaitTurn(request.close(), sentAt);
       }
 
       var response = await send();
@@ -539,6 +556,7 @@ class TarkhEngine extends RuntimeEngine {
       while ((response.statusCode == HttpStatus.tooManyRequests ||
               response.statusCode == HttpStatus.serviceUnavailable) &&
           _activeChats.length > 1 &&
+          _timeLeft(sentAt) > Duration.zero &&
           !run.isCancelled) {
         await response.drain<void>();
         await Future<void>.delayed(const Duration(seconds: 1));
@@ -548,9 +566,11 @@ class TarkhEngine extends RuntimeEngine {
         final body = await utf8.decoder
             .bind(response)
             .join()
-            .timeout(_generationTimeout);
+            .timeout(generationTimeout);
         throw HttpException('HTTP ${response.statusCode}: $body', uri: uri);
       }
+
+      _lastProgress = _clock.elapsed;
 
       void addContent(dynamic content) {
         if (run.isCancelled) return;
@@ -565,7 +585,7 @@ class TarkhEngine extends RuntimeEngine {
         final body = await utf8.decoder
             .bind(response)
             .join()
-            .timeout(_generationTimeout);
+            .timeout(generationTimeout);
         _bytesReceived += utf8.encode(body).length;
         final decoded = jsonDecode(body);
         if (decoded is Map && decoded['error'] != null) {
@@ -578,16 +598,12 @@ class TarkhEngine extends RuntimeEngine {
         addContent(message is Map ? message['content'] : null);
         finished = true;
       } else {
-        final lines = response
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())
-            .timeout(_generationTimeout, onTimeout: (sink) {
-          if (_activeChats.length > 1) return; // waiting for its turn
-          sink
-            ..addError(TimeoutException('Tarkh', _generationTimeout))
-            ..close();
-        });
-        await for (final line in lines) {
+        final lines = StreamIterator(
+          response.transform(utf8.decoder).transform(const LineSplitter()),
+        );
+        while (await _awaitTurn(lines.moveNext(), sentAt)) {
+          final line = lines.current;
+          _lastProgress = _clock.elapsed;
           if (run.isCancelled) break;
           _bytesReceived += utf8.encode(line).length;
           final trimmed = line.trim();
@@ -612,10 +628,10 @@ class TarkhEngine extends RuntimeEngine {
         }
       }
       if (run.isCancelled) {
-        throw StateError('Tarkh-Anfrage abgebrochen.');
+        throw StateError('Tarkh request cancelled.');
       }
       if (buffer.isEmpty) {
-        throw StateError('Tarkh hat keine Antwort geliefert.');
+        throw StateError('Tarkh returned no answer.');
       }
       _lastActivityAt = DateTime.now();
       _lastError = null;
@@ -625,9 +641,14 @@ class TarkhEngine extends RuntimeEngine {
       lastTokensPerSecond.value = _lastSpeed;
       return finished
           ? buffer.toString()
-          : '${buffer.toString()}\n\n⚠️ Die Antwort wurde vorzeitig unterbrochen.';
+          : '${buffer.toString()}\n\n⚠️ The answer was cut off.';
     } catch (e) {
-      if (!run.isCancelled) _recordError('$e');
+      if (run.isCancelled) {
+        // The next waiting chat only gets its turn now.
+        _lastProgress = _clock.elapsed;
+      } else {
+        _recordError('$e');
+      }
       rethrow;
     } finally {
       _activeConnections--;

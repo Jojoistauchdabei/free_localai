@@ -118,7 +118,11 @@ class MeshDiscovery {
         final datagram = socket.receive();
         if (datagram == null) return;
         _handleAnnouncement(datagram.data, datagram.address.address);
-      });
+      },
+          // Dart closes the socket when a send fails, e.g. while the Wi-Fi is
+          // away. Stop then, so the mesh sees it and starts discovery again.
+          onError: (_) => _socketLost(socket),
+          onDone: () => _socketLost(socket));
       _announceTimer =
           Timer.periodic(const Duration(seconds: 5), (_) => announce());
       _scanTimer = Timer.periodic(
@@ -128,6 +132,10 @@ class MeshDiscovery {
     } catch (_) {
       await stop();
     }
+  }
+
+  void _socketLost(RawDatagramSocket socket) {
+    if (identical(_socket, socket)) unawaited(stop());
   }
 
   Future<void> stop() async {
@@ -296,68 +304,73 @@ class MeshDiscovery {
   }
 
   Future<void> _probeHost(String ip) async {
-    HttpClient? client;
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(milliseconds: 700);
     try {
-      client = HttpClient()
-        ..connectionTimeout = const Duration(milliseconds: 700);
-      const path = '/mesh/info';
-      final request =
-          await client.getUrl(Uri.parse('http://$ip:$controlPort$path'));
-      final key = this.key;
-      if (key != null) {
-        final ts = DateTime.now().millisecondsSinceEpoch;
-        final nonce = MeshSecurity.newNonce();
-        final sig = MeshSecurity.sign(
-          key: key,
-          nodeId: nodeId,
-          tsMs: ts,
-          nonce: nonce,
-          method: 'GET',
-          path: path,
-          body: const [],
-        );
-        request.headers
-          ..set('x-plm-node', nodeId)
-          ..set('x-plm-ts', '$ts')
-          ..set('x-plm-nonce', nonce)
-          ..set('x-plm-sig', sig);
-      } else {
-        // Open group: identify ourselves without a signature.
-        request.headers.set('x-plm-node', nodeId);
-      }
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
-      if (response.statusCode != HttpStatus.ok) return;
-      final decoded = jsonDecode(body);
-      if (decoded is! Map) return;
-      final map = Map<String, dynamic>.from(decoded);
-      final id = map['id'] as String?;
-      if (id == null || id == nodeId) return;
-      // The control plane answered, but only trust it when it belongs to the
-      // same group: a passcode-protected device ignores open announcements,
-      // and an open device must not pull in a protected one.
-      final group = (map['groupId'] as String?) ?? '';
-      if (key == null
-          ? group.isNotEmpty
-          : (group.isNotEmpty && group != groupId)) {
-        return;
-      }
-      final controlEndpoint =
-          map['controlEndpoint'] as String? ?? '$ip:$controlPort';
-      final cport =
-          int.tryParse(controlEndpoint.split(':').last) ?? controlPort;
-      final peer = MeshDiscoveryPeer(
-        id: id,
-        name: (map['name'] as String?) ?? id,
-        controlEndpoint: '$ip:$cport',
-        rpcEndpoint: map['rpcEndpoint'] as String?,
-        masterId: map['master'] as String?,
-      );
-      onPeer(peer);
+      // A suspended phone accepts connections but never answers. One such
+      // host must not hold up the rest of the scan.
+      await _askHost(client, ip).timeout(const Duration(seconds: 3));
     } catch (_) {
       // Host without a mesh control plane.
     } finally {
-      client?.close(force: true);
+      client.close(force: true);
     }
+  }
+
+  Future<void> _askHost(HttpClient client, String ip) async {
+    const path = '/mesh/info';
+    final request =
+        await client.getUrl(Uri.parse('http://$ip:$controlPort$path'));
+    final key = this.key;
+    if (key != null) {
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final nonce = MeshSecurity.newNonce();
+      final sig = MeshSecurity.sign(
+        key: key,
+        nodeId: nodeId,
+        tsMs: ts,
+        nonce: nonce,
+        method: 'GET',
+        path: path,
+        body: const [],
+      );
+      request.headers
+        ..set('x-plm-node', nodeId)
+        ..set('x-plm-ts', '$ts')
+        ..set('x-plm-nonce', nonce)
+        ..set('x-plm-sig', sig);
+    } else {
+      // Open group: identify ourselves without a signature.
+      request.headers.set('x-plm-node', nodeId);
+    }
+    final response = await request.close();
+    final body = await response.transform(utf8.decoder).join();
+    if (response.statusCode != HttpStatus.ok) return;
+    final decoded = jsonDecode(body);
+    if (decoded is! Map) return;
+    final map = Map<String, dynamic>.from(decoded);
+    final id = map['id'] as String?;
+    if (id == null || id == nodeId) return;
+    // The control plane answered, but only trust it when it belongs to the
+    // same group: a passcode-protected device ignores open announcements,
+    // and an open device must not pull in a protected one.
+    final group = (map['groupId'] as String?) ?? '';
+    if (key == null
+        ? group.isNotEmpty
+        : (group.isNotEmpty && group != groupId)) {
+      return;
+    }
+    final controlEndpoint =
+        map['controlEndpoint'] as String? ?? '$ip:$controlPort';
+    final cport =
+        int.tryParse(controlEndpoint.split(':').last) ?? controlPort;
+    final peer = MeshDiscoveryPeer(
+      id: id,
+      name: (map['name'] as String?) ?? id,
+      controlEndpoint: '$ip:$cport',
+      rpcEndpoint: map['rpcEndpoint'] as String?,
+      masterId: map['master'] as String?,
+    );
+    onPeer(peer);
   }
 }

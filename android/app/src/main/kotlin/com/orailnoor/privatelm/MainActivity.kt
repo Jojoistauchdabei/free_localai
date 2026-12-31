@@ -28,6 +28,13 @@ import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
 
 class MainActivity : FlutterActivity() {
+    companion object {
+        // Shared by all activities in the process: a recreated activity
+        // watches the same downloads as the old one's threads.
+        private val finalizeLock = Any()
+        private val failedImports = ConcurrentHashMap.newKeySet<Long>()
+    }
+
     private val importChannelName = "com.aichat.ai_chat/model_import"
     private val importRequestCode = 4207
     private val folderRequestCode = 4208
@@ -217,7 +224,16 @@ class MainActivity : FlutterActivity() {
                     thread(name = "download-inapp-reconcile") {
                         try {
                             val activeList = reconcileInAppDownloads()
-                            mainHandler.post { result.success(activeList) }
+                            mainHandler.post {
+                                // Drop what finished meanwhile; its completion
+                                // event has already been delivered.
+                                val records = getSharedPreferences(
+                                    "in_app_downloads", Context.MODE_PRIVATE)
+                                result.success(activeList.filter {
+                                    it["downloadId"] !in failedImports &&
+                                        records.contains(it["downloadId"].toString())
+                                })
+                            }
                         } catch (e: java.lang.Exception) {
                             mainHandler.post {
                                 result.error("QUERY_FAILED", e.message ?: e.toString(), null)
@@ -528,6 +544,21 @@ class MainActivity : FlutterActivity() {
         val tempDownloadsDir = File(getExternalFilesDir(null), "temp_downloads")
         tempDownloadsDir.mkdirs()
         val destFile = File(tempDownloadsDir, safeName)
+        // Downloaded completely but not imported (storage full): try the
+        // import again instead of downloading everything a second time.
+        val records = getSharedPreferences("in_app_downloads", Context.MODE_PRIVATE)
+        for (id in failedImports) {
+            val record = records.getString(id.toString(), null)?.let {
+                runCatching { JSONObject(it) }.getOrNull()
+            } ?: continue
+            if (record.optString("filename") != safeName) continue
+            failedImports.remove(id)
+            if (destFile.exists() && record.optString("url") == url) {
+                monitorInAppDownload(id, safeName, modelsDir)
+                return id
+            }
+            removeInAppDownload(id)
+        }
         if (destFile.exists()) destFile.delete()
 
         val request = DownloadManager.Request(Uri.parse(url)).apply {
@@ -542,7 +573,7 @@ class MainActivity : FlutterActivity() {
         }
         val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
         val downloadId = manager.enqueue(request)
-        persistInAppDownload(downloadId, safeName, modelsDir)
+        persistInAppDownload(downloadId, safeName, modelsDir, url)
         monitorInAppDownload(downloadId, safeName, modelsDir)
         return downloadId
     }
@@ -656,39 +687,66 @@ class MainActivity : FlutterActivity() {
         downloaded: Long,
         total: Long,
     ) {
-        val destFile = File(File(getExternalFilesDir(null), "temp_downloads"), safeName)
-        try {
-            emitProgress(safeName, downloaded, total, 0.0, "Importing to app storage...")
-            val targetFile = File(modelsDir, safeName)
-            targetFile.parentFile?.mkdirs()
-            val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
-            if (partFile.exists()) partFile.delete()
-            if (!destFile.exists()) {
-                if (targetFile.exists() && targetFile.length() > 0L) {
-                    removeInAppDownload(downloadId)
-                    emitProgress(safeName, total, total, 0.0, "Download complete")
+        synchronized(finalizeLock) {
+            val destFile = File(File(getExternalFilesDir(null), "temp_downloads"), safeName)
+            val partFile = File(modelsDir, "$safeName.part")
+            val records = getSharedPreferences("in_app_downloads", Context.MODE_PRIVATE)
+            val key = downloadId.toString()
+            try {
+                if (!records.contains(key)) {
+                    // Another activity's thread finished it, or it was cancelled.
+                    val done = File(modelsDir, safeName).exists()
+                    emitProgress(safeName, total, total, 0.0,
+                        if (done) "Download complete" else "Download cancelled")
                     return
                 }
-                throw IllegalStateException("Downloaded temporary file is missing.")
+                emitProgress(safeName, downloaded, total, 0.0, "Importing to app storage...")
+                val targetFile = File(modelsDir, safeName)
+                targetFile.parentFile?.mkdirs()
+                if (partFile.exists()) partFile.delete()
+                if (!destFile.exists()) {
+                    if (targetFile.exists() && targetFile.length() > 0L) {
+                        removeInAppDownload(downloadId)
+                        emitProgress(safeName, total, total, 0.0, "Download complete")
+                        return
+                    }
+                    throw IllegalStateException("Downloaded temporary file is missing.")
+                }
+                if (partFile.parentFile!!.usableSpace < destFile.length()) {
+                    throw java.io.IOException("not enough storage space")
+                }
+                destFile.copyTo(partFile, overwrite = true)
+                if (!records.contains(key)) {
+                    partFile.delete()
+                    emitProgress(safeName, 0, 0, 0.0, "Download cancelled")
+                    return
+                }
+                if (targetFile.exists()) targetFile.delete()
+                if (!partFile.renameTo(targetFile)) {
+                    throw IllegalStateException("Unable to finalize downloaded model.")
+                }
+                destFile.delete()
+                removeInAppDownload(downloadId)
+                emitProgress(safeName, total, total, 0.0, "Download complete")
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Failed to import downloaded model: ${e.message}", e)
+                partFile.delete()
+                // Keep the finished download, but don't copy gigabytes again on
+                // every resume: the next try is a tap on Download or an app start.
+                if (destFile.exists()) failedImports.add(downloadId)
+                else removeInAppDownload(downloadId)
+                emitProgress(safeName, downloaded, total, 0.0,
+                    "Download failed: could not import it. Free up storage, then tap Download again")
             }
-            destFile.copyTo(partFile, overwrite = true)
-            if (targetFile.exists()) targetFile.delete()
-            if (!partFile.renameTo(targetFile)) {
-                throw IllegalStateException("Unable to finalize downloaded model.")
-            }
-            destFile.delete()
-            removeInAppDownload(downloadId)
-            emitProgress(safeName, total, total, 0.0, "Download complete")
-        } catch (e: Exception) {
-            Log.e("MainActivity", "Failed to import downloaded model: ${e.message}", e)
-            emitProgress(safeName, downloaded, total, 0.0, "Download failed: import error")
         }
     }
 
-    private fun persistInAppDownload(downloadId: Long, filename: String, modelsDir: String) {
+    private fun persistInAppDownload(
+        downloadId: Long, filename: String, modelsDir: String, url: String) {
         val record = JSONObject()
             .put("filename", filename)
             .put("modelsDir", modelsDir)
+            .put("url", url)
         getSharedPreferences("in_app_downloads", Context.MODE_PRIVATE)
             .edit()
             .putString(downloadId.toString(), record.toString())
@@ -708,6 +766,7 @@ class MainActivity : FlutterActivity() {
         val activeList = mutableListOf<Map<String, Any>>()
         for ((idText, rawRecord) in preferences.all) {
             val downloadId = idText.toLongOrNull() ?: continue
+            if (downloadId in failedImports) continue
             val record = runCatching { JSONObject(rawRecord as String) }.getOrNull() ?: continue
             val safeName = record.optString("filename")
             val modelsDir = record.optString("modelsDir")
@@ -724,8 +783,6 @@ class MainActivity : FlutterActivity() {
                 val downloaded = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
                 val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
                 when (status) {
-                    DownloadManager.STATUS_SUCCESSFUL ->
-                        finalizeInAppDownload(downloadId, safeName, modelsDir, downloaded, total)
                     DownloadManager.STATUS_FAILED -> {
                         removeInAppDownload(downloadId)
                         emitProgress(safeName, downloaded, total, 0.0, "Download failed")
@@ -812,6 +869,9 @@ class MainActivity : FlutterActivity() {
                 .setTitle("Model already imported")
                 .setMessage("${destination.name} already exists in app storage. Replace it?")
                 .setNegativeButton("Cancel") { _, _ ->
+                    finishImportSuccess(mapOf("cancelled" to true))
+                }
+                .setOnCancelListener {
                     finishImportSuccess(mapOf("cancelled" to true))
                 }
                 .setPositiveButton("Replace") { _, _ ->

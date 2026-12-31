@@ -5,6 +5,8 @@
 /// Other platforms report what `dart:io` exposes and leave the rest null.
 library;
 
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -13,6 +15,38 @@ import '../../core/platform_caps.dart';
 import '../../models/node_metrics.dart';
 import '../inference_linux_engine.dart';
 import 'metrics_parsers.dart';
+
+final _runningTools = <String, Future<String?>>{};
+
+/// Output of a short system command, or null when it fails or takes longer
+/// than [timeout]. `df` blocks on an unreachable network drive, sometimes even
+/// against SIGKILL, so a new run only starts once the previous one has ended.
+Future<String?> runMetricTool(
+  String command,
+  List<String> args, {
+  Duration timeout = const Duration(seconds: 3),
+}) {
+  final key = [command, ...args].join(' ');
+  Process? process;
+  final running = _runningTools[key] ??= () async {
+    try {
+      final started = process = await Process.start(command, args);
+      final output =
+          started.stdout.transform(const Utf8Decoder(allowMalformed: true)).join();
+      unawaited(started.stderr.drain<void>());
+      final code = await started.exitCode;
+      return code == 0 ? await output : null;
+    } catch (_) {
+      return null;
+    } finally {
+      _runningTools.remove(key);
+    }
+  }();
+  return running.timeout(timeout, onTimeout: () {
+    process?.kill(ProcessSignal.sigkill);
+    return null;
+  });
+}
 
 class MetricsCollector {
   final String nodeId;
@@ -179,7 +213,6 @@ class MetricsCollector {
         if (LinuxLlamaEngine.bridgeAvailable) {
           final names = LinuxLlamaEngine.gpuNames;
           final integrated = LinuxLlamaEngine.gpuIntegrated;
-          final speeds = LinuxLlamaEngine.gpuMemorySpeeds;
           if (names.isNotEmpty) {
             return [
               for (var i = 0; i < names.length; i++)
@@ -191,7 +224,6 @@ class MetricsCollector {
                       (LinuxLlamaEngine.gpuTotalMemory(i)) ~/ (1024 * 1024),
                   vramFreeMb:
                       (LinuxLlamaEngine.gpuFreeMemoryBytes(i)) ~/ (1024 * 1024),
-                  memorySpeedGbps: i < speeds.length ? speeds[i] : null,
                 ),
             ];
           }
@@ -202,12 +234,12 @@ class MetricsCollector {
     // Fallback: nvidia-smi if present (Linux/Windows NVIDIA drivers only).
     if (PlatformCaps.hasNvidiaSmi(_platform)) {
       try {
-        final res = await Process.run('nvidia-smi', [
+        final output = await runMetricTool('nvidia-smi', [
           '--query-gpu=name,memory.total,memory.free,utilization.gpu,temperature.gpu',
           '--format=csv,noheader,nounits',
         ]);
-        if (res.exitCode == 0) {
-          final parsed = parseNvidiaSmiCsv(res.stdout.toString());
+        if (output != null) {
+          final parsed = parseNvidiaSmiCsv(output);
           return [
             for (var i = 0; i < parsed.length; i++)
               GpuMetrics(
@@ -231,9 +263,9 @@ class MetricsCollector {
     // list rather than invented volumes.
     if (!PlatformCaps.canRunPosixTools(_platform)) return const [];
     try {
-      final res = await Process.run('df', ['-P', '-k'], runInShell: false);
-      if (res.exitCode != 0) return const [];
-      final samples = parseDf(res.stdout.toString());
+      final output = await runMetricTool('df', ['-P', '-k']);
+      if (output == null) return const [];
+      final samples = parseDf(output);
       // Skip pseudo filesystems; keep real + mounted network shares.
       const skipFs = {'tmpfs', 'devtmpfs', 'proc', 'sysfs', 'cgroup', 'overlay', 'squashfs', 'devpts', 'efivarfs'};
       final seen = <String>{};

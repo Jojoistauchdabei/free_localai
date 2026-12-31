@@ -149,6 +149,41 @@ class AppBarIcon extends StatelessWidget {
 /// Standard horizontal page padding.
 const kPagePadding = EdgeInsets.fromLTRB(16, 4, 16, 32);
 
+/// Widest comfortable column for running text (chat messages, composer).
+const kReadingWidth = 820.0;
+
+/// Window width from which pages may show two columns.
+const kTwoColumnWidth = 1200.0;
+
+/// Widest page of a tab: more when it shows two columns.
+double pageMaxWidth(double width) => width >= kTwoColumnWidth ? 1240 : 860;
+
+/// Padding for a scroll view that centres its content in [width] with at most
+/// [max] for the content. Unlike a narrower list, the scroll bar stays at the
+/// window edge and the wheel works over the whole width.
+EdgeInsets centredPadding(double width,
+    {double max = kReadingWidth, EdgeInsets base = EdgeInsets.zero}) {
+  final side = (width - base.horizontal - max) / 2;
+  return side <= 0
+      ? base
+      : base.copyWith(left: base.left + side, right: base.right + side);
+}
+
+/// Centres a non-scrolling [child] (e.g. a composer) at most [max] wide.
+class CentredWidth extends StatelessWidget {
+  final double max;
+  final Widget child;
+  const CentredWidth({super.key, this.max = kReadingWidth, required this.child});
+
+  @override
+  Widget build(BuildContext context) => Center(
+        heightFactor: 1,
+        child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: max),
+            child: SizedBox(width: double.infinity, child: child)),
+      );
+}
+
 // ── Sections & groups ───────────────────────────────────────────────────
 
 /// Sentence-case section label with optional trailing widget (e.g. a sort
@@ -396,45 +431,49 @@ class AppRow extends StatelessWidget {
         (icon != null
             ? IconBadge(icon!, color: destructive ? t.red : null)
             : null);
-    return InkWell(
-      onTap: onTap == null
-          ? null
-          : () {
-              Haptics.selectionClick();
-              onTap!();
-            },
-      splashFactory: NoSplash.splashFactory,
-      highlightColor: t.surfacePressed,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 52),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-          child: Row(children: [
-            if (lead != null) ...[lead, const SizedBox(width: 12)],
-            Expanded(
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(title,
-                        style: t.body.copyWith(
-                            color: color,
-                            fontWeight:
-                                selected ? FontWeight.w600 : FontWeight.w400)),
-                    if (subtitle != null && subtitle!.isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text(subtitle!, style: t.caption),
-                    ],
-                  ]),
-            ),
-            if (trailing != null) ...[const SizedBox(width: 10), trailing!],
-            if (selected && trailing == null)
-              Icon(Icons.check_rounded, size: 20, color: t.accent),
-            if (chevron) ...[
-              const SizedBox(width: 4),
-              Icon(Icons.chevron_right_rounded, size: 20, color: t.faint),
-            ],
-          ]),
+    return Semantics(
+      container: true,
+      selected: selected ? true : null,
+      child: InkWell(
+        onTap: onTap == null
+            ? null
+            : () {
+                Haptics.selectionClick();
+                onTap!();
+              },
+        splashFactory: NoSplash.splashFactory,
+        highlightColor: t.surfacePressed,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 52),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+            child: Row(children: [
+              if (lead != null) ...[lead, const SizedBox(width: 12)],
+              Expanded(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(title,
+                          style: t.body.copyWith(
+                              color: color,
+                              fontWeight:
+                                  selected ? FontWeight.w600 : FontWeight.w400)),
+                      if (subtitle != null && subtitle!.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(subtitle!, style: t.caption),
+                      ],
+                    ]),
+              ),
+              if (trailing != null) ...[const SizedBox(width: 10), trailing!],
+              if (selected && trailing == null)
+                Icon(Icons.check_rounded, size: 20, color: t.accent),
+              if (chevron) ...[
+                const SizedBox(width: 4),
+                Icon(Icons.chevron_right_rounded, size: 20, color: t.faint),
+              ],
+            ]),
+          ),
         ),
       ),
     );
@@ -497,9 +536,13 @@ class AppTag extends StatelessWidget {
           Icon(icon, size: 11, color: fg),
           const SizedBox(width: 3),
         ],
-        Text(label,
-            style: GoogleFonts.inter(
-                fontSize: 11, fontWeight: FontWeight.w600, color: fg)),
+        Flexible(
+          child: Text(label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: GoogleFonts.inter(
+                  fontSize: 11, fontWeight: FontWeight.w600, color: fg)),
+        ),
       ]),
     );
   }
@@ -533,46 +576,58 @@ class AppChips<T> extends StatelessWidget {
   final List<(T, String)> items;
   final T selected;
   final ValueChanged<T> onSelected;
+
+  /// Break into more lines instead of scrolling sideways.
+  final bool wrap;
   const AppChips(
       {super.key,
       required this.items,
       required this.selected,
-      required this.onSelected});
+      required this.onSelected,
+      this.wrap = false});
 
   @override
   Widget build(BuildContext context) {
     final t = AppTokens.of(context);
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(children: [
-        for (final (value, label) in items) ...[
+    final chips = [
+        for (final (value, label) in items)
           Builder(builder: (_) {
             final on = value == selected;
-            return Material(
-              color: on ? t.text : Colors.transparent,
-              shape: StadiumBorder(
-                  side: BorderSide(color: on ? t.text : t.outline)),
-              child: InkWell(
-                customBorder: const StadiumBorder(),
-                splashFactory: NoSplash.splashFactory,
-                onTap: () {
-                  Haptics.selectionClick();
-                  onSelected(value);
-                },
-                child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                  child: Text(label,
-                      style: GoogleFonts.inter(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w500,
-                          color: on ? t.bg : t.text.withValues(alpha: 0.85))),
+            return Semantics(
+              container: true,
+              button: true,
+              selected: on,
+              inMutuallyExclusiveGroup: true,
+              child: Material(
+                color: on ? t.text : Colors.transparent,
+                shape: StadiumBorder(
+                    side: BorderSide(color: on ? t.text : t.outline)),
+                child: InkWell(
+                  customBorder: const StadiumBorder(),
+                  splashFactory: NoSplash.splashFactory,
+                  onTap: () {
+                    Haptics.selectionClick();
+                    onSelected(value);
+                  },
+                  child: Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    child: Text(label,
+                        style: GoogleFonts.inter(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w500,
+                            color: on ? t.bg : t.text.withValues(alpha: 0.85))),
+                  ),
                 ),
               ),
             );
           }),
-          const SizedBox(width: 8),
-        ],
+    ];
+    if (wrap) return Wrap(spacing: 8, runSpacing: 8, children: chips);
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(children: [
+        for (final chip in chips) ...[chip, const SizedBox(width: 8)],
       ]),
     );
   }
@@ -629,22 +684,27 @@ class AppSegmented<T> extends StatelessWidget {
           Row(children: [
             for (var i = 0; i < items.length; i++)
               Expanded(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    if (i != index) Haptics.selectionClick();
-                    onChanged(items[i].$1);
-                  },
-                  child: Center(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(items[i].$2,
-                        maxLines: 1,
-                        style: GoogleFonts.inter(
-                            fontSize: 14,
-                            fontWeight:
-                                i == index ? FontWeight.w600 : FontWeight.w500,
-                            color: i == index ? t.text : t.muted)),
+                child: Semantics(
+                  container: true,
+                  button: true,
+                  selected: i == index,
+                  inMutuallyExclusiveGroup: true,
+                  child: PlainTap(
+                    onTap: () {
+                      if (i != index) Haptics.selectionClick();
+                      onChanged(items[i].$1);
+                    },
+                    child: Center(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(items[i].$2,
+                          maxLines: 1,
+                          style: GoogleFonts.inter(
+                              fontSize: 14,
+                              fontWeight:
+                                  i == index ? FontWeight.w600 : FontWeight.w500,
+                              color: i == index ? t.text : t.muted)),
+                      ),
                     ),
                   ),
                 ),
@@ -706,7 +766,8 @@ class PrimaryButton extends StatelessWidget {
           height: 48,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 18),
-            child: Center(child: child),
+            child: Center(
+                child: FittedBox(fit: BoxFit.scaleDown, child: child)),
           ),
         ),
       ),

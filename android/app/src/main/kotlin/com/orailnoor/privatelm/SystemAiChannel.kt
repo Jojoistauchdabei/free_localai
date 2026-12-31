@@ -97,6 +97,11 @@ class SystemAiChannel(messenger: BinaryMessenger) :
         generationConfig(ModelReleaseStage.STABLE, ModelPreference.FULL)
 
     private fun replaceModel(client: GenerativeModel) {
+        // Closing the client an answer or a download runs on would break it.
+        if (generationJob?.isActive == true || downloadJob?.isActive == true) {
+            runCatching { client.close() }
+            return
+        }
         runCatching { model?.close() }
         model = client
     }
@@ -138,6 +143,7 @@ class SystemAiChannel(messenger: BinaryMessenger) :
                         FeatureStatus.AVAILABLE -> {
                             availableStatus = current
                             availableLabel = choice.label
+                            downloadableModel?.let { runCatching { it.close() } }
                             replaceModel(client)
                             break
                         }

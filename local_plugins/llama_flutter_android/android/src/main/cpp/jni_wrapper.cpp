@@ -37,7 +37,18 @@ static int g_n_batch = 512;
 static const llama_vocab* g_vocab = nullptr;
 static llama_sampler* g_sampler = nullptr;
 static std::atomic<bool> g_stop_flag{false};
-static int g_n_past = 0;  // Track the number of tokens already in KV cache
+// Read by the UI thread while a generation or unload runs elsewhere.
+static std::atomic<int> g_n_past{0};  // tokens already in the KV cache
+static std::atomic<int> g_ctx_size{0};
+// Prompt reading progress. g_activity grows with every piece of finished work
+// and never resets, so a watchdog can tell a slow phone from a stuck one.
+static std::atomic<int64_t> g_activity{0};
+static std::atomic<int> g_prompt_done{0};
+static std::atomic<int> g_prompt_total{0};
+// Prompt tokens per llama_decode. Stop only works between two of them, so it
+// starts small and grows while the phone is fast enough.
+static constexpr int kMinPromptChunk = 128;
+static int g_prompt_chunk = kMinPromptChunk;
 // Exactly the tokens held in the KV cache (sequence 0), in order. Lets each
 // turn reuse the cached prefix it shares with the previous prompt + reply
 // instead of re-feeding (and duplicating) the whole conversation.
@@ -905,6 +916,8 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeLoadMo
     
     // Reset KV cache position counter for new model
     g_n_past = 0;
+    g_ctx_size = (int)llama_n_ctx(g_ctx);
+    g_prompt_chunk = kMinPromptChunk;
     g_cached_tokens.clear();
 
     // Report progress completion
@@ -978,9 +991,28 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeLoadMm
 
 static jobject g_token_callback = nullptr;
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenerate(
-    JNIEnv* env, jobject thiz,
+/// Empties the KV cache and everything that describes it.
+static void resetCache() {
+    if (g_ctx) llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
+    g_cached_tokens.clear();
+    g_n_past = 0;
+    g_cache_reusable = true;
+}
+
+/// Length of the unfinished UTF-8 character at the end of `s` (0 if none).
+static size_t incompleteUtf8Tail(const std::string& s) {
+    for (size_t back = 1; back <= 3 && back <= s.size(); back++) {
+        const unsigned char c = (unsigned char)s[s.size() - back];
+        if ((c & 0xC0) == 0x80) continue;
+        const size_t need = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+            : (c & 0xF8) == 0xF0 ? 4 : 1;
+        return need > back ? back : 0;
+    }
+    return 0;
+}
+
+static void generateImpl(
+    JNIEnv* env,
     jstring prompt, jstring image_path, jlong max_tokens,
     jdouble temperature, jdouble top_p, jlong top_k, jdouble min_p, jdouble typical_p,
     jdouble repeat_penalty, jdouble frequency_penalty, jdouble presence_penalty, jlong repeat_last_n,
@@ -1000,8 +1032,11 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
         return;
     }
 
+    // g_stop_flag is reset by nativeResetStop before this call, so a stop that
+    // arrives in between is not lost.
     const char* prompt_str = env->GetStringUTFChars(prompt, nullptr);
-    g_stop_flag = false;
+    g_prompt_done = 0;
+    g_prompt_total = 0;
 
     std::string image_file;
     if (image_path) {
@@ -1155,19 +1190,34 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
         n_keep++;
     }
     if (n_keep >= tokens.size()) n_keep = tokens.size() - 1;
-    llama_memory_seq_rm(llama_get_memory(g_ctx), 0, (llama_pos)n_keep, -1);
+    if (!llama_memory_seq_rm(llama_get_memory(g_ctx), 0, (llama_pos)n_keep, -1)) {
+        // Hybrid and recurrent models (LFM2, Qwen3.5, Mamba) can't go back to
+        // an earlier position: read the whole prompt again.
+        resetCache();
+        n_keep = 0;
+    }
     g_cached_tokens.resize(n_keep);
     g_n_past = (int)n_keep;
     LOGI("Prompt: %zu tokens, %zu reused from cache, %zu to process",
          tokens.size(), n_keep, tokens.size() - n_keep);
 
-    // Process prompt in batches to handle long inputs
-    const int max_batch_size = g_n_batch;
+    // Process the prompt in chunks. Each one is waited for (GPU decodes return
+    // early), so stop and progress follow the work that is really done.
     int tokens_processed = (int)n_keep;
+    g_prompt_total = (int)tokens.size();
+    g_prompt_done = tokens_processed;
 
     while (tokens_processed < (int)tokens.size()) {
+        if (g_stop_flag) {
+            LOGI("Stopped while reading the prompt (%d of %zu)", tokens_processed, tokens.size());
+            g_n_past = tokens_processed;
+            g_cached_tokens.assign(tokens.begin(), tokens.begin() + tokens_processed);
+            llama_batch_free(batch);
+            return;
+        }
         batch.n_tokens = 0;
-        int batch_size = std::min((int)tokens.size() - tokens_processed, max_batch_size);
+        const int batch_size = std::min({(int)tokens.size() - tokens_processed,
+                                         g_prompt_chunk, g_n_batch});
 
         for (int i = 0; i < batch_size; i++) {
             batch.token[batch.n_tokens] = tokens[tokens_processed + i];
@@ -1178,15 +1228,24 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
             batch.n_tokens++;
         }
 
+        const auto started = std::chrono::steady_clock::now();
         int decode_result = llama_decode(g_ctx, batch);
         if (decode_result != 0) {
-            LOGE("❌ DECODE FAILED! Result code: %d", decode_result);
+            LOGE("Prompt decode failed: %d", decode_result);
+            resetCache();
             llama_batch_free(batch);
             jclass exception = env->FindClass("java/lang/RuntimeException");
             env->ThrowNew(exception, "Failed to decode prompt");
             return;
         }
+        llama_synchronize(g_ctx);
         tokens_processed += batch_size;
+        g_prompt_done = tokens_processed;
+        g_activity++;
+        if (batch_size == g_prompt_chunk && g_prompt_chunk < g_n_batch &&
+            std::chrono::steady_clock::now() - started < std::chrono::milliseconds(700)) {
+            g_prompt_chunk = std::min(g_prompt_chunk * 2, g_n_batch);
+        }
     }
 
     // The KV cache now holds exactly the prompt.
@@ -1261,7 +1320,8 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
     jmethodID invokeMethod = env->GetMethodID(callbackClass, "invoke", "(Ljava/lang/Object;)Ljava/lang/Object;");
 
     // Generation loop
-    LOGI("Starting generation loop: max_tokens=%lld", max_tokens);
+    LOGI("Starting generation loop: max_tokens=%lld", (long long)max_tokens);
+    std::string pending;  // bytes of a character split across tokens
     for (int i = 0; i < max_tokens && !g_stop_flag; i++) {
         llama_token new_token_id = llama_sampler_sample(g_sampler, g_ctx, -1);
 
@@ -1274,18 +1334,16 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
         // Decode token to string
         char buffer[256];
         int32_t length = llama_token_to_piece(g_vocab, new_token_id, buffer, sizeof(buffer), 0, true);
-        std::string piece;
-        
-        if (length > 0) {
-            piece = sanitizeUTF8(buffer, length);
-        } else {
-            piece = "";
-        }
+        if (length > 0) pending.append(buffer, length);
+        const size_t ready = pending.size() - incompleteUtf8Tail(pending);
+        const std::string piece = sanitizeUTF8(pending.data(), ready);
+        pending.erase(0, ready);
         
         // Call Kotlin callback
         jstring token_str = env->NewStringUTF(piece.c_str());
-        env->CallObjectMethod(g_token_callback, invokeMethod, token_str);
+        env->DeleteLocalRef(env->CallObjectMethod(g_token_callback, invokeMethod, token_str));
         env->DeleteLocalRef(token_str);
+        if (env->ExceptionCheck()) break;
 
         // Prepare next batch
         batch.n_tokens = 0;
@@ -1298,12 +1356,19 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
 
         if (llama_decode(g_ctx, batch) != 0) {
             LOGE("Failed to decode after sampling token %d", i + 1);
+            resetCache();
             break;
         }
         
         // Update position counter after each generated token
         g_n_past++;
+        g_activity++;
         if (g_cache_reusable) g_cached_tokens.push_back(new_token_id);
+    }
+    if (!pending.empty() && !env->ExceptionCheck()) {
+        jstring rest = env->NewStringUTF(sanitizeUTF8(pending.data(), pending.size()).c_str());
+        env->CallObjectMethod(g_token_callback, invokeMethod, rest);
+        env->DeleteLocalRef(rest);
     }
     LOGI("Generation loop finished.");
 
@@ -1318,6 +1383,117 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
     
     llama_batch_free(batch);
     env->DeleteLocalRef(callbackClass);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenerate(
+    JNIEnv* env, jobject /* this */,
+    jstring prompt, jstring image_path, jlong max_tokens,
+    jdouble temperature, jdouble top_p, jlong top_k, jdouble min_p, jdouble typical_p,
+    jdouble repeat_penalty, jdouble frequency_penalty, jdouble presence_penalty, jlong repeat_last_n,
+    jlong mirostat, jdouble mirostat_tau, jdouble mirostat_eta,
+    jlong seed, jboolean penalize_newline,
+    jobject token_callback) {
+    // A lost GPU device or a failed GPU allocation is a C++ exception; let
+    // out into Java it would end the app.
+    try {
+        generateImpl(env, prompt, image_path, max_tokens, temperature, top_p, top_k, min_p,
+                     typical_p, repeat_penalty, frequency_penalty, presence_penalty,
+                     repeat_last_n, mirostat, mirostat_tau, mirostat_eta, seed,
+                     penalize_newline, token_callback);
+    } catch (const std::exception& e) {
+        g_cached_tokens.clear();
+        g_cache_reusable = false;
+        if (!env->ExceptionCheck()) {
+            throwLoadError(env, std::string("The model stopped working, load it again: ") + e.what());
+        }
+    }
+}
+
+/// Speed of the loaded model with `n_threads` CPU threads:
+/// {prompt tokens/s, generated tokens/s}. Leaves an empty cache behind.
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeBench(
+    JNIEnv* env, jobject /* this */, jint n_threads) {
+    if (!g_ctx || !g_vocab) {
+        throwLoadError(env, "Model not loaded");
+        return nullptr;
+    }
+    constexpr int kPrompt = 64;
+    constexpr int kGenerate = 8;
+    const int n_vocab = llama_vocab_n_tokens(g_vocab);
+    llama_batch batch = llama_batch_init(kPrompt, 0, 1);
+    // Seconds to decode `n` tokens starting at `pos`, or -1.
+    auto timed = [&](int pos, int n) -> double {
+        batch.n_tokens = n;
+        for (int i = 0; i < n; i++) {
+            batch.token[i] = (llama_token)((1000 + (pos + i) * 37) % n_vocab);
+            batch.pos[i] = pos + i;
+            batch.n_seq_id[i] = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i] = i == n - 1;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        if (llama_decode(g_ctx, batch) != 0) return -1;
+        llama_synchronize(g_ctx);
+        g_activity++;
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    };
+    double prompt_secs = -1, token_secs = -1;
+    std::string error;
+    try {
+        llama_set_n_threads(g_ctx, std::max(1, (int)n_threads), std::max(1, (int)n_threads));
+        const int prompt = std::min(kPrompt, g_n_batch);
+        resetCache();
+        // The first run also compiles shaders and pages the weights in.
+        const double warmup = timed(0, prompt);
+        if (warmup >= 0 && timed(prompt, 1) >= 0) {
+            resetCache();
+            // Hopelessly slow already: don't make the user wait twice.
+            prompt_secs = warmup > 15 ? warmup : timed(0, prompt);
+            if (warmup > 15 && timed(0, 1) < 0) prompt_secs = -1;
+            const int from = warmup > 15 ? 1 : prompt;
+            double total = 0;
+            int done = 0;
+            for (; prompt_secs > 0 && done < kGenerate && total < 5; done++) {
+                const double secs = timed(from + done, 1);
+                if (secs < 0) { total = -1; break; }
+                total += secs;
+            }
+            if (total > 0) token_secs = total / done;
+            prompt_secs /= prompt;
+        }
+        resetCache();
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    llama_batch_free(batch);
+    if (prompt_secs <= 0 || token_secs <= 0) {
+        throwLoadError(env, "Speed test failed " + error);
+        return nullptr;
+    }
+    const jdouble speeds[2] = {1.0 / prompt_secs, 1.0 / token_secs};
+    LOGI("Speed test: %.1f prompt tokens/s, %.1f tokens/s (%d threads)",
+         speeds[0], speeds[1], (int)n_threads);
+    jdoubleArray result = env->NewDoubleArray(2);
+    if (result) env->SetDoubleArrayRegion(result, 0, 2, speeds);
+    return result;
+}
+
+/// {activity counter, prompt tokens read, prompt tokens in total}
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeProgress(
+    JNIEnv* env, jobject /* this */) {
+    const jlong values[3] = {g_activity.load(), g_prompt_done.load(), g_prompt_total.load()};
+    jlongArray result = env->NewLongArray(3);
+    if (result) env->SetLongArrayRegion(result, 0, 3, values);
+    return result;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeResetStop(
+    JNIEnv* /* env */, jobject /* this */) {
+    g_stop_flag = false;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1347,6 +1523,7 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeFreeMo
     }
     g_vocab = nullptr;
     g_n_past = 0;  // Reset position counter
+    g_ctx_size = 0;
     g_cached_tokens.clear();
     
     LOGI("Model freed");
@@ -1361,7 +1538,7 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGetTok
 extern "C" JNIEXPORT jint JNICALL
 Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGetContextSize(
     JNIEnv* env, jobject thiz) {
-    return g_ctx ? llama_n_ctx(g_ctx) : 0;
+    return g_ctx_size;
 }
 
 extern "C" JNIEXPORT void JNICALL

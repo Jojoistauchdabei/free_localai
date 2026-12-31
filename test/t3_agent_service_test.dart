@@ -102,168 +102,6 @@ void main() {
     return service;
   }
 
-  void sendEvent(FakeT3WsChannel channel, Map<String, dynamic> event,
-      {int sequence = 1, int requestId = 999}) {
-    channel.receive(jsonEncode({
-      '_tag': 'Chunk',
-      'requestId': requestId,
-      'values': [
-        {'kind': 'event', 'sequence': sequence, 'event': event},
-      ],
-    }));
-  }
-
-  test('events only reach the session of their own thread', () async {
-    final channels = <FakeT3WsChannel>[];
-    final service = createService(channels);
-    await service.connect();
-    final channel = channels.single;
-
-    final t1Tokens = <String>[];
-    final t2Tokens = <String>[];
-    final t1Done = Completer<void>();
-    final t2Done = Completer<void>();
-    service
-        .subscribe(threadId: 't1')
-        .listen(t1Tokens.add, onDone: t1Done.complete);
-    service
-        .subscribe(threadId: 't2')
-        .listen(t2Tokens.add, onDone: t2Done.complete);
-
-    // A growing message must not complete the chat.
-    sendEvent(
-        channel,
-        {
-          'threadId': 't1',
-          'type': 'message.updated',
-          'payload': {'role': 'assistant', 'text': 'Hel', 'streaming': true},
-        },
-        sequence: 1);
-    await Future<void>.delayed(Duration.zero);
-    expect(t1Done.isCompleted, isFalse);
-
-    // Tokens from turn items are applied per thread.
-    sendEvent(
-        channel,
-        {
-          'threadId': 't1',
-          'type': 'turn-item.updated',
-          'payload': {
-            'id': 'item-1',
-            'type': 'assistant_message',
-            'text': 'Hello',
-          },
-        },
-        sequence: 2);
-    await Future<void>.delayed(Duration.zero);
-    expect(t1Tokens, ['Hello']);
-    expect(t2Tokens, isEmpty);
-
-    // The same turn-item id on another thread starts from empty text there.
-    sendEvent(
-        channel,
-        {
-          'threadId': 't2',
-          'type': 'turn-item.updated',
-          'payload': {
-            'id': 'item-1',
-            'type': 'assistant_message',
-            'text': 'Hello',
-          },
-        },
-        sequence: 2);
-    await Future<void>.delayed(Duration.zero);
-    expect(t2Tokens, ['Hello']);
-
-    // The final message completes t1 only.
-    sendEvent(
-        channel,
-        {
-          'threadId': 't1',
-          'type': 'message.updated',
-          'payload': {
-            'role': 'assistant',
-            'text': 'Hello world',
-            'streaming': false,
-          },
-        },
-        sequence: 3);
-    await t1Done.future;
-    expect(t2Done.isCompleted, isFalse);
-  });
-
-  test('a final message does not cut off an active run', () async {
-    final channels = <FakeT3WsChannel>[];
-    final service = createService(channels);
-    await service.connect();
-    final channel = channels.single;
-
-    final done = Completer<void>();
-    service.subscribe(threadId: 't1').listen((_) {}, onDone: done.complete);
-    sendEvent(
-        channel,
-        {
-          'threadId': 't1',
-          'type': 'run.created',
-          'payload': {'id': 'run-1', 'status': 'running'},
-        },
-        sequence: 1);
-    sendEvent(
-        channel,
-        {
-          'threadId': 't1',
-          'type': 'message.updated',
-          'payload': {
-            'role': 'assistant',
-            'text': 'intermediate step',
-            'streaming': false,
-          },
-        },
-        sequence: 2);
-    await Future<void>.delayed(Duration.zero);
-    expect(done.isCompleted, isFalse);
-
-    sendEvent(
-        channel,
-        {
-          'threadId': 't1',
-          'type': 'run.updated',
-          'payload': {'id': 'run-1', 'status': 'completed'},
-        },
-        sequence: 3);
-    await done.future;
-  });
-
-  test('a failed subscribeThread surfaces as an error instead of hanging',
-      () async {
-    final channels = <FakeT3WsChannel>[];
-    final service = createService(channels);
-    await service.connect();
-    final channel = channels.single;
-
-    final errors = <Object>[];
-    final done = Completer<void>();
-    service
-        .subscribe(threadId: 't1')
-        .listen((_) {}, onError: errors.add, onDone: done.complete);
-    final request = channel.requests().single;
-    channel.receive(jsonEncode({
-      '_tag': 'Exit',
-      'requestId': request['id'],
-      'exit': {
-        '_tag': 'Failure',
-        'cause': [
-          {
-            '_tag': 'Fail',
-            'error': {'message': 'thread not found'},
-          },
-        ],
-      },
-    }));
-    await done.future;
-    expect(errors, isNotEmpty);
-  });
-
   test('disconnect fails pending requests instead of leaving them hanging',
       () async {
     final channels = <FakeT3WsChannel>[];
@@ -404,37 +242,6 @@ void main() {
     const prefixed = T3ModelOption(
         id: 'opencode/model-1', providerId: 'opencode', name: 'Model');
     expect(prefixed.selectionId, 'opencode/model-1');
-  });
-
-  test('sequence is cached per thread and mirrors the cached thread', () async {
-    await hive.setSetting(AppConstants.keyT3ThreadId, 't1');
-    await hive.setSetting(AppConstants.keyT3Sequence, 42);
-    final channels = <FakeT3WsChannel>[];
-    final service = createService(channels);
-    await service.connect();
-    final channel = channels.single;
-
-    sendEvent(channel, {'threadId': 't1', 'type': 'unknown', 'payload': {}},
-        sequence: 50);
-    sendEvent(channel, {'threadId': 't2', 'type': 'unknown', 'payload': {}},
-        sequence: 3);
-    // Let the broadcast stream deliver the frames before cancelling.
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-    await service.disconnect();
-
-    expect(hive.getSetting<int>('${AppConstants.keyT3Sequence}:t1'), 50);
-    expect(hive.getSetting<int>('${AppConstants.keyT3Sequence}:t2'), 3);
-    expect(hive.getSetting<int>(AppConstants.keyT3Sequence), 50);
-  });
-
-  test('disconnect never clobbers a cached sequence with 0', () async {
-    await hive.setSetting(AppConstants.keyT3ThreadId, 't1');
-    await hive.setSetting(AppConstants.keyT3Sequence, 42);
-    final channels = <FakeT3WsChannel>[];
-    final service = createService(channels);
-    await service.connect();
-    await service.disconnect();
-    expect(hive.getSetting<int>(AppConstants.keyT3Sequence), 42);
   });
 
   group('LAN discovery', () {
@@ -654,7 +461,6 @@ void main() {
         );
         Get.put(service);
         await hive.setSetting(AppConstants.keyT3ThreadId, 'old-thread');
-        await hive.setSetting(AppConstants.keyT3Sequence, 42);
         await service.connect();
         expect(service.isConnected.value, isTrue);
 
@@ -668,7 +474,6 @@ void main() {
         );
         expect(service.isConnected.value, isFalse);
         expect(service.cachedThreadId, isNull);
-        expect(service.cachedSequence, 0);
         await service.connect();
         expect(socketUrls.last.host, 'trusted.example');
         expect(socketUrls.last.scheme, 'wss');

@@ -9,6 +9,7 @@ import 'package:uuid/uuid.dart';
 import '../core/constants.dart';
 import '../core/server_endpoint.dart';
 import 'app_log_service.dart';
+import 'generation_handle.dart';
 import 'hive_service.dart';
 import 'runtimes/runtime_engine.dart' show TrafficStats;
 import 't3_code_ws_io.dart' if (dart.library.html) 't3_code_ws_web.dart'
@@ -106,6 +107,52 @@ class T3ServerConfig {
       : models.where((model) => model.providerId == providerId).toList();
 }
 
+/// A T3 failure whose text can be shown to the user as it is.
+class T3Exception extends StateError {
+  T3Exception(super.message);
+
+  @override
+  String toString() => message;
+}
+
+/// Something a running T3 agent asks the user. Nothing is ever answered
+/// automatically: only [approve] and [deny] send a decision.
+class T3ApprovalRequest {
+  T3ApprovalRequest._({
+    required this.id,
+    required this.chatId,
+    required this.title,
+    required this.details,
+    required this.canApprove,
+    required Future<void> Function(bool approved) answer,
+  }) : _answer = answer;
+
+  final String id;
+
+  /// The chat whose T3 thread waits for the answer.
+  final String chatId;
+  final String title;
+
+  /// What exactly is requested, e.g. the command line.
+  final String details;
+
+  /// False for questions, and when the server sent nothing to judge or offers
+  /// no one-time approval. Such requests can only be denied here.
+  final bool canApprove;
+
+  final Future<void> Function(bool approved) _answer;
+
+  /// Allows this one action, once.
+  Future<void> approve() async {
+    if (!canApprove) {
+      throw T3Exception('Open T3 Code to answer this request.');
+    }
+    await _answer(true);
+  }
+
+  Future<void> deny() => _answer(false);
+}
+
 /// T3 Code agent — runs the user's messages on a T3 Code server through its
 /// orchestration RPC.
 class T3AgentService extends GetxService {
@@ -165,7 +212,10 @@ class T3AgentService extends GetxService {
   static const Duration _ticketTimeout = Duration(seconds: 10);
   static const Duration _httpTimeout = Duration(seconds: 15);
   static const Duration _connectTimeout = Duration(seconds: 20);
-  static const Duration _sequenceWriteDelay = Duration(seconds: 1);
+  static const Duration _resumeWindow = Duration(minutes: 2);
+
+  /// Settings entry: chat id → {thread, mode}.
+  static const String _chatThreadsKey = 't3_chat_threads';
   static const Duration _minReconnectDelay = Duration(seconds: 2);
   static const Duration _maxReconnectDelay = Duration(seconds: 30);
 
@@ -176,22 +226,11 @@ class T3AgentService extends GetxService {
   Future<List<String>>? _discovery;
   DateTime? _lastAutoConnectAt;
   Object? _connectionToken;
-  final List<_StreamSession> _sessions = [];
+  final List<_T3Turn> _turns = [];
+  final Map<String, GenerationGate> _chatGates = {};
 
-  /// Streaming text per turn item, keyed by `<threadId>/<itemId>`.
-  final Map<String, String> _textByItemId = {};
-
-  /// Last known status per run, keyed by thread then run id.
-  final Map<String, Map<String, String>> _runStatusByThread = {};
-
-  /// Last final assistant message text per thread, used when a run completes
-  /// without any streamed turn-item text.
-  final Map<String, String> _lastFinalTextByThread = {};
-
-  /// Highest seen sequence per thread, mirrored to Hive (throttled).
-  final Map<String, int> _sequenceByThreadId = {};
-  final Map<String, int> _pendingSequenceWrites = {};
-  Timer? _sequenceWriteTimer;
+  /// Open questions of all running turns; filter by chat id.
+  final approvals = <T3ApprovalRequest>[].obs;
 
   Timer? _reconnectTimer;
   StreamSubscription? _settingsWatch;
@@ -200,9 +239,6 @@ class T3AgentService extends GetxService {
   bool _stopping = false;
   bool _savingSettings = false;
   int _targetGeneration = 0;
-
-  int bytesSent = 0;
-  int bytesReceived = 0;
 
   String get serverUrl =>
       (_hive.getSetting<String>(AppConstants.keyT3ServerUrl) ?? '').trim();
@@ -281,10 +317,6 @@ class T3AgentService extends GetxService {
         // A stopped attempt must not prevent saving the new settings.
       }
       _lastAutoConnectAt = null;
-      _textByItemId.clear();
-      _runStatusByThread.clear();
-      _lastFinalTextByThread.clear();
-      _sequenceByThreadId.clear();
       currentSessionTitle.value = '';
       currentSessionState.value = '';
       lastError.value = '';
@@ -297,7 +329,7 @@ class T3AgentService extends GetxService {
         AppConstants.keyT3RuntimeMode: newMode,
         AppConstants.keyT3ThreadId: '',
         AppConstants.keyT3ThreadRuntimeMode: '',
-        AppConstants.keyT3Sequence: 0,
+        _chatThreadsKey: <String, dynamic>{},
       });
       notifySettingsChanged();
     } finally {
@@ -353,27 +385,6 @@ class T3AgentService extends GetxService {
       _log.warning('T3 Code background start failed', details: e);
     }
   }
-
-  int get cachedSequence {
-    final threadId = cachedThreadId;
-    return threadId == null ? 0 : sequenceForThread(threadId);
-  }
-
-  /// Resume sequence for [threadId], seeded from its own Hive entry.
-  int sequenceForThread(String threadId) {
-    final inMemory = _sequenceByThreadId[threadId];
-    if (inMemory != null) return inMemory;
-    final stored = _hive.getSetting<int>(_sequenceKey(threadId));
-    if (stored != null) return stored;
-    // Backwards compatibility with the old app-wide sequence value.
-    if (threadId == cachedThreadId) {
-      return _hive.getSetting<int>(AppConstants.keyT3Sequence) ?? 0;
-    }
-    return 0;
-  }
-
-  String _sequenceKey(String threadId) =>
-      '${AppConstants.keyT3Sequence}:$threadId';
 
   TrafficStats get traffic => TrafficStats(
         bytesSent: _rpc?.bytesSent ?? 0,
@@ -459,48 +470,23 @@ class T3AgentService extends GetxService {
     _stopping = true;
     status.value = 'disconnected';
     isConnected.value = false;
-    final sessions = List<_StreamSession>.of(_sessions);
-    _sessions.clear();
-    for (final session in sessions) {
-      session.complete();
+    for (final turn in List.of(_turns)) {
+      turn.fail(T3Exception('Disconnected from T3 Code.'));
     }
     final rpc = _rpc;
     _rpc = null;
     _connectedBase = null;
     _connectedToken = null;
     if (rpc != null) await rpc.close();
-    // Keep the resume cursor: never clobber a cached sequence with 0.
-    await _flushSequenceWrites();
   }
 
-  /// Reconnects to the server and resumes the cached thread at its cached
-  /// sequence.
+  /// Replaces the connection. Running turns resubscribe on their own.
   Future<void> reconnect() async {
     final old = _rpc;
     _rpc = null;
     isConnected.value = false;
     if (old != null) await old.close();
     await connect();
-    final rpc = _rpc;
-    final threadId = cachedThreadId;
-    if (rpc != null &&
-        threadId != null &&
-        _hive.getSetting<String>(AppConstants.keyT3ThreadRuntimeMode) ==
-            runtimeMode) {
-      final generation = _targetGeneration;
-      final mode = runtimeMode;
-      try {
-        final projection = await rpc.request(
-          'orchestration.getThreadProjection',
-          {'threadId': threadId},
-        );
-        _requireCurrentTarget(rpc, generation, mode);
-        _applyProjection(threadId, projection);
-        subscribe(threadId: threadId, afterSequence: cachedSequence);
-      } catch (e) {
-        _log.error('T3 Code resume failed', details: e);
-      }
-    }
   }
 
   /// Connects in the background when auto-connect is on and URL plus token
@@ -534,11 +520,9 @@ class T3AgentService extends GetxService {
     _connectionToken = null;
     isConnected.value = false;
     status.value = 'disconnected';
-    final sessions = List<_StreamSession>.of(_sessions);
-    _sessions.clear();
-    for (final session in sessions) {
-      session.fail(StateError('T3 Code connection lost.'));
-    }
+    final rpc = _rpc;
+    _rpc = null;
+    if (rpc != null) unawaited(rpc.close());
     _scheduleReconnect();
   }
 
@@ -580,10 +564,10 @@ class T3AgentService extends GetxService {
 
   Future<String> _issueTicket(String base, String accessToken) async {
     if (base.isEmpty) {
-      throw Exception('T3 Server-URL nicht konfiguriert.');
+      throw T3Exception('Set the T3 server URL in Settings.');
     }
     if (accessToken.isEmpty) {
-      throw Exception('T3 Token nicht konfiguriert.');
+      throw T3Exception('Set the T3 token in Settings.');
     }
     final headers = {'Authorization': 'Bearer $accessToken'};
     try {
@@ -596,7 +580,7 @@ class T3AgentService extends GetxService {
       if (response.statusCode == 200) {
         final ticket = _ticketOf(response.body);
         if (ticket != null) return ticket;
-        throw Exception('kein Ticket zurückgeliefert');
+        throw T3Exception('T3 Code returned no ticket.');
       }
     } catch (_) {
       // Older servers only expose the bare endpoint.
@@ -608,10 +592,10 @@ class T3AgentService extends GetxService {
       timeout: _ticketTimeout,
     );
     if (response.statusCode != 200) {
-      throw Exception('Ticket-Anfrage fehlgeschlagen: ${response.statusCode}');
+      throw T3Exception('T3 Code refused the connection: HTTP ${response.statusCode}');
     }
     final ticket = _ticketOf(response.body);
-    if (ticket == null) throw Exception('kein Ticket zurückgeliefert');
+    if (ticket == null) throw T3Exception('T3 Code returned no ticket.');
     return ticket;
   }
 
@@ -792,9 +776,9 @@ class T3AgentService extends GetxService {
     final generation = _targetGeneration;
     if (_savingSettings) throw StateError('T3 settings are being saved.');
     final base = _endpointBase;
-    if (base.isEmpty) throw StateError('T3 Server-URL nicht konfiguriert.');
+    if (base.isEmpty) throw T3Exception('Set the T3 server URL in Settings.');
     final accessToken = token;
-    if (accessToken.isEmpty) throw StateError('T3 Token nicht konfiguriert.');
+    if (accessToken.isEmpty) throw T3Exception('Set the T3 token in Settings.');
     final projects = await _getJson('$base/api/projects', accessToken);
     final providers = await _getJsonOrNull('$base/api/provider', accessToken);
     final models = await _getJsonOrNull('$base/api/model', accessToken);
@@ -1003,21 +987,61 @@ class T3AgentService extends GetxService {
         _connectedToken != token ||
         runtimeMode != mode ||
         (target != null && target != _launchSettings)) {
-      throw StateError('T3 connection or settings changed. Please retry.');
+      throw T3Exception('T3 connection or settings changed. Please retry.');
     }
   }
 
-  /// Thread the agent runs on. A cached [cachedThreadId] is verified with
-  /// `orchestration.getThreadProjection`; otherwise a new thread is launched
-  /// and its id cached in Hive only under the permissions that launched it.
-  Future<String> openThread() async {
+  /// Stored thread of [chatId] and the permissions it was launched with.
+  ({String id, String? mode})? _threadOf(String? chatId) {
+    if (chatId == null) {
+      final id = cachedThreadId;
+      if (id == null) return null;
+      return (
+        id: id,
+        mode: _hive.getSetting<String>(AppConstants.keyT3ThreadRuntimeMode),
+      );
+    }
+    final stored = _hive.settingsBox.get(_chatThreadsKey);
+    final entry = stored is Map ? stored[chatId] : null;
+    if (entry is! Map || entry['thread'] is! String) return null;
+    return (id: entry['thread'] as String, mode: entry['mode']?.toString());
+  }
+
+  Future<void> _storeThread(String? chatId, String threadId, String mode) {
+    if (chatId == null) {
+      return _hive.settingsBox.putAll({
+        AppConstants.keyT3ThreadId: threadId,
+        AppConstants.keyT3ThreadRuntimeMode: mode,
+      });
+    }
+    final stored = _hive.settingsBox.get(_chatThreadsKey);
+    return _hive.settingsBox.put(_chatThreadsKey, <String, dynamic>{
+      if (stored is Map) ...Map<String, dynamic>.from(stored),
+      chatId: {'thread': threadId, 'mode': mode},
+    });
+  }
+
+  /// Drops the link between a deleted chat and its T3 thread.
+  Future<void> forgetChat(String chatId) async {
+    final stored = _hive.settingsBox.get(_chatThreadsKey);
+    if (stored is! Map || !stored.containsKey(chatId)) return;
+    await _hive.settingsBox.put(
+      _chatThreadsKey,
+      Map<String, dynamic>.from(stored)..remove(chatId),
+    );
+  }
+
+  /// Thread of [chatId] (or of the app when null). A stored thread is checked
+  /// with the server first; otherwise a new one is launched and remembered
+  /// together with the permissions that launched it.
+  Future<String> openThread({String? chatId}) async {
     final rpc = _rpc;
     if (rpc == null) {
-      throw StateError('T3 Server nicht verbunden.');
+      throw T3Exception('T3 Code is not connected.');
     }
     final generation = _targetGeneration;
     final mode = runtimeMode;
-    final opened = await _openThread(rpc, generation, mode);
+    final opened = await _openThread(rpc, generation, mode, chatId);
     _requireCurrentTarget(rpc, generation, mode, target: opened.target);
     return opened.threadId;
   }
@@ -1029,38 +1053,39 @@ class T3AgentService extends GetxService {
     _T3WsRpc rpc,
     int generation,
     String mode,
+    String? chatId,
   ) async {
     _requireCurrentTarget(rpc, generation, mode);
-    final cached = cachedThreadId;
+    final cached = _threadOf(chatId);
     if (cached != null) {
       final target = _launchSettings;
       dynamic projection;
       try {
         projection = await rpc.request(
           'orchestration.getThreadProjection',
-          {'threadId': cached},
+          {
+            'threadId': cached.id,
+            'fields': ['runs'],
+          },
         );
+      } on TimeoutException {
+        // A slow server still has the thread; do not lose its context.
+        throw T3Exception('T3 Code did not answer in time. Please retry.');
       } catch (_) {
-        // Cached thread is gone; launch a new one below only if this
+        // The thread is gone; launch a new one below only if this
         // connection and permission scope are still current.
       }
       _requireCurrentTarget(rpc, generation, mode, target: target);
       final thread = projection is Map ? projection['thread'] : null;
-      final threadProject =
-          thread is Map ? thread['projectId']?.toString() : null;
-      final configured = target.projectId;
-      final recordedMode =
-          _hive.getSetting<String>(AppConstants.keyT3ThreadRuntimeMode);
-      final actualMode = thread is Map
-          ? thread['runtimeMode']?.toString() ?? recordedMode
-          : recordedMode;
       // Do not infer the scope of a legacy cached thread or a missing project.
       if (thread is Map &&
-          configured.isNotEmpty &&
-          threadProject == configured &&
-          actualMode == mode) {
-        _applyProjection(cached, projection);
-        return (threadId: cached, target: target);
+          target.projectId.isNotEmpty &&
+          thread['projectId']?.toString() == target.projectId &&
+          thread['deletedAt'] == null &&
+          thread['archivedAt'] == null &&
+          (thread['runtimeMode']?.toString() ?? cached.mode) == mode) {
+        currentSessionTitle.value = thread['title']?.toString() ?? '';
+        return (threadId: cached.id, target: target);
       }
     }
     final target = await _resolveLaunchTarget();
@@ -1072,12 +1097,8 @@ class T3AgentService extends GetxService {
     _requireCurrentTarget(rpc, generation, mode, target: target);
     final threadId =
         (result is Map ? result['threadId']?.toString() : null) ?? '';
-    if (threadId.isEmpty) throw StateError('T3 server returned no thread ID.');
-    await _hive.settingsBox.putAll({
-      AppConstants.keyT3ThreadId: threadId,
-      AppConstants.keyT3ThreadRuntimeMode: mode,
-      AppConstants.keyT3Sequence: 0,
-    });
+    if (threadId.isEmpty) throw T3Exception('T3 server returned no thread ID.');
+    await _storeThread(chatId, threadId, mode);
     _requireCurrentTarget(rpc, generation, mode, target: target);
     return (threadId: threadId, target: target);
   }
@@ -1100,18 +1121,18 @@ class T3AgentService extends GetxService {
       }
     }
     if (project.isEmpty) {
-      throw StateError(
-        'T3: Kein Projekt konfiguriert. Bitte in den Einstellungen auswählen.',
+      throw T3Exception(
+        'Choose a T3 project in Settings.',
       );
     }
     if (instance.isEmpty) {
-      throw StateError(
-        'T3: Kein Provider konfiguriert. Bitte in den Einstellungen auswählen.',
+      throw T3Exception(
+        'Choose a T3 provider in Settings.',
       );
     }
     if (model.isEmpty) {
-      throw StateError(
-        'T3: Kein Modell konfiguriert. Bitte in den Einstellungen auswählen.',
+      throw T3Exception(
+        'Choose a T3 model in Settings.',
       );
     }
     return (projectId: project, providerInstanceId: instance, model: model);
@@ -1122,7 +1143,7 @@ class T3AgentService extends GetxService {
     String mode,
   ) =>
       {
-        'commandId': 'free-localai-${DateTime.now().microsecondsSinceEpoch}',
+        'commandId': _commandId(),
         'projectId': target.projectId,
         'title': 'Free LocalAI Chat',
         'modelSelection': {
@@ -1134,320 +1155,254 @@ class T3AgentService extends GetxService {
         'workspaceStrategy': {'type': 'root'},
       };
 
-  /// Subscribes to the thread and forwards assistant text tokens to [onToken].
-  Stream<String> subscribe({
-    required String threadId,
-    int? afterSequence,
-    void Function(String token)? onToken,
-  }) =>
-      _subscribeSession(
-        threadId: threadId,
-        afterSequence: afterSequence,
-        onToken: onToken,
-      ).stream;
+  String _commandId() => 'free-localai-${_uuid.v4()}';
 
-  _StreamSession _subscribeSession({
-    required String threadId,
-    int? afterSequence,
+  /// Sends [text] on the T3 thread of [chatId] and returns the whole answer.
+  ///
+  /// [onToken] only receives new text. Messages of one chat run one after the
+  /// other, different chats in parallel. Cancelling [handle] interrupts the
+  /// run on the server and completes with the text received so far. A dropped
+  /// connection is resumed; failures throw with a readable message.
+  Future<String> sendMessage({
+    required String text,
+    String? chatId,
+    GenerationHandle? handle,
     void Function(String token)? onToken,
-  }) {
-    final session = _StreamSession(threadId: threadId, onToken: onToken);
-    _sessions.add(session);
-    final rpc = _rpc;
-    if (rpc == null) {
-      _sessions.remove(session);
-      session.fail(StateError('T3 Server nicht verbunden.'));
-      return session;
+  }) async {
+    if (_savingSettings) throw StateError('T3 settings are being saved.');
+    final request = handle ?? GenerationHandle();
+    final key = chatId ?? '';
+    final gate = _chatGates.putIfAbsent(key, GenerationGate.new);
+    try {
+      return await gate.run(request, () async {
+            final turn = _T3Turn(
+              chatId: key,
+              messageId: _uuid.v4(),
+              onToken: onToken,
+            );
+            _turns.add(turn);
+            final unregister = request.onCancel(() {
+              turn.cancel();
+              _syncApprovals(turn);
+            });
+            unawaited(_drive(turn, text, chatId));
+            try {
+              return await turn.done.future;
+            } finally {
+              unregister();
+              _syncApprovals(turn);
+            }
+          }) ??
+          '';
+    } finally {
+      if (gate.isIdle && identical(_chatGates[key], gate)) {
+        _chatGates.remove(key);
+      }
     }
-    final input = <String, dynamic>{'threadId': threadId};
-    final after = afterSequence;
-    if (after != null && after > 0) {
-      input['afterSequence'] = after;
-    }
-    final stream = rpc.requestStream('orchestration.subscribeThread', input);
-    session.onCancel = stream.cancel;
-    unawaited(
-        stream.opened.future.timeout(_T3WsRpc.requestTimeout, onTimeout: () {
-      stream.cancel();
-      throw TimeoutException(
-          'T3 subscribeThread timed out', _T3WsRpc.requestTimeout);
-    }).then(
-      (_) => session.markSubscribed(),
-      onError: (Object error, StackTrace stackTrace) {
-        _sessions.remove(session);
-        session.fail(error, stackTrace);
-      },
-    ));
-    unawaited(stream.closed.future.then(
-      (_) {
-        _sessions.remove(session);
-        session.complete();
-      },
-      onError: (Object error, StackTrace stackTrace) {
-        _sessions.remove(session);
-        session.fail(error, stackTrace);
-      },
-    ));
-    return session;
   }
 
-  /// Sends [text] as a `message.dispatch` on the current thread and returns the
-  /// final assistant text. Tokens arrive via [onToken].
-  Future<String> sendMessage(
-      {required String text, void Function(String token)? onToken}) async {
+  /// Runs [turn] to its end on the server, across dropped connections. A
+  /// cancelled turn stays here until its run is interrupted.
+  Future<void> _drive(_T3Turn turn, String text, String? chatId) async {
     final generation = _targetGeneration;
     final mode = runtimeMode;
-    if (_savingSettings) throw StateError('T3 settings are being saved.');
-    await connect();
-    final rpc = _rpc;
-    if (rpc == null) throw StateError('T3 Server nicht verbunden.');
-    _requireCurrentTarget(rpc, generation, mode);
-    final opened = await _openThread(rpc, generation, mode);
-    final threadId = opened.threadId;
-    final launchTarget = opened.target;
-    _requireCurrentTarget(rpc, generation, mode, target: launchTarget);
-    final session = _subscribeSession(
-        threadId: threadId, afterSequence: cachedSequence, onToken: onToken);
+    ({String projectId, String providerInstanceId, String model})? target;
+    Map<String, dynamic>? message;
+    var accepted = false;
+    DateTime? lostAt;
+    var retries = 0;
     try {
-      await session.subscribed;
-      _requireCurrentTarget(rpc, generation, mode, target: launchTarget);
-      await rpc.request('orchestration.dispatchCommand',
-          _dispatchPayload(threadId: threadId, text: text));
-      _requireCurrentTarget(rpc, generation, mode, target: launchTarget);
-      final reply = await session.done.future;
-      _requireCurrentTarget(rpc, generation, mode, target: launchTarget);
-      return reply;
+      while (!turn.ended.isCompleted) {
+        _T3WsRpc? rpc;
+        try {
+          await connect();
+          rpc = _rpc;
+          if (rpc == null) throw T3Exception('T3 Code is not connected.');
+          if (turn.isCancelled && message == null) return;
+          _requireCurrentTarget(rpc, generation, mode, target: target);
+          if (turn.threadId == null) {
+            final opened = await _openThread(rpc, generation, mode, chatId);
+            turn.threadId = opened.threadId;
+            target = opened.target;
+          }
+          if (turn.isCancelled && message == null) return;
+          final lost = (await _subscribeTurn(rpc, turn)).lost;
+          if (turn.ended.isCompleted) return;
+          _requireCurrentTarget(rpc, generation, mode, target: target);
+          lostAt = null;
+          retries = 0;
+          if (turn.runId != null) accepted = true;
+          if (!accepted) {
+            if (turn.isCancelled) return; // It never reached the server.
+            // Repeating the same command after a drop is safe: the server
+            // recognises its id.
+            message ??= _dispatchPayload(turn, text);
+            await rpc.request('orchestration.dispatchCommand', message);
+            accepted = true;
+          }
+          await Future.any([turn.ended.future, turn.cancelled.future, lost]);
+          if (turn.ended.isCompleted) return;
+          await _interruptRun(rpc, turn, lost);
+          return;
+        } catch (e) {
+          if (turn.ended.isCompleted) return;
+          final dropped = rpc?.isClosed ?? lostAt != null;
+          if (message == null ||
+              !dropped ||
+              _disposed ||
+              _stopping ||
+              _savingSettings ||
+              generation != _targetGeneration) {
+            rethrow;
+          }
+          lostAt ??= DateTime.now();
+          if (DateTime.now().difference(lostAt) > _resumeWindow) {
+            if (_reconnectTimer == null) _scheduleReconnect();
+            throw T3Exception(
+              'Lost the connection to T3 Code. The task may still be running '
+              'there.',
+            );
+          }
+        }
+        turn.releaseStream();
+        await Future.any([
+          turn.ended.future,
+          Future<void>.delayed(reconnectDelayFor(retries++)),
+        ]);
+      }
     } catch (e) {
-      session.fail(e);
-      rethrow;
+      turn.fail(e is TimeoutException
+          ? T3Exception('T3 Code did not answer in time. Please retry.')
+          : e);
     } finally {
-      session.complete();
-      _sessions.remove(session);
+      turn.releaseStream();
+      turn.end();
+      _turns.remove(turn);
+      _syncApprovals(turn);
     }
   }
 
-  Map<String, dynamic> _dispatchPayload(
-      {required String threadId, required String text}) {
-    return {
-      'type': 'message.dispatch',
-      'commandId': 'free-localai-${DateTime.now().microsecondsSinceEpoch}',
-      'threadId': threadId,
-      'messageId': _uuid.v4(),
-      'text': text,
-      'attachments': <String>[],
-      'dispatchMode': {'type': 'start_immediately'},
-    };
+  /// Follows the thread of [turn]. The returned `lost` future fails when the stream
+  /// ends. No cursor is sent: the server then always starts with a snapshot,
+  /// while an up-to-date cursor would yield nothing until the next event.
+  Future<({Future<void> lost})> _subscribeTurn(
+    _T3WsRpc rpc,
+    _T3Turn turn,
+  ) async {
+    final stream = rpc.requestStream(
+      'orchestration.subscribeThread',
+      {'threadId': turn.threadId},
+    );
+    turn.onRelease = stream.cancel;
+    await stream.opened.future.timeout(_T3WsRpc.requestTimeout);
+    final lost = stream.closed.future.then<void>(
+      (_) => throw T3Exception('T3 Code ended the thread stream.'),
+    );
+    lost.ignore();
+    return (lost: lost);
   }
+
+  Future<void> _interruptRun(
+    _T3WsRpc rpc,
+    _T3Turn turn,
+    Future<void> lost,
+  ) async {
+    await Future.any([turn.runKnown.future, turn.ended.future, lost])
+        .timeout(_T3WsRpc.requestTimeout);
+    if (turn.ended.isCompleted) return;
+    final commands = ['run.interrupt', 'queued-run.cancel'];
+    // A queued run may start while it is being cancelled, so try both.
+    for (final type
+        in turn.runStatus == 'queued' ? commands.reversed : commands) {
+      try {
+        await rpc.request('orchestration.dispatchCommand', {
+          'type': type,
+          'commandId': _commandId(),
+          'threadId': turn.threadId,
+          'runId': turn.runId,
+        });
+        return;
+      } on T3Exception catch (e) {
+        if (rpc.isClosed) rethrow;
+        _log.warning('T3 Code could not stop the run', details: e);
+      }
+    }
+  }
+
+  Map<String, dynamic> _dispatchPayload(_T3Turn turn, String text) => {
+        'type': 'message.dispatch',
+        'commandId': _commandId(),
+        'threadId': turn.threadId,
+        'messageId': turn.messageId,
+        'text': text,
+        'attachments': <String>[],
+        'createdBy': 'user',
+        'creationSource': 'web',
+        'dispatchMode': {
+          'type': turn.threadIsBusy ? 'queue_after_active' : 'start_immediately',
+        },
+      };
 
   // ─── Stream handling ─────────────────────────────
 
-  void _handleStreamFrame(Map frame) {
-    _handleStreamItem(frame);
-  }
-
-  void _handleStreamItem(Map item) {
-    final kind = item['kind'];
-    if (kind == 'snapshot') {
+  void _handleStreamFrame(Map item) {
+    Object? threadId;
+    if (item['kind'] == 'snapshot') {
       final projection = item['projection'];
-      final threadId =
-          _threadIdOfProjection(projection) ?? cachedThreadId ?? '';
-      final sequence = (item['snapshotSequence'] as num?)?.toInt() ?? 0;
-      if (threadId.isNotEmpty) {
-        _recordSequence(threadId, sequence);
-        _seedTextFromProjection(threadId, projection);
-        _applyProjection(threadId, projection);
-      }
-      return;
+      final thread = projection is Map ? projection['thread'] : null;
+      threadId = thread is Map ? thread['id'] : null;
+    } else if (item['kind'] == 'event') {
+      final event = item['event'];
+      if (event is! Map) return;
+      final payload = event['payload'];
+      threadId =
+          event['threadId'] ?? (payload is Map ? payload['threadId'] : null);
     }
-    if (kind != 'event') return;
-    final event = item['event'];
-    if (event is! Map) return;
-    final threadId = event['threadId']?.toString() ??
-        (event['payload'] is Map
-            ? (event['payload'] as Map)['threadId']?.toString()
-            : null) ??
-        '';
-    final sequence = (item['sequence'] as num?)?.toInt();
-    if (threadId.isNotEmpty && sequence != null) {
-      _recordSequence(threadId, sequence);
+    if (threadId == null) return;
+    for (final turn in List.of(_turns)) {
+      if (turn.threadId != threadId) continue;
+      if (turn.apply(item)) _syncApprovals(turn);
+      if (turn.runStatus.isNotEmpty) currentSessionState.value = turn.runStatus;
     }
-    _handleEvent(event);
   }
 
-  void _recordSequence(String threadId, int sequence) {
-    if (sequence <= 0) return;
-    if (sequence <= sequenceForThread(threadId)) return;
-    _sequenceByThreadId[threadId] = sequence;
-    _pendingSequenceWrites[threadId] = sequence;
-    // Throttle Hive writes: one write per thread per second, not per token.
-    _sequenceWriteTimer ??= Timer(_sequenceWriteDelay, () {
-      _sequenceWriteTimer = null;
-      unawaited(_flushSequenceWrites());
+  void _syncApprovals(_T3Turn turn) {
+    final open = turn.done.isCompleted
+        ? const <T3ApprovalRequest>[]
+        : [
+            for (final request in turn.pendingRequests)
+              turn.describe(
+                request,
+                (approved) => _answerRequest(turn, request, approved),
+              ),
+          ];
+    final others = approvals.where((a) => !turn.shown.contains(a)).toList();
+    if (open.isEmpty && others.length == approvals.length) return;
+    turn.shown = open;
+    approvals.assignAll([...others, ...open]);
+  }
+
+  Future<void> _answerRequest(_T3Turn turn, Map request, bool approved) async {
+    final rpc = _rpc;
+    if (rpc == null || rpc.isClosed) {
+      throw T3Exception('T3 Code is not connected. Please retry.');
+    }
+    if (turn.done.isCompleted ||
+        !turn.pendingRequests.any((r) => r['id'] == request['id'])) {
+      throw T3Exception('This request is no longer open.');
+    }
+    await rpc.request('orchestration.dispatchCommand', {
+      'type': 'runtime-request.respond',
+      'commandId': _commandId(),
+      'threadId': turn.threadId,
+      'requestId': request['id'],
+      'decision': approved ? 'accept' : turn.refusalFor(request),
+      'createdBy': 'user',
+      'creationSource': 'web',
     });
+    turn.requests.remove(request['id']);
+    _syncApprovals(turn);
   }
-
-  Future<void> _flushSequenceWrites() async {
-    _sequenceWriteTimer?.cancel();
-    _sequenceWriteTimer = null;
-    if (_pendingSequenceWrites.isEmpty) return;
-    final pending = Map<String, int>.of(_pendingSequenceWrites);
-    _pendingSequenceWrites.clear();
-    final cached = cachedThreadId;
-    for (final entry in pending.entries) {
-      await _hive.setSetting(_sequenceKey(entry.key), entry.value);
-      if (entry.key == cached) {
-        await _hive.setSetting(AppConstants.keyT3Sequence, entry.value);
-      }
-    }
-  }
-
-  void _handleEvent(Map event) {
-    final type = event['type'];
-    final payload = event['payload'];
-    if (payload is! Map) return;
-    final threadId =
-        event['threadId']?.toString() ?? payload['threadId']?.toString() ?? '';
-    if (threadId.isEmpty) return;
-    switch (type) {
-      case 'message.updated':
-        if (payload['role'] != 'assistant') break;
-        // `streaming: true` updates arrive while the answer is still growing;
-        // completing there would end the chat on the first token.
-        if (payload['streaming'] == true) break;
-        // A run can emit several final messages (tool steps); the terminal run
-        // event is the real end of the turn.
-        final text = payload['text']?.toString();
-        if (text != null && text.isNotEmpty) {
-          _lastFinalTextByThread[threadId] = text;
-        }
-        if (_hasActiveRun(threadId)) break;
-        _completeThreadSessions(threadId, text: text);
-        break;
-      case 'turn-item.updated':
-        if (payload['type'] != 'assistant_message') break;
-        final id = payload['id']?.toString();
-        final text = payload['text']?.toString() ?? '';
-        if (id == null) break;
-        final key = '$threadId/$id';
-        final previous = _textByItemId[key] ?? '';
-        if (text.startsWith(previous)) {
-          final delta = text.substring(previous.length);
-          if (delta.isEmpty) break;
-          _textByItemId[key] = text;
-          _emitThread(threadId, delta);
-        } else if (previous.isEmpty && text.isNotEmpty) {
-          _textByItemId[key] = text;
-          _emitThread(threadId, text);
-        }
-        break;
-      case 'run.updated':
-      case 'run.created':
-        final runId = payload['id']?.toString();
-        final runStatus = payload['status']?.toString() ?? '';
-        if (runId != null && runId.isNotEmpty) {
-          _runStatusByThread.putIfAbsent(threadId, () => {})[runId] = runStatus;
-        }
-        if (!_isTerminalRun(payload) || _hasActiveRun(threadId)) break;
-        if (runStatus == 'failed') {
-          _lastFinalTextByThread.remove(threadId);
-          _failThreadSessions(threadId, StateError('T3 run failed.'));
-        } else {
-          _completeThreadSessions(threadId,
-              text: _lastFinalTextByThread.remove(threadId));
-        }
-        break;
-      case 'thread.settled':
-        _runStatusByThread.remove(threadId);
-        _completeThreadSessions(threadId,
-            text: _lastFinalTextByThread.remove(threadId));
-        break;
-    }
-  }
-
-  void _emitThread(String threadId, String delta) {
-    for (final session in List<_StreamSession>.of(_sessions)) {
-      if (session.threadId == threadId) session.emit(delta);
-    }
-  }
-
-  void _completeThreadSessions(String threadId, {String? text}) {
-    final matching =
-        _sessions.where((session) => session.threadId == threadId).toList();
-    for (final session in matching) {
-      _sessions.remove(session);
-      session.complete(text: text);
-    }
-  }
-
-  void _failThreadSessions(String threadId, Object error) {
-    final matching =
-        _sessions.where((session) => session.threadId == threadId).toList();
-    for (final session in matching) {
-      _sessions.remove(session);
-      session.fail(error);
-    }
-  }
-
-  bool _isTerminalRun(Map run) => _terminalRunStatuses.contains(run['status']);
-
-  bool _hasActiveRun(String threadId) {
-    final runs = _runStatusByThread[threadId];
-    if (runs == null) return false;
-    return runs.values.any((status) =>
-        status.isNotEmpty && !_terminalRunStatuses.contains(status));
-  }
-
-  String? _threadIdOfProjection(Map? projection) {
-    final thread = projection?['thread'];
-    final id = thread is Map ? thread['id']?.toString() : null;
-    return id == null || id.isEmpty ? null : id;
-  }
-
-  void _seedTextFromProjection(String threadId, Map? projection) {
-    if (projection == null) return;
-    for (final entry in [
-      ('turnItems', 'assistant_message', 'type'),
-      ('messages', 'assistant', 'role'),
-    ]) {
-      final items = projection[entry.$1];
-      if (items is! List) continue;
-      for (final item in items.whereType<Map>()) {
-        if (item[entry.$3] != entry.$2) continue;
-        final id = item['id']?.toString();
-        final text = item['text']?.toString();
-        if (id == null || text == null || text.isEmpty) continue;
-        final key = '$threadId/$id';
-        final existing = _textByItemId[key] ?? '';
-        if (text.length > existing.length) _textByItemId[key] = text;
-      }
-    }
-  }
-
-  void _applyProjection(String threadId, Map? projection) {
-    if (projection == null) return;
-    final thread = projection['thread'];
-    if (thread is Map) {
-      currentSessionTitle.value = thread['title']?.toString() ?? '';
-    }
-    final runs = projection['runs'];
-    if (runs is List && runs.isNotEmpty) {
-      final statuses = <String, String>{};
-      for (final run in runs.whereType<Map>()) {
-        final id = run['id']?.toString();
-        if (id == null || id.isEmpty) continue;
-        statuses[id] = run['status']?.toString() ?? '';
-      }
-      _runStatusByThread[threadId] = statuses;
-      final sorted = runs.whereType<Map>().toList()
-        ..sort((a, b) => _ordinalOf(a).compareTo(_ordinalOf(b)));
-      currentSessionState.value = sorted.last['status']?.toString() ?? '';
-    } else {
-      _runStatusByThread.remove(threadId);
-      currentSessionState.value = 'idle';
-    }
-  }
-
-  int _ordinalOf(Map run) => (run['ordinal'] as num?)?.toInt() ?? 0;
 
   @override
   void onClose() {
@@ -1459,64 +1414,270 @@ class T3AgentService extends GetxService {
   }
 }
 
-/// One subscription's state: tokens plus the stream handed to callers.
-class _StreamSession {
-  _StreamSession({required this.threadId, void Function(String)? onToken})
-      : _onToken = onToken {
-    _controller = StreamController<String>.broadcast();
-    // Fire-and-forget subscriptions may never await these futures; mark their
-    // errors as handled while keeping them observable for real awaiters.
-    done.future.then((_) {}, onError: (Object _, StackTrace __) {});
-    _subscribed.future.then((_) {}, onError: (Object _, StackTrace __) {});
+/// One user message and the run that answers it.
+class _T3Turn {
+  _T3Turn({required this.chatId, required this.messageId, this.onToken}) {
+    done.future.ignore();
   }
 
-  final String threadId;
-  final void Function(String)? _onToken;
-  final _text = StringBuffer();
-  late final StreamController<String> _controller;
+  final String chatId;
+  final String messageId;
+  final void Function(String)? onToken;
+  String? threadId;
+
+  /// What the caller waits for.
   final done = Completer<String>();
-  final _subscribed = Completer<void>();
-  void Function()? onCancel;
 
-  Stream<String> get stream => _controller.stream;
-  Future<void> get subscribed => _subscribed.future;
+  /// Nothing is left to do on the server.
+  final ended = Completer<void>();
+  final cancelled = Completer<void>();
+  final runKnown = Completer<void>();
+  void Function()? onRelease;
 
-  void markSubscribed() {
-    if (!_subscribed.isCompleted) _subscribed.complete();
+  String? runId;
+  String runStatus = '';
+  final _runs = <String, String>{};
+
+  /// Current and already forwarded text per answer item, in order.
+  final _items = <String, String>{};
+  final _emitted = <String, String>{};
+  String _lastMessage = '';
+  String? _failure;
+
+  /// Open requests and the items describing them, by request id.
+  final requests = <String, Map>{};
+  final _prompts = <String, Map>{};
+  List<T3ApprovalRequest> shown = const [];
+
+  bool get isCancelled => cancelled.isCompleted;
+  bool get threadIsBusy => _runs.values.any(
+        (s) => s.isNotEmpty && !T3AgentService._terminalRunStatuses.contains(s),
+      );
+
+  String get text {
+    final parts = _items.values.where((t) => t.trim().isNotEmpty);
+    return parts.isEmpty ? _lastMessage : parts.join('\n\n');
   }
 
-  void emit(String delta) {
-    _text.write(delta);
-    _onToken?.call(delta);
-    if (!_controller.isClosed) _controller.add(delta);
+  void releaseStream() {
+    final release = onRelease;
+    onRelease = null;
+    release?.call();
   }
 
-  void _cancelStream() {
-    final cancel = onCancel;
-    onCancel = null;
-    cancel?.call();
+  void end() {
+    if (!ended.isCompleted) ended.complete();
   }
 
-  void complete({String? text}) {
-    if (!_subscribed.isCompleted) _subscribed.complete();
-    _cancelStream();
-    if (done.isCompleted) return;
-    final finalText = text != null && text.isNotEmpty ? text : _text.toString();
-    done.complete(finalText);
-    if (!_controller.isClosed) _controller.close();
+  void complete() {
+    if (!done.isCompleted) done.complete(text);
+    end();
   }
 
-  void fail(Object error, [StackTrace? stackTrace]) {
-    if (!_subscribed.isCompleted) {
-      _subscribed.completeError(error, stackTrace);
+  void fail(Object error) {
+    if (!done.isCompleted) done.completeError(error);
+    end();
+  }
+
+  void cancel() {
+    if (!done.isCompleted) done.complete(text);
+    if (!cancelled.isCompleted) cancelled.complete();
+  }
+
+  /// Applies a stream item; true when the open requests may have changed.
+  bool apply(Map item) {
+    if (ended.isCompleted) return false;
+    if (item['kind'] == 'event') {
+      final event = item['event'] as Map;
+      final payload = event['payload'];
+      final changed = payload is Map && _applyRecord('${event['type']}', payload);
+      _checkEnd();
+      return changed;
     }
-    _cancelStream();
-    if (done.isCompleted) return;
-    done.completeError(error, stackTrace);
-    if (!_controller.isClosed) {
-      _controller.addError(error, stackTrace);
-      _controller.close();
+    final projection = item['projection'] as Map;
+    _runs.clear();
+    requests.clear();
+    _prompts.clear();
+    for (final (key, type) in const [
+      ('runs', 'run.updated'),
+      ('messages', 'message.updated'),
+      ('turnItems', 'turn-item.updated'),
+      ('runtimeRequests', 'runtime-request.updated'),
+    ]) {
+      final records = projection[key];
+      if (records is! List) continue;
+      for (final record in records.whereType<Map>()) {
+        _applyRecord(type, record);
+      }
     }
+    _checkEnd();
+    return true;
+  }
+
+  bool _applyRecord(String type, Map record) {
+    final id = record['id']?.toString() ?? '';
+    switch (type) {
+      case 'run.created':
+      case 'run.updated':
+        final status = record['status']?.toString() ?? '';
+        _runs[id] = status;
+        if (record['userMessageId'] == messageId) _setRun(id);
+        if (id == runId) runStatus = status;
+      case 'message.updated':
+        final run = record['runId']?.toString();
+        if (id == messageId && run != null) _setRun(run);
+        if (record['role'] == 'assistant' && run != null && run == runId) {
+          _lastMessage = record['text']?.toString() ?? _lastMessage;
+        }
+      case 'turn-item.updated':
+        final requestId = record['requestId']?.toString();
+        if (requestId != null) {
+          _prompts[requestId] = record;
+          return true;
+        }
+        if (runId == null || record['runId']?.toString() != runId) break;
+        if (record['type'] == 'error') {
+          final failure = record['failure'];
+          if (failure is Map) _failure = failure['message']?.toString();
+        } else if (record['type'] == 'assistant_message') {
+          final text = record['text'];
+          if (text is String) _setText(id, text);
+        }
+      case 'runtime-request.updated':
+        // Other kinds are handled between the server and the provider.
+        const userKinds = {
+          'command',
+          'file-read',
+          'file-change',
+          'mcp-elicitation',
+          'permission',
+          'user_input',
+        };
+        if (record['status'] == 'pending' &&
+            userKinds.contains(record['kind'])) {
+          requests[id] = record;
+        } else {
+          requests.remove(id);
+        }
+        return true;
+      case 'thread.deleted':
+        fail(T3Exception('The T3 thread was deleted.'));
+    }
+    return false;
+  }
+
+  void _setRun(String id) {
+    runId = id;
+    runStatus = _runs[id] ?? runStatus;
+    if (!runKnown.isCompleted) runKnown.complete();
+  }
+
+  void _setText(String id, String text) {
+    _items[id] = text;
+    if (done.isCompleted) return;
+    final sent = _emitted[id];
+    // Forwarded text cannot be taken back, so only additions to the newest
+    // item are streamed; the final answer has every correction.
+    if (sent == null) {
+      if (text.isEmpty) return;
+      final separator = _emitted.isEmpty ? '' : '\n\n';
+      _emitted[id] = text;
+      onToken?.call('$separator$text');
+    } else if (_emitted.keys.last == id &&
+        text.length > sent.length &&
+        text.startsWith(sent)) {
+      _emitted[id] = text;
+      onToken?.call(text.substring(sent.length));
+    }
+  }
+
+  void _checkEnd() {
+    if (runId == null ||
+        !T3AgentService._terminalRunStatuses.contains(runStatus)) {
+      return;
+    }
+    if (runStatus == 'failed') {
+      fail(T3Exception('T3 Code: ${_failure ?? 'The run failed.'}'));
+    } else if (runStatus != 'completed' && text.isEmpty) {
+      fail(T3Exception('The task was stopped in T3 Code.'));
+    } else {
+      complete();
+    }
+  }
+
+  Iterable<Map> get pendingRequests => requests.values;
+
+  Iterable<Map> _optionsOf(Map request) {
+    final options = _prompts[request['id']]?['options'];
+    return options is List ? options.whereType<Map>() : const [];
+  }
+
+  /// The mildest refusal the provider offers.
+  String refusalFor(Map request) {
+    if (request['kind'] == 'user_input') return 'cancel';
+    final options = _optionsOf(request);
+    return options.isEmpty || options.any((o) => o['decision'] == 'decline')
+        ? 'decline'
+        : 'cancel';
+  }
+
+  T3ApprovalRequest describe(
+    Map request,
+    Future<void> Function(bool approved) answer,
+  ) {
+    final prompt = _prompts[request['id']] ?? const {};
+    final isQuestion = request['kind'] == 'user_input';
+    final options = _optionsOf(request);
+    final once = options.where((o) => o['decision'] == 'accept');
+    final lines = <String>[];
+    void add(Object? line) {
+      final text = line?.toString().trim() ?? '';
+      if (text.isNotEmpty) lines.add(text);
+    }
+
+    if (isQuestion) {
+      final questions = prompt['questions'];
+      if (questions is List) {
+        for (final question in questions.whereType<Map>()) {
+          add(question['question']);
+        }
+      }
+    } else {
+      add(prompt['prompt']);
+      add(prompt['reason']);
+      // Approving a push also runs the hooks of the repository.
+      final hooks = prompt['pushHooks'];
+      final commands = hooks is Map ? hooks['commands'] : null;
+      if (commands is List) {
+        for (final command in commands.whereType<Map>()) {
+          add('Also runs: ${command['command']}');
+        }
+      }
+    }
+    final canApprove = !isQuestion &&
+        lines.isNotEmpty &&
+        (options.isEmpty || once.isNotEmpty);
+    if (canApprove) {
+      for (final option in once) {
+        add(option['warning']);
+      }
+    }
+    final app = prompt['appName']?.toString() ?? '';
+    final title = switch (request['kind']) {
+      'command' => 'Run a command?',
+      'file-read' => 'Read files?',
+      'file-change' => 'Change files?',
+      'user_input' => 'The agent has a question',
+      _ => 'Allow this action?',
+    };
+    return T3ApprovalRequest._(
+      id: request['id'].toString(),
+      chatId: chatId,
+      title: app.isEmpty ? title : '$app: $title',
+      details: lines.join('\n'),
+      canApprove: canApprove,
+      answer: answer,
+    );
   }
 }
 
@@ -1603,7 +1764,7 @@ class _T3WsRpc {
 
   Future<T> request<T>(String tag, [Map? payload]) {
     if (_closed) {
-      return Future<T>.error(StateError('T3 connection closed.'));
+      return Future<T>.error(T3Exception('T3 connection closed.'));
     }
     final id = _nextId++;
     final call = _RpcCall(Completer<dynamic>());
@@ -1625,7 +1786,7 @@ class _T3WsRpc {
     final id = _nextId++;
     final stream = _RpcStream(() => _cancelStream(id));
     if (_closed) {
-      stream.onError(StateError('T3 connection closed.'));
+      stream.onError(T3Exception('T3 connection closed.'));
       return stream;
     }
     _streams[id] = stream;
@@ -1667,11 +1828,18 @@ class _T3WsRpc {
     final tag = frame['_tag'];
     if (tag == 'Chunk') {
       final id = frame['requestId'];
-      if (id is int) _streams[id]?.onChunk();
-      final values = frame['values'];
-      if (values is List) {
-        for (final value in values) {
-          if (value is Map) _onFrame(value);
+      try {
+        if (id is int) _streams[id]?.onChunk();
+        final values = frame['values'];
+        if (values is List) {
+          for (final value in values) {
+            if (value is Map) _onFrame(value);
+          }
+        }
+      } finally {
+        // The server stops a stream after a few unacknowledged chunks.
+        if (_streams.containsKey(id)) {
+          _sendFrame({'_tag': 'Ack', 'requestId': id});
         }
       }
     } else if (tag == 'Exit') {
@@ -1711,13 +1879,13 @@ class _T3WsRpc {
   Object _errorOf(Map exit) {
     final cause = exit['cause'];
     if (cause is List) {
-      for (final item in cause) {
-        if (item is Map && item['_tag'] == 'Fail') {
-          return item['error'] ?? 'RPC failure';
-        }
+      for (final item in cause.whereType<Map>()) {
+        final error = item['error'] ?? item['defect'];
+        final message = error is Map ? error['message'] : error;
+        if (message != null) return T3Exception('T3 Code: $message');
       }
     }
-    return 'RPC failure';
+    return T3Exception('T3 Code rejected the request.');
   }
 
   void _failAll(String reason) {
@@ -1727,27 +1895,27 @@ class _T3WsRpc {
     _pingTimer?.cancel();
     for (final call in _pending.values) {
       if (!call.completer.isCompleted) {
-        call.completer.completeError(StateError(reason));
+        call.completer.completeError(T3Exception(reason));
       }
     }
     _pending.clear();
     final streams = List<_RpcStream>.of(_streams.values);
     _streams.clear();
     for (final stream in streams) {
-      stream.onError(StateError(reason));
+      stream.onError(T3Exception(reason));
     }
   }
 
   void _onChannelClosed() {
     if (_closed) return;
-    _failAll('Disconnected');
+    _failAll('T3 Code connection lost.');
     _onDisconnected();
   }
 
   Future<void> close() async {
     _pingTimer?.cancel();
     await _sub?.cancel();
-    _failAll('Disconnected');
+    _failAll('T3 Code connection lost.');
     await _channel?.close();
   }
 }

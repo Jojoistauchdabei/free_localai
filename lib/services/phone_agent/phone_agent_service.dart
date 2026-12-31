@@ -135,6 +135,8 @@ class PhoneAgentService extends GetxService {
             'app.';
       }
     }
+    // Another one may have started during the checks.
+    if (agent.running) return 'Another task is running.';
     _remote = remote;
     agent
       ..maxSteps = maxSteps
@@ -214,7 +216,7 @@ class PhoneAgentService extends GetxService {
           await telegram.send('Unknown command.');
           return;
         }
-        if (!agent.running) await telegram.send('Starting: $text');
+        if (!agent.running) unawaited(telegram.send('Starting: $text'));
         // Not awaited: /stop has to arrive while the task runs.
         unawaited(start(text, remote: true).then((problem) async {
           if (problem != null) await telegram.send(problem);

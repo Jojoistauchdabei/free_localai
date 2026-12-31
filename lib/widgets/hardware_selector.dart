@@ -46,9 +46,8 @@ class _HardwareSelectorState extends State<HardwareSelector> {
   }
 
   Future<void> _probe() async {
-    // No benchmark: it would put load on the cards.
     try {
-      await _cluster.refreshLocalGpuDevices(benchmark: false);
+      await _cluster.refreshLocalGpuDevices();
     } finally {
       if (mounted) setState(() => _probing = false);
     }

@@ -31,6 +31,8 @@ class _OfflineAgent extends GetxService implements T3AgentService {
   @override
   final settingsRevision = 0.obs;
   @override
+  final approvals = <T3ApprovalRequest>[].obs;
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -85,6 +87,7 @@ class _Engine extends TarkhLocalEngineService {
   bool started = false;
   var result = Completer<int?>();
   final probe = _Probe();
+  /// Stops since the last start; cleanup before a start does not count.
   int stops = 0;
   @override
   Future<int?> start({
@@ -95,6 +98,8 @@ class _Engine extends TarkhLocalEngineService {
     int? threads,
   }) {
     started = true;
+    stops = 0; // count only what happens after the start
+    stops = 0;
     return result.future;
   }
 
@@ -139,6 +144,7 @@ Future<_Engine> _openModels(WidgetTester tester, List<String> files,
     await tester.pumpWidget(const GetMaterialApp(home: ModelView()));
   }
   await tester.pump();
+  engine.stops = 0;
   return engine;
 }
 

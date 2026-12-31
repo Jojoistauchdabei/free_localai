@@ -103,7 +103,7 @@ void main() {
     final engine = TarkhEngine();
     final availability = await engine.checkAvailability();
     expect(availability.available, isFalse);
-    expect(availability.reason, contains('nicht konfiguriert'));
+    expect(availability.reason, contains('No Tarkh server configured'));
     expect(requests, isEmpty);
   });
 
@@ -255,6 +255,58 @@ void main() {
     await stopped;
     release.complete();
     expect(await b, 'Hallo!');
+  });
+
+  Future<HttpServer> serve(FutureOr<void> Function(HttpRequest) answer) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen(answer);
+    return server;
+  }
+
+  void startStream(HttpResponse response) => response
+    ..bufferOutput = false
+    ..headers.contentType = ContentType('text', 'event-stream')
+    ..write('data: {"choices":[{"delta":{"content":"a"}}]}\n\n');
+
+  for (final (name, answer) in <(String, void Function(HttpRequest))>[
+    ('silent', (_) {}),
+    ('busy', (r) => (r.response..statusCode = 503).close()),
+    ('stalled', (r) => startStream(r.response)),
+  ]) {
+    test('parallel chats give up on a $name server', () async {
+      final server = await serve(answer);
+      final engine = TarkhEngine(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        generationTimeout: const Duration(milliseconds: 400),
+      );
+      await Future.wait([
+        for (var i = 0; i < 2; i++)
+          expectLater(
+              engine.chat(prompt: 'x', modelId: 'm'), throwsA(anything)),
+      ]).timeout(const Duration(seconds: 5));
+      expect(engine.isGenerating, isFalse);
+    });
+  }
+
+  test('a queued chat gets the full timeout for its own turn', () async {
+    var turn = Future<void>.value();
+    final server = await serve((request) {
+      turn = turn.then((_) async {
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+        startStream(request.response);
+        request.response.write('data: [DONE]\n\n');
+        await request.response.close();
+      });
+    });
+    final engine = TarkhEngine(
+      baseUrl: 'http://127.0.0.1:${server.port}',
+      generationTimeout: const Duration(seconds: 1),
+    );
+    final answers = await Future.wait([
+      for (var i = 0; i < 3; i++) engine.chat(prompt: 'x', modelId: 'm'),
+    ]);
+    expect(answers, ['a', 'a', 'a']);
   });
 
   test(

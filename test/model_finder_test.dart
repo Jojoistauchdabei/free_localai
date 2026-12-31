@@ -271,6 +271,14 @@ void main() {
     expect(byRoot['/run/media/me/My Disk']!.device, 'sda');
   });
 
+  test('lists the shares of the file manager', () async {
+    final dir = await Directory.systemTemp.createTemp('shares');
+    addTearDown(() => dir.delete(recursive: true));
+    await Directory('${dir.path}/smb-share:server=nas,share=a').create();
+    expect(await listFolders(dir.path),
+        ['${dir.path}/smb-share:server=nas,share=a']);
+  }, skip: Platform.isWindows);
+
   test('file manager shares, macOS volumes and Windows letters', () {
     final share = gvfsDrive('/run/user/1/gvfs/smb-share:server=nas,share=llm')!;
     expect((share.label, share.network, share.device),

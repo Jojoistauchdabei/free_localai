@@ -910,7 +910,7 @@ Future<List<SearchDrive>> _linuxDrives() async {
   final gvfs = RegExp(r' (/\S+/gvfs) .* - fuse\.gvfsd-fuse ').firstMatch(info);
   if (gvfs != null) {
     // A busy share can delay this list; its drives are not gone then.
-    _shares = await _listFolders(gvfs[1]!) ?? _shares;
+    _shares = await listFolders(gvfs[1]!) ?? _shares;
     for (final path in _shares) {
       final drive = gvfsDrive(path);
       if (drive != null) drives.add(drive);
@@ -920,15 +920,18 @@ Future<List<SearchDrive>> _linuxDrives() async {
 }
 
 /// Sub-folders of a folder that might not answer; null when it does not.
-Future<List<String>?> _listFolders(String path) async {
+@visibleForTesting
+Future<List<String>?> listFolders(String path) async {
   try {
     final p =
         await Process.start('find', [path, '-mindepth', '1', '-maxdepth', '1']);
     unawaited(p.stderr.drain<void>().catchError((_) {}));
-    final Future<List<String>?> out = p.stdout
+    final out = p.stdout
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .toList();
+        .toList()
+        // Without this the timeout may not return null at run time.
+        .then<List<String>?>((folders) => folders);
     return await out.timeout(const Duration(seconds: 5), onTimeout: () {
       p.kill(ProcessSignal.sigkill);
       return null;

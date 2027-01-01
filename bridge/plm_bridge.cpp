@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +51,7 @@
 #include "sampling.h"
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
+#include "gguf.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
@@ -256,6 +258,8 @@ static std::vector<ggml_backend_dev_t> gpu_devices(bool respect_selection = fals
     int gpu_index = 0;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         auto device = ggml_backend_dev_get(i);
+        // Cluster workers stay registered after a load and call themselves GPUs.
+        if (ggml_backend_dev_backend_reg(device) == ggml_backend_rpc_reg()) continue;
         const auto type = ggml_backend_dev_type(device);
         if (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
             type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -546,6 +550,58 @@ static void load_vision(const PlmLoadConfig &cfg, const llama_model *model,
     g_vision_loaded = g_mtmd != nullptr;
 }
 
+// The model's transformer block count from its GGUF header, or -1.
+static int block_count(const std::string &model_path) {
+    gguf_context *gguf = gguf_init_from_file(
+        model_path.c_str(), {/* .no_alloc = */ true, /* .ctx = */ nullptr});
+    if (!gguf) return -1;
+    int count = -1;
+    const int64_t arch = gguf_find_key(gguf, "general.architecture");
+    if (arch >= 0 && gguf_get_kv_type(gguf, arch) == GGUF_TYPE_STRING) {
+        const std::string key =
+            std::string(gguf_get_val_str(gguf, arch)) + ".block_count";
+        const int64_t id = gguf_find_key(gguf, key.c_str());
+        if (id >= 0 && gguf_get_kv_type(gguf, id) == GGUF_TYPE_UINT32) {
+            count = (int)gguf_get_val_u32(gguf, id);
+        }
+    }
+    gguf_free(gguf);
+    return count;
+}
+
+struct ClusterSplit {
+    std::vector<float> devices; // local GPUs, then remote devices
+    int cpu_layers = 0;         // first layers, kept in this computer's RAM
+};
+
+// Shares a model between this computer and its workers. The local weight and
+// the remote ones use the same unit. The local share goes to the graphics
+// cards as far as their free memory reaches, the rest stays on the CPU.
+static ClusterSplit split_cluster(const std::vector<size_t> &gpu_free,
+                                  float local_weight,
+                                  const std::vector<float> &remote_weights,
+                                  double model_bytes, int n_layer) {
+    double total = std::max(local_weight, 0.0f);
+    const double local = total;
+    for (float weight : remote_weights) total += weight;
+    double room = 0;
+    for (size_t free : gpu_free) room += (double)free;
+    const double local_share = local / total;
+    // 10 % on top of the file for the KV cache and working buffers.
+    const double on_gpu =
+        std::min(local_share, room / std::max(model_bytes * 1.1, 1.0));
+    ClusterSplit split;
+    for (size_t free : gpu_free) {
+        split.devices.push_back(
+            room > 0 ? (float)(on_gpu * (double)free / room) : 0.0f);
+    }
+    for (float weight : remote_weights) {
+        split.devices.push_back((float)(weight / total));
+    }
+    split.cpu_layers = (int)std::lround(n_layer * (local_share - on_gpu));
+    return split;
+}
+
 static void background_load(std::string model_path,
                             std::string extra_shard_path, int n_ctx,
                             int n_threads, int n_gpu_layers,
@@ -587,7 +643,9 @@ static void background_load(std::string model_path,
                 g_load_state = 3;
                 return;
             }
-            for (const auto &endpoint : g_cluster_endpoints) {
+            std::vector<float> remote_weights;
+            for (size_t w = 0; w < g_cluster_endpoints.size(); ++w) {
+                const auto &endpoint = g_cluster_endpoints[w];
                 auto reg = add_server(endpoint.c_str());
                 if (!reg) {
                     set_load_error("Phone cluster worker is unreachable: " + endpoint);
@@ -595,25 +653,46 @@ static void background_load(std::string model_path,
                     return;
                 }
                 ggml_backend_register(reg);
-                for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+                // A worker can lend several devices (GPU and CPU).
+                const size_t count = ggml_backend_reg_dev_count(reg);
+                for (size_t i = 0; i < count; ++i) {
                     cluster_devices.push_back(ggml_backend_reg_dev_get(reg, i));
+                    remote_weights.push_back(
+                        std::max(g_cluster_weights[w], 0.01f) / count);
                 }
             }
             cluster_devices.insert(cluster_devices.begin(), local_gpus.begin(),
                                    local_gpus.end());
             cluster_devices.push_back(nullptr);
-            tensor_split.assign(llama_max_devices(), 0.0f);
-            size_t splitIndex = 0;
-            for (auto device : local_gpus) {
-                size_t free = 0;
-                size_t total = 0;
-                ggml_backend_dev_memory(device, &free, &total);
-                tensor_split[splitIndex++] = total > 0 ? (float)total : 1.0f;
+            if (cluster_devices.size() > llama_max_devices() + 1) {
+                set_load_error("Phone cluster has too many devices");
+                g_load_state = 3;
+                return;
             }
-            for (size_t i = 0; i < g_cluster_weights.size() &&
-                            splitIndex < tensor_split.size(); ++i) {
-                tensor_split[splitIndex++] =
-                    std::max(g_cluster_weights[i], 0.01f);
+            std::vector<size_t> gpu_free;
+            for (auto device : local_gpus) {
+                const size_t free = free_memory(device);
+                gpu_free.push_back(free > kGpuMargin ? free - kGpuMargin : 0);
+            }
+            const int n_layer = block_count(model_path);
+            if (n_layer <= 0) {
+                set_load_error("Could not read the model's layer count");
+                g_load_state = 3;
+                return;
+            }
+            std::error_code ignored;
+            const auto bytes = std::filesystem::file_size(
+                std::filesystem::u8path(model_path), ignored);
+            const auto plan = split_cluster(gpu_free, g_cluster_local_weight,
+                                            remote_weights,
+                                            ignored ? 0.0 : (double)bytes, n_layer);
+            tensor_split.assign(llama_max_devices(), 0.0f);
+            std::copy(plan.devices.begin(), plan.devices.end(),
+                      tensor_split.begin());
+            // llama.cpp offloads the last layers (and the output layer), and
+            // none at all when asked for 0.
+            if (n_gpu_layers == 0 && extra_shard_path.empty()) {
+                params.n_gpu_layers = n_layer + 1 - plan.cpu_layers;
             }
             params.devices = cluster_devices.data();
             params.split_mode = LLAMA_SPLIT_MODE_LAYER;
@@ -2096,7 +2175,8 @@ const char *plm_vision_error() {
 
 int plm_supports_json_schema() { return 1; }
 
-int plm_is_loaded() { return g_loaded_ctx > 0 ? 1 : 0; }
+// A model whose graphics driver failed can't answer any more.
+int plm_is_loaded() { return g_loaded_ctx > 0 && !g_ctx_lost ? 1 : 0; }
 
 // Stops every running generation, or a load.
 void plm_stop() {

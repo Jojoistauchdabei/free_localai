@@ -10,8 +10,7 @@ class DamagedBox {
 
   final String box;
 
-  /// Null when an incomplete last write could not be saved.
-  final String? savedTo;
+  final String savedTo;
 
   /// Only the last write was cut off, e.g. by a crash.
   final bool incompleteWrite;
@@ -20,7 +19,7 @@ class DamagedBox {
 /// Hive cuts a box off at its first damaged record and drops everything
 /// after it. This copies that part to `<box>.damaged-<time>` first.
 ///
-/// Throws when the disk has no room for a part that holds further records.
+/// Throws when that part cannot be saved, so the box must not be opened then.
 Future<List<DamagedBox>> saveDamagedBoxes(
         String directory, List<String> boxes) =>
     Isolate.run(() => boxes
@@ -47,7 +46,9 @@ DamagedBox? _check(String directory, String box) {
       final size = ByteData.sublistView(head).getUint32(0, Endian.little);
       if (size < 8) break;
       if (size > length - offset) {
-        incomplete = true;
+        // Cut off at the end, or a damaged length with more records behind it.
+        raf.setPositionSync(offset);
+        incomplete = !_holdsRecord(raf.readSync(length - offset));
         break;
       }
       final rest = raf.readSync(size - 4);
@@ -80,11 +81,30 @@ DamagedBox? _check(String directory, String box) {
       } on FileSystemException {
         // Nothing more to clean up.
       }
-      if (!incomplete) rethrow;
-      return DamagedBox(box, null, incompleteWrite: true);
+      rethrow;
     }
     return DamagedBox(box, target.path, incompleteWrite: incomplete);
   } finally {
     raf.closeSync();
   }
+}
+
+/// Whether an intact record starts anywhere behind the first byte of [data].
+bool _holdsRecord(Uint8List data) {
+  final view = ByteData.sublistView(data);
+  for (var at = 1; at + 11 <= data.length; at++) {
+    final size = view.getUint32(at, Endian.little);
+    if (size < 11 || size > data.length - at) continue;
+    // All keys are text: type 1, length, ASCII. Checked first because a
+    // checksum for every possible size would take far too long.
+    final keyEnd = at + 6 + data[at + 5];
+    if (data[at + 4] != 1 || keyEnd > at + size - 4) continue;
+    if (data.sublist(at + 6, keyEnd).any((c) => c < 0x20 || c > 0x7e)) continue;
+    final end = at + size - 4;
+    if (getCrc32(Uint8List.sublistView(data, at, end)) ==
+        view.getUint32(end, Endian.little)) {
+      return true;
+    }
+  }
+  return false;
 }

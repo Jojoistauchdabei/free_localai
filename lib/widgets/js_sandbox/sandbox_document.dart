@@ -6,20 +6,16 @@ String buildSandboxDocument({
   required String language,
   required String sandboxId,
 }) {
-  var doc = _baseDocument(code, language);
-
-  final head = StringBuffer();
-  if (!doc.toLowerCase().contains('name="viewport"')) {
-    head.writeln(
-        '<meta name="viewport" content="width=device-width, initial-scale=1">');
-  }
-  if (!doc.toLowerCase().contains('content-security-policy')) {
-    head.writeln(_cspMeta);
-  }
-  head.writeln(_bridgeScript(sandboxId));
-  doc = _injectIntoHead(doc, head.toString());
-
-  return doc;
+  final doc = _baseDocument(code, language);
+  final viewport = doc.toLowerCase().contains('name="viewport"')
+      ? ''
+      : '<meta name="viewport" content="width=device-width, initial-scale=1">';
+  // Always in front of the model's text, never at a place searched for in it:
+  // a "<head>" in a comment or a script before it would escape the policy.
+  // Browsers ignore the second doctype and merge the later <html> and <head>.
+  // A policy the artifact brings itself can only tighten this one.
+  return '<!doctype html><html><head>$_cspMeta$viewport'
+      '${_bridgeScript(sandboxId)}$doc';
 }
 
 const _cspMeta = '<meta http-equiv="Content-Security-Policy" content="'
@@ -29,7 +25,9 @@ const _cspMeta = '<meta http-equiv="Content-Security-Policy" content="'
     "font-src data:; "
     "style-src 'unsafe-inline'; "
     "script-src 'unsafe-inline' 'unsafe-eval'; "
-    'worker-src blob:;">';
+    'worker-src blob:; '
+    "base-uri 'none'; "
+    "form-action 'none'\">";
 
 String _baseDocument(String code, String language) {
   switch (language) {
@@ -93,30 +91,3 @@ String _bridgeScript(String sandboxId) => '''
 })();
 </script>
 ''';
-
-String _injectIntoHead(String doc, String content) {
-  final lower = doc.toLowerCase();
-  // Right after <head ...> so the bridge runs before the artifact's scripts.
-  final headStart = lower.indexOf('<head');
-  if (headStart >= 0) {
-    final tagEnd = doc.indexOf('>', headStart);
-    if (tagEnd >= 0) {
-      return doc.substring(0, tagEnd + 1) +
-          content +
-          doc.substring(tagEnd + 1);
-    }
-  }
-  final headEnd = lower.indexOf('</head>');
-  if (headEnd >= 0) {
-    return doc.substring(0, headEnd) + content + doc.substring(headEnd);
-  }
-  final htmlTag = lower.indexOf('<html');
-  if (htmlTag >= 0) {
-    final tagEnd = doc.indexOf('>', htmlTag);
-    if (tagEnd >= 0) {
-      return '${doc.substring(0, tagEnd + 1)}<head>$content</head>'
-          '${doc.substring(tagEnd + 1)}';
-    }
-  }
-  return '<head>$content</head>$doc';
-}

@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:get/get.dart';
@@ -19,6 +19,14 @@ class ImageGenerationNotificationService {
   final FlutterLocalNotificationsPlugin _notifications =
       FlutterLocalNotificationsPlugin();
   bool _initialized = false;
+
+  /// Counts up with every start and every end, so that a start notices when
+  /// its image ended meanwhile, and a stop when a new image began.
+  int _run = 0;
+  Future<void> _released = Future.value();
+
+  static bool get _isAndroid =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   Future<void> init() async {
     if (_initialized) return;
@@ -45,7 +53,7 @@ class ImageGenerationNotificationService {
   }
 
   Future<void> configureBackgroundService() async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
     await FlutterBackgroundService().configure(
       androidConfiguration: AndroidConfiguration(
         onStart: imageGenerationBackgroundStart,
@@ -64,7 +72,7 @@ class ImageGenerationNotificationService {
   }
 
   Future<void> ensurePermission() async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
     await _notifications
         .resolvePlatformSpecificImplementation<
             AndroidFlutterLocalNotificationsPlugin>()
@@ -81,14 +89,19 @@ class ImageGenerationNotificationService {
     required int steps,
     required String sizeLabel,
   }) async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
+    final run = ++_run;
     await init();
     await ensurePermission();
     final details =
         '$backend · $sizeLabel · $steps ${steps == 1 ? "step" : "steps"}';
     final service = FlutterBackgroundService();
-    if (!await service.isRunning()) {
+    await _released; // the last image's service may still be shutting down
+    final running = await service.isRunning();
+    if (run != _run) return; // ended meanwhile, e.g. during the dialog
+    if (!running) {
       await service.startService();
+      if (run != _run) return;
     }
     service.invoke('progress', {'content': details});
     await _showProgress(
@@ -106,7 +119,7 @@ class ImageGenerationNotificationService {
     required int etaSeconds,
     required int elapsedSeconds,
   }) async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
     final percent = total > 0 ? ((step / total) * 100).clamp(0, 100).round() : 0;
     final eta = etaSeconds > 0 ? ' · ~${_formatEta(etaSeconds)} left' : '';
     final elapsed = ' · ${_formatEta(elapsedSeconds)} elapsed';
@@ -124,7 +137,7 @@ class ImageGenerationNotificationService {
   }
 
   Future<void> decoding() async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
     FlutterBackgroundService().invoke('progress', {'content': 'Decoding image...'});
     await _showProgress(
       title: 'Finishing image',
@@ -136,7 +149,8 @@ class ImageGenerationNotificationService {
   }
 
   Future<void> complete({required int durationMs}) async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
+    final run = ++_run;
     await _notifications.show(
       _progressNotificationId,
       'Image ready',
@@ -152,11 +166,12 @@ class ImageGenerationNotificationService {
         ),
       ),
     );
-    await _releaseService();
+    await (_released = _releaseService(run));
   }
 
   Future<void> failed() async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
+    final run = ++_run;
     await _notifications.show(
       _progressNotificationId,
       'Image generation failed',
@@ -172,24 +187,33 @@ class ImageGenerationNotificationService {
         ),
       ),
     );
-    await _releaseService();
+    await (_released = _releaseService(run));
   }
 
   Future<void> cancel() async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
+    final run = ++_run;
     await _notifications.cancel(_progressNotificationId);
-    await _releaseService();
+    await (_released = _releaseService(run));
   }
 
   /// The background mesh node shares this service, so it must survive an image.
-  Future<void> _releaseService() async {
+  Future<void> _releaseService(int run) async {
+    if (run != _run) return;
     await _notifications.cancel(_foregroundNotificationId);
-    if (Get.isRegistered<NodeBackgroundService>() &&
-        Get.find<NodeBackgroundService>().enabled.value) {
-      Get.find<NodeBackgroundService>()
-          .setStatus('The mesh node keeps running in the background.');
-    } else {
-      FlutterBackgroundService().invoke('stopService');
+    final service = FlutterBackgroundService();
+    // A service that is still starting has nobody listening yet and drops the
+    // request, so repeat it until the service is gone.
+    for (var attempt = 0; attempt < 60 && run == _run; attempt++) {
+      if (Get.isRegistered<NodeBackgroundService>() &&
+          Get.find<NodeBackgroundService>().enabled.value) {
+        Get.find<NodeBackgroundService>()
+            .setStatus('The mesh node keeps running in the background.');
+        return;
+      }
+      service.invoke('stopService');
+      await Future.delayed(const Duration(milliseconds: 250));
+      if (!await service.isRunning()) return;
     }
   }
 

@@ -31,11 +31,11 @@ void main() {
   });
 
   group('unkernel shell', () {
-    test('is offered on desktop only', () {
-      for (final p in ['linux', 'macos', 'windows']) {
+    test('is offered where a PTY exists: Linux and macOS', () {
+      for (final p in ['linux', 'macos']) {
         expect(PlatformCaps.canRunUnkernelShell(p), isTrue, reason: p);
       }
-      for (final p in ['android', 'ios', 'web']) {
+      for (final p in ['android', 'ios', 'web', 'windows']) {
         expect(PlatformCaps.canRunUnkernelShell(p), isFalse, reason: p);
       }
     });

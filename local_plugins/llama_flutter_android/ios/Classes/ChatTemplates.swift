@@ -177,6 +177,63 @@ class Gemma3Template: ChatTemplate {
     }
 }
 
+/// Gemma 4: a real system turn and `<|turn>role … <turn|>` blocks. BOS is added
+/// by the tokenizer, not here. Earlier model replies have their
+/// `<|channel>…<channel|>` thinking removed. Same as ChatTemplates.kt.
+class Gemma4Template: ChatTemplate {
+    let name = "gemma4"
+    func format(messages: [TemplateChatMessage]) -> String {
+        var result = ""
+        for msg in messages {
+            switch msg.role {
+            case "system", "user":
+                result += "<|turn>\(msg.role)\n\(msg.content.trimmingCharacters(in: .whitespacesAndNewlines))<turn|>\n"
+            case "assistant":
+                result += "<|turn>model\n\(stripThinking(msg.content))<turn|>\n"
+            default: break
+            }
+        }
+        result += "<|turn>model\n"
+        return result
+    }
+    private func stripThinking(_ text: String) -> String {
+        var out = ""
+        var rest = Substring(text)
+        while let start = rest.range(of: "<|channel>") {
+            out += rest[..<start.lowerBound]
+            guard let end = rest.range(of: "<channel|>", range: start.upperBound..<rest.endIndex) else {
+                rest = ""
+                break
+            }
+            rest = rest[end.upperBound...]
+        }
+        out += rest
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Moonshot format (Moonlight, Kimi). Same as ChatTemplates.kt.
+class MoonshotTemplate: ChatTemplate {
+    let name = "moonshot"
+    func format(messages: [TemplateChatMessage]) -> String {
+        var result = ""
+        if messages.first?.role != "system" {
+            result += "<|im_system|>system<|im_middle|>You are a helpful assistant provided by Moonshot-AI.<|im_end|>"
+        }
+        for msg in messages {
+            let tag: String
+            switch msg.role {
+            case "system":    tag = "<|im_system|>"
+            case "assistant": tag = "<|im_assistant|>"
+            default:          tag = "<|im_user|>"
+            }
+            result += "\(tag)\(msg.role)<|im_middle|>\(msg.content)<|im_end|>"
+        }
+        result += "<|im_assistant|>assistant<|im_middle|>"
+        return result
+    }
+}
+
 class QwQTemplate: ChatTemplate {
     let name = "qwq"
     func format(messages: [TemplateChatMessage]) -> String {
@@ -303,6 +360,8 @@ class ChatTemplateManager {
         let dsR1 = DeepSeekR1Template()
         let gemma2 = Gemma2Template()
         let gemma3 = Gemma3Template()
+        let gemma4 = Gemma4Template()
+        let moonshot = MoonshotTemplate()
         let alpaca = AlpacaTemplate()
         let vicuna = VicunaTemplate()
         let phi = PhiTemplate()
@@ -318,6 +377,8 @@ class ChatTemplateManager {
             "phi": phi, "phi-3": phi,
             "gemma": gemma2, "gemma2": gemma2, "gemma-2": gemma2,
             "gemma3": gemma3, "gemma-3": gemma3,
+            "gemma4": gemma4, "gemma-4": gemma4,
+            "moonshot": moonshot,
         ]
     }()
 
@@ -348,6 +409,7 @@ class ChatTemplateManager {
         let lower = modelPath.lowercased()
         if lower.contains("qwq")                                                        { return builtIn["qwq"]! }
         if lower.contains("deepseek-r1") || lower.contains("deepseek_r1")              { return builtIn["deepseek-r1"]! }
+        if lower.contains("moonlight") || lower.contains("kimi")                       { return builtIn["moonshot"]! }
         if lower.contains("deepseek-coder") || lower.contains("deepseek_coder")        { return builtIn["deepseek-coder"]! }
         if lower.contains("deepseek") && (lower.contains("v3") || lower.contains("v3.1")) { return builtIn["deepseek-r1"]! }
         if lower.contains("qwen2.5") || lower.contains("qwen2_5")                      { return builtIn["qwen2.5"]! }
@@ -360,6 +422,7 @@ class ChatTemplateManager {
         if lower.contains("command-r") || lower.contains("command_r")                  { return builtIn["command-r"]! }
         if lower.contains("phi-3") || lower.contains("phi3")                           { return builtIn["phi-3"]! }
         if lower.contains("phi")                                                        { return builtIn["phi"]! }
+        if lower.contains("gemma-4") || lower.contains("gemma4") || lower.contains("gemma_4") { return builtIn["gemma4"]! }
         if lower.contains("gemma-3") || lower.contains("gemma3") || lower.contains("gemma_3") { return builtIn["gemma3"]! }
         if lower.contains("gemma-2") || lower.contains("gemma2") || lower.contains("gemma_2") { return builtIn["gemma2"]! }
         if lower.contains("gemma")                                                      { return builtIn["gemma2"]! }

@@ -1160,8 +1160,10 @@ async def memory_add(data: MemoryIn):
 @app.put("/api/memory/{mid}", dependencies=[Depends(require_auth)])
 async def memory_update(mid: int, data: MemoryIn):
     with db() as conn:
-        conn.execute("UPDATE memories SET title=?,content=?,tags=?,updated_at=? WHERE id=?",
-                     (data.title, data.content, data.tags, now(), mid))
+        cur = conn.execute("UPDATE memories SET title=?,content=?,tags=?,updated_at=? WHERE id=?",
+                           (data.title, data.content, data.tags, now(), mid))
+    if not cur.rowcount:
+        raise HTTPException(404, "Eintrag nicht gefunden")
     return {"ok": True}
 
 

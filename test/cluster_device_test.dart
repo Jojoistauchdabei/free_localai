@@ -46,6 +46,24 @@ void main() {
       expect(plain.totalUsableMemoryBytes, plain.totalMemoryBytes);
     });
 
+    test('a model can use the RAM and the selected graphics cards', () {
+      const gib = 1024 * 1024 * 1024;
+      LocalGpuDevice gpu(int free, {bool integrated = false}) => LocalGpuDevice(
+            index: 0,
+            name: 'gpu',
+            freeMemoryBytes: free * gib,
+            totalMemoryBytes: 64 * gib,
+            memorySpeedGbps: 0,
+            isIntegrated: integrated,
+          );
+      // 53 GB free, 32 of them belong to the integrated GPU.
+      expect(modelMemoryMb(cpu, const []), 21 * 1024);
+      expect(modelMemoryMb(cpu, [gpu(16)]), 37 * 1024);
+      expect(modelMemoryMb(cpu, [gpu(20, integrated: true)]), 41 * 1024);
+      expect(modelMemoryMb(cpu, [gpu(64, integrated: true)]), 53 * 1024,
+          reason: 'its memory is the same RAM');
+    });
+
     test('allocated cores: 0 means all cores', () {
       expect(cpu.effectiveCores, 24);
       expect(cpu.copyWith(allocatedCores: 12).effectiveCores, 12);

@@ -82,6 +82,8 @@ struct ModelConfig {
   /// Use [LlamaController.detectGpu] to get a device-appropriate value.
   /// Null or 0 = CPU only. 99 = full offload (clamped to model's layer count).
   var nGpuLayers: Int64? = nil
+  /// Absolute path to the vision projector file (`mmproj`) for VL models.
+  var mmprojPath: String? = nil
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
@@ -90,12 +92,14 @@ struct ModelConfig {
     let nThreads = pigeonVar_list[1] as! Int64
     let contextSize = pigeonVar_list[2] as! Int64
     let nGpuLayers: Int64? = nilOrValue(pigeonVar_list[3])
+    let mmprojPath: String? = nilOrValue(pigeonVar_list[4])
 
     return ModelConfig(
       modelPath: modelPath,
       nThreads: nThreads,
       contextSize: contextSize,
-      nGpuLayers: nGpuLayers
+      nGpuLayers: nGpuLayers,
+      mmprojPath: mmprojPath
     )
   }
   func toList() -> [Any?] {
@@ -104,6 +108,7 @@ struct ModelConfig {
       nThreads,
       contextSize,
       nGpuLayers,
+      mmprojPath,
     ]
   }
 }
@@ -116,22 +121,27 @@ struct ChatMessage {
   var role: String
   /// Text content of the message.
   var content: String
+  /// Absolute path to an image file for vision-language models.
+  var imagePath: String? = nil
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
   static func fromList(_ pigeonVar_list: [Any?]) -> ChatMessage? {
     let role = pigeonVar_list[0] as! String
     let content = pigeonVar_list[1] as! String
+    let imagePath: String? = nilOrValue(pigeonVar_list[2])
 
     return ChatMessage(
       role: role,
-      content: content
+      content: content,
+      imagePath: imagePath
     )
   }
   func toList() -> [Any?] {
     return [
       role,
       content,
+      imagePath,
     ]
   }
 }

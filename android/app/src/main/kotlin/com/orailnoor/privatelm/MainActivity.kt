@@ -1,5 +1,6 @@
 package com.orailnoor.privatelm
 
+import android.Manifest
 import android.app.AlertDialog
 import android.app.AlarmManager
 import android.app.DownloadManager
@@ -51,6 +52,8 @@ class MainActivity : FlutterActivity() {
     private var phoneAgentChannel: PhoneAgentChannel? = null
     private var tarkhEngineChannel: TarkhEngineChannel? = null
     private val localNetworkRequestCode = 4209
+    private val storageRequestCode = 4210
+    private var pendingStorageAccess: ((Boolean) -> Unit)? = null
 
     private var pendingNetworkAccess: MethodChannel.Result? = null
 
@@ -72,6 +75,21 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /** Android 9 needs a granted permission to write to the public Downloads
+     *  folder; from Android 10 on no permission is involved. */
+    private fun withDownloadsAccess(action: (Boolean) -> Unit) {
+        val permission = Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            action(true)
+        } else if (pendingStorageAccess != null) {
+            action(false)
+        } else {
+            pendingStorageAccess = action
+            requestPermissions(arrayOf(permission), storageRequestCode)
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray
     ) {
@@ -79,6 +97,12 @@ class MainActivity : FlutterActivity() {
             val result = pendingNetworkAccess
             pendingNetworkAccess = null
             result?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            return
+        }
+        if (requestCode == storageRequestCode) {
+            val action = pendingStorageAccess
+            pendingStorageAccess = null
+            action?.invoke(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
             return
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -164,11 +188,18 @@ class MainActivity : FlutterActivity() {
                         result.error("INVALID_DOWNLOAD", "Model URL or filename is missing.", null)
                         return@setMethodCallHandler
                     }
-                    try {
-                        val downloadId = enqueueDownloadToDownloads(url, filename)
-                        result.success(mapOf("downloadId" to downloadId, "filename" to sanitizeFilename(filename)))
-                    } catch (e: Exception) {
-                        result.error("DOWNLOAD_FAILED", e.message ?: e.toString(), null)
+                    withDownloadsAccess { granted ->
+                        if (!granted) {
+                            result.error("STORAGE_DENIED",
+                                "Allow storage access to save to Downloads.", null)
+                            return@withDownloadsAccess
+                        }
+                        try {
+                            val downloadId = enqueueDownloadToDownloads(url, filename)
+                            result.success(mapOf("downloadId" to downloadId, "filename" to sanitizeFilename(filename)))
+                        } catch (e: Exception) {
+                            result.error("DOWNLOAD_FAILED", e.message ?: e.toString(), null)
+                        }
                     }
                 }
                 "cancelDownloadToDownloads" -> {
@@ -248,14 +279,21 @@ class MainActivity : FlutterActivity() {
                         result.error("BAD_ARGS", "path and name are required", null)
                         return@setMethodCallHandler
                     }
-                    thread(name = "save-to-downloads") {
-                        try {
-                            val saved = saveFileToDownloads(File(path), name)
-                            mainHandler.post { result.success(saved) }
-                        } catch (e: Exception) {
-                            emitProgress("save:$name", 0, 0, 0.0, "Save failed")
-                            mainHandler.post {
-                                result.error("SAVE_FAILED", e.message ?: e.toString(), null)
+                    withDownloadsAccess { granted ->
+                        if (!granted) {
+                            result.error("STORAGE_DENIED",
+                                "Allow storage access to save to Downloads.", null)
+                            return@withDownloadsAccess
+                        }
+                        thread(name = "save-to-downloads") {
+                            try {
+                                val saved = saveFileToDownloads(File(path), name)
+                                mainHandler.post { result.success(saved) }
+                            } catch (e: Exception) {
+                                emitProgress("save:$name", 0, 0, 0.0, "Save failed")
+                                mainHandler.post {
+                                    result.error("SAVE_FAILED", e.message ?: e.toString(), null)
+                                }
                             }
                         }
                     }
@@ -275,6 +313,27 @@ class MainActivity : FlutterActivity() {
                         result.success(enqueueUpdateDownload(url, filename))
                     } catch (e: Exception) {
                         result.error("DOWNLOAD_FAILED", e.message ?: e.toString(), null)
+                    }
+                }
+                "resumeUpdateDownload" -> {
+                    if (!BuildConfig.DIRECT_APK) {
+                        result.notImplemented()
+                        return@setMethodCallHandler
+                    }
+                    val id = (call.argument<Any>("downloadId") as? Number)?.toLong()
+                    val filename = call.argument<String>("filename")
+                    if (id == null || filename.isNullOrBlank()) {
+                        result.error("BAD_ARGS", "downloadId and filename are required", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                        val known = manager.query(DownloadManager.Query().setFilterById(id))
+                            ?.use { it.moveToFirst() } == true
+                        if (known) monitorUpdateDownload(id, sanitizeFilename(filename))
+                        result.success(known)
+                    } catch (e: Exception) {
+                        result.error("QUERY_FAILED", e.message ?: e.toString(), null)
                     }
                 }
                 "cancelUpdateDownload" -> {
@@ -301,9 +360,12 @@ class MainActivity : FlutterActivity() {
                         val file = File(path)
                         val valid = runCatching {
                             require(file.canonicalFile.parentFile == updatesDir().canonicalFile)
+                            // Android 9 and 10 only read (and verify) an APK
+                            // file's certificates when GET_SIGNATURES is set.
                             @Suppress("DEPRECATION")
                             val archive = requireNotNull(packageManager.getPackageArchiveInfo(
-                                path, PackageManager.GET_SIGNING_CERTIFICATES))
+                                path, PackageManager.GET_SIGNING_CERTIFICATES or
+                                    PackageManager.GET_SIGNATURES))
                             @Suppress("DEPRECATION")
                             val current = packageManager.getPackageInfo(
                                 packageName, PackageManager.GET_SIGNING_CERTIFICATES)
@@ -336,6 +398,8 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         pendingNetworkAccess?.success(false)
         pendingNetworkAccess = null
+        pendingStorageAccess?.invoke(false)
+        pendingStorageAccess = null
         systemAiChannel?.dispose()
         systemAiChannel = null
         shizukuChannel?.dispose()
@@ -360,7 +424,6 @@ class MainActivity : FlutterActivity() {
         val safeName = sanitizeFilename(filename)
         val destFile = File(updatesDir(), safeName)
         if (destFile.exists()) destFile.delete()
-        val key = "update:$safeName"
 
         val request = DownloadManager.Request(Uri.parse(url)).apply {
             setTitle("PrivateLM update")
@@ -373,7 +436,16 @@ class MainActivity : FlutterActivity() {
         }
         val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
         val downloadId = manager.enqueue(request)
+        monitorUpdateDownload(downloadId, safeName)
+        return downloadId
+    }
 
+    /** Reports an update download until it ends, also one that an earlier
+     *  process of the app started. */
+    private fun monitorUpdateDownload(downloadId: Long, safeName: String) {
+        val key = "update:$safeName"
+        val destFile = File(updatesDir(), safeName)
+        val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
         thread(name = "update-monitor-$downloadId") {
             var lastBytes = 0L
             var lastTime = System.currentTimeMillis()
@@ -417,7 +489,6 @@ class MainActivity : FlutterActivity() {
                 if (done) break
             }
         }
-        return downloadId
     }
 
     /** Hands an APK to the system installer. Returns "needs_permission" when

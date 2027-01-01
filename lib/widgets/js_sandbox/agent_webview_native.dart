@@ -8,6 +8,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/constants.dart';
 import 'agent_webview_base.dart';
+import 'open_external.dart';
 
 /// Android / iOS / macOS embed a real WebView through webview_flutter.
 /// Linux and Windows have no registered implementation in this project, so
@@ -179,23 +180,12 @@ class _NativeAgentWebview implements AgentWebviewHandle {
     if (!isHttp && !await _isAllowedFileTarget(filePath)) {
       return _fileNotAllowed(filePath);
     }
-    final (String command, List<String> args) = Platform.isMacOS
-        ? ('open', <String>[filePath])
-        : Platform.isWindows
-            ? ('explorer', <String>[filePath])
-            : ('xdg-open', <String>[filePath]);
-    try {
-      final result = await Process.run(command, args);
-      if (result.exitCode != 0) {
-        return 'No in-app WebView on this platform and $command failed '
-            '(exit code ${result.exitCode}).';
-      }
-      return 'No in-app WebView on this platform; opened $target in the '
-          'system browser.';
-    } catch (e) {
-      return 'No in-app WebView on this platform and the browser fallback '
-          'failed: $e';
-    }
+    final error = await openExternally(filePath);
+    return error == null
+        ? 'No in-app WebView on this platform; opened $target in the '
+            'system browser.'
+        : 'No in-app WebView on this platform and the browser fallback '
+            'failed: $error';
   }
 
   @override

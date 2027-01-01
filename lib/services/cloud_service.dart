@@ -354,6 +354,13 @@ class CloudService extends GetxService {
     }
   }
 
+  /// OpenAI's reasoning models reject `max_tokens`. Compatible services often
+  /// only know the old name.
+  static String _tokenLimitField(String endpoint) =>
+      Uri.parse(endpoint).host == 'api.openai.com'
+          ? 'max_completion_tokens'
+          : 'max_tokens';
+
   String get _providerLabel {
     switch (_provider) {
       case 'nvidia':
@@ -429,7 +436,8 @@ class CloudService extends GetxService {
         'model': _model,
         'messages': apiMessages,
         'temperature': temperature ?? AppConstants.defaultTemperature,
-        'max_tokens': maxTokens ?? AppConstants.defaultMaxTokens,
+        _tokenLimitField(AppConstants.openaiEndpoint):
+            maxTokens ?? AppConstants.defaultMaxTokens,
       }),
     );
 
@@ -753,7 +761,7 @@ class CloudService extends GetxService {
       'model': _model,
       'messages': apiMessages,
       'temperature': temperature ?? AppConstants.defaultTemperature,
-      'max_tokens': maxTokens ?? AppConstants.defaultMaxTokens,
+      _tokenLimitField(endpoint): maxTokens ?? AppConstants.defaultMaxTokens,
     });
     final timeout = _firstByteTimeout;
     return _withClient(handle, (client) async {
@@ -790,7 +798,7 @@ class CloudService extends GetxService {
       'model': _model,
       'messages': _buildOpenAICompatibleMessages(messages, imageBase64),
       'temperature': temperature ?? AppConstants.defaultTemperature,
-      'max_tokens': maxTokens ?? AppConstants.defaultMaxTokens,
+      _tokenLimitField(endpoint): maxTokens ?? AppConstants.defaultMaxTokens,
       'stream': true,
     });
 
@@ -868,6 +876,7 @@ class CloudService extends GetxService {
               choices is List && choices.isNotEmpty ? choices.first : null;
           if (choice is! Map) continue;
           if (choice['finish_reason'] != null) finished = true;
+          if (choice['finish_reason'] == 'length') handle?.truncated = true;
           final delta = choice['delta'];
           final token = delta is Map ? delta['content']?.toString() : null;
           if (token != null && token.isNotEmpty) {
@@ -894,6 +903,7 @@ class CloudService extends GetxService {
         return 'ERROR: $providerLabel returned an empty response.';
       }
       if (!finished) {
+        handle?.truncated = true;
         return '$text\n\n⚠️ The response was cut off before it finished.';
       }
       return text;

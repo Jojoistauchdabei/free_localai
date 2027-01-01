@@ -3,7 +3,21 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:privatelm/core/constants.dart';
+import 'package:privatelm/services/box_check.dart';
 import 'package:privatelm/services/hive_service.dart';
+
+/// Notes whether the deleted entry was still there once its mark was written.
+class _SlowSettings extends HiveService {
+  _SlowSettings(String directory) : super(null, directory);
+  bool Function()? present;
+  final whenMarked = <bool>[];
+  @override
+  Future<void> setSetting(String key, dynamic value) async {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await super.setSetting(key, value);
+    whenMarked.add(present!());
+  }
+}
 
 void main() {
   late Directory dir;
@@ -68,8 +82,47 @@ void main() {
     // Box and saved part together are the complete original.
     expect([
       ...await file.readAsBytes(),
-      ...await File(damaged.savedTo!).readAsBytes(),
+      ...await File(damaged.savedTo).readAsBytes(),
     ], before);
+  });
+
+  test('a damaged length does not pass as a cut-off last write', () async {
+    final file = await filledBox();
+    final bytes = await file.readAsBytes();
+    bytes[3] = 0x7f; // The first record now claims to be 2 GB long.
+    await file.writeAsBytes(bytes);
+
+    final hive = await HiveService(null, dir.path).init();
+
+    final damaged = hive.damagedBoxes.single;
+    expect(damaged.incompleteWrite, isFalse);
+    expect(await File(damaged.savedTo).readAsBytes(), bytes);
+  });
+
+  test('a part that cannot be saved is an error, never a silent loss',
+      () async {
+    final file = await filledBox();
+    final bytes = await file.readAsBytes();
+    await file.writeAsBytes([...bytes]..[3] = 0x7f);
+    await Process.run('chmod', ['a-w', dir.path]);
+    addTearDown(() => Process.run('chmod', ['u+w', dir.path]));
+    await expectLater(
+        saveDamagedBoxes(dir.path, [AppConstants.chatMessagesBox]),
+        throwsA(isA<FileSystemException>()));
+  }, skip: Platform.isWindows);
+
+  test('a deletion is remembered before the chat is gone', () async {
+    final hive = _SlowSettings(dir.path);
+    await hive.init();
+    await hive.saveSession('c', {'id': 'c'});
+    await hive.saveMessage('m', {'id': 'm', 'chatId': 'c'});
+    hive.present = () => hive.messagesBox.containsKey('m');
+    await hive.deleteMessage('m');
+    hive.present = () => hive.sessionsBox.containsKey('c');
+    await hive.deleteSession('c');
+    expect(hive.whenMarked, [true, true]);
+    expect(hive.messagesBox.containsKey('m'), isFalse);
+    expect(hive.sessionsBox.containsKey('c'), isFalse);
   });
 
   test('a cut-off last write only loses that record', () async {

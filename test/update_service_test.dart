@@ -1,9 +1,24 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:hive_flutter/hive_flutter.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+// ignore: depend_on_referenced_packages
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:privatelm/core/constants.dart';
+import 'package:privatelm/services/hive_service.dart';
 import 'package:privatelm/services/update_service.dart';
+
+class _FakePaths extends PathProviderPlatform {
+  _FakePaths(this.external);
+  final String external;
+
+  @override
+  Future<String?> getExternalStoragePath() async => external;
+}
 
 void main() {
   const name = 'app-release.apk';
@@ -86,5 +101,109 @@ void main() {
     expect(await release.matches(file), isFalse);
     await file.writeAsBytes([1]);
     expect(await release.matches(file), isFalse);
+  });
+
+  group('a download that outlives the app process', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('com.aichat.ai_chat/model_import');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late Directory dir;
+    late HiveService hive;
+    late List<MethodCall> calls;
+    late bool known;
+
+    setUp(() async {
+      dir = await Directory.systemTemp.createTemp('update-resume-');
+      Hive.init(dir.path);
+      hive = Get.put(await HiveService().init());
+      await hive.setSetting(AppConstants.keyAutoUpdateCheck, false);
+      PathProviderPlatform.instance = _FakePaths(dir.path);
+      PackageInfo.setMockInitialValues(
+          appName: 'PrivateLM',
+          packageName: 'p',
+          version: '1.0.19',
+          buildNumber: '1',
+          buildSignature: '');
+      UpdateService.debugSupported = true;
+      calls = [];
+      known = true;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return switch (call.method) {
+          'downloadUpdate' => 7,
+          'resumeUpdateDownload' => known,
+          'installApk' => 'started',
+          _ => null,
+        };
+      });
+    });
+
+    tearDown(() async {
+      messenger.setMockMethodCallHandler(channel, null);
+      UpdateService.debugSupported = null;
+      Get.reset();
+      await Hive.close();
+      await dir.delete(recursive: true);
+    });
+
+    /// Starts a download and returns its file name. The service is dropped
+    /// without an end event, as when Android kills the app.
+    Future<String> download() async {
+      final service = UpdateService()
+        ..availableUpdate.value = parse(feed([asset(name)]));
+      await service.downloadAndInstall();
+      expect(service.state.value, UpdateState.downloading);
+      return (calls.last.arguments as Map)['filename'] as String;
+    }
+
+    Future<UpdateService> restart() async {
+      calls.clear();
+      final service = UpdateService()..onInit();
+      addTearDown(service.onClose);
+      await Future.delayed(const Duration(milliseconds: 100));
+      return service;
+    }
+
+    test('is taken up, verified and installed after a restart', () async {
+      final filename = await download();
+      final service = await restart();
+      expect(calls.single.method, 'resumeUpdateDownload');
+      expect(calls.single.arguments, {'downloadId': 7, 'filename': filename});
+      expect(service.state.value, UpdateState.downloading);
+
+      final file = File('${dir.path}/updates/$filename');
+      await file.create(recursive: true);
+      await file.writeAsBytes(bytes);
+      service.onNativeProgress(
+          filename, bytes.length, bytes.length, 'Update downloaded');
+      await Future.delayed(const Duration(milliseconds: 1500));
+      expect(calls.last.method, 'installApk');
+
+      await restart();
+      expect(calls, isEmpty);
+    });
+
+    test('is forgotten when Android no longer knows it', () async {
+      await download();
+      known = false;
+      final service = await restart();
+      expect(service.state.value, UpdateState.idle);
+      await restart();
+      expect(calls, isEmpty);
+    });
+
+    test('is removed when its version is already installed', () async {
+      await download();
+      PackageInfo.setMockInitialValues(
+          appName: 'PrivateLM',
+          packageName: 'p',
+          version: '1.0.20',
+          buildNumber: '1',
+          buildSignature: '');
+      final service = await restart();
+      expect(calls.single.method, 'cancelUpdateDownload');
+      expect(service.state.value, UpdateState.idle);
+    });
   });
 }

@@ -96,6 +96,10 @@ class PrivateLmClient {
           .text;
 
   /// Streams a chat answer token by token.
+  ///
+  /// Throws a [PrivateLmConnectionException] when the server sends nothing for
+  /// [PrivateLmConfig.requestTimeout] or the answer breaks off before its end.
+  /// The deltas received until then are incomplete.
   Stream<ChatDelta> chatStream(
     List<ChatMessage> messages, {
     String? model,
@@ -296,9 +300,12 @@ class PrivateLmClient {
       })
       ..body = jsonEncode({...body, 'stream': true});
 
-    http.StreamedResponse response;
     try {
-      response = await _http.send(request).timeout(config.requestTimeout);
+      final response = await _http.send(request).timeout(config.requestTimeout);
+      // Not yield*, which would pass errors by the handlers below.
+      await for (final delta in _readStream(response)) {
+        yield delta;
+      }
     } on TimeoutException catch (error) {
       throw PrivateLmConnectionException(
         'Request to ${config.baseUri} timed out',
@@ -306,24 +313,34 @@ class PrivateLmClient {
       );
     } on http.ClientException catch (error) {
       throw PrivateLmConnectionException(
-        'Could not reach ${config.baseUri}',
+        'Connection to ${config.baseUri} failed',
+        cause: error,
+      );
+    } on FormatException catch (error) {
+      throw PrivateLmConnectionException(
+        'Unreadable or cut off data from ${config.baseUri}',
         cause: error,
       );
     }
+  }
 
+  Stream<ChatDelta> _readStream(http.StreamedResponse response) async* {
+    // Counts from the last received data, so a long answer may take longer.
+    final bytes = response.stream.timeout(config.requestTimeout);
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      final text = await response.stream.bytesToString();
+      final text = await http.ByteStream(bytes).bytesToString();
       throw _apiError(response.statusCode, text);
     }
 
     String? id;
     String? model;
-    await for (final line in sseLines(response.stream)) {
+    var complete = false;
+    await for (final line in sseLines(bytes)) {
       if (line.isEmpty || line.startsWith(':')) continue;
       if (!line.startsWith('data:')) continue;
       final data = line.substring(5).trim();
       if (data.isEmpty) continue;
-      if (data == '[DONE]') break;
+      if (data == '[DONE]') return;
 
       final decoded = jsonDecode(data);
       if (decoded is! Map) continue;
@@ -345,12 +362,18 @@ class PrivateLmClient {
           ? '${delta['content'] ?? ''}'
           : '${choice['text'] ?? ''}';
       final finishReason = choice['finish_reason'] as String?;
+      if (finishReason != null) complete = true;
       if (text.isEmpty && finishReason == null) continue;
       yield ChatDelta(
         text: text,
         id: id.isEmpty ? null : id,
         model: model.isEmpty ? null : model,
         finishReason: finishReason,
+      );
+    }
+    if (!complete) {
+      throw PrivateLmConnectionException(
+        '${config.baseUri} closed the stream before the answer was complete',
       );
     }
   }

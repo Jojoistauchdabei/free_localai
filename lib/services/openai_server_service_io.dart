@@ -325,9 +325,11 @@ class OpenAiServerService {
       (text) => _tracked[request]?.output(text);
 
   static ServerEngine _localEngine(InferenceService inference) =>
-      inference.loadedModelRuntime.value == 'litert'
-          ? ServerEngine.litert
-          : ServerEngine.llama;
+      switch (inference.loadedModelRuntime.value) {
+        'litert' => ServerEngine.litert,
+        'localmaxxer' => ServerEngine.localmaxxer,
+        _ => ServerEngine.llama,
+      };
 
   /// Every plain JSON answer ends the request it belongs to.
   void _trackAnswer(HttpRequest request, Map<String, dynamic> data, int status) {
@@ -583,8 +585,11 @@ class OpenAiServerService {
     if (toolMode && (_isMeshModelId(requestedModel) || _isSystemModel(requestedModel))) {
       throw const _ApiRequestError(501, 'Tools require a local GGUF model');
     }
+    final temperature = _temperature(body);
+    final schema = _responseSchema(body);
     // A model hosted on another mesh device: forward the prompt there.
     if (_isMeshModelId(requestedModel)) {
+      if (schema != null) throw _noResponseFormat;
       await _handleMeshChatCompletions(request, body, requestedModel!);
       return;
     }
@@ -596,6 +601,7 @@ class OpenAiServerService {
         (_isSystemModel(requestedModel) ||
             (!inference.isModelLoaded.value && _systemAiReady));
     if (useSystemAi && !toolMode) {
+      if (schema != null) throw _noResponseFormat;
       await _handleSystemChatCompletions(request, body, systemAi);
       return;
     }
@@ -605,6 +611,9 @@ class OpenAiServerService {
       if (toolMode) {
         await _toolCompletion(request, body, inference);
         return;
+      }
+      if (schema != null && !inference.supportsJsonSchema) {
+        throw _noResponseFormat;
       }
       // One model is loaded at a time, and clients (PC chat apps, editors)
       // often send their own model name: serve the loaded model regardless,
@@ -639,6 +648,8 @@ class OpenAiServerService {
       if (body['stream'] == true) {
         await _streamChatResponse(
             request, inference, parsed, maxTokens, stop, handle,
+            temperature: temperature,
+            schema: schema,
             includeUsage: _wantsUsage(body));
       } else {
         final stopsBefore = inference.stopCount;
@@ -652,13 +663,14 @@ class OpenAiServerService {
           imagePath: parsed.imagePath,
           audioPath: parsed.audioPath,
           maxTokens: maxTokens,
+          temperature: temperature,
+          jsonSchema: schema,
           stopSequences: stop,
           onToken: _trackOutput(request),
           handle: handle,
         );
-        if (handle.isCancelled) return; // the client is gone
-        if (inference.stopCount != stopsBefore) {
-          await _interrupted(request);
+        if (await _ended(request,
+            handle.isCancelled || inference.stopCount != stopsBefore)) {
           return;
         }
         if (await _reportModelError(request, text)) return;
@@ -733,15 +745,18 @@ class OpenAiServerService {
             calls: calls, thought: reasoning.thought));
       }
     } catch (error) {
-      if (handle.isCancelled) {
-        _held.remove(request)?.abort();
-        return;
-      }
+      if (writer == null && await _ended(request, handle.isCancelled)) return;
       final unsupported = error is ToolsUnsupportedException ||
           error.toString().startsWith('TOOLS_UNSUPPORTED');
       final message = unsupported ? 'Tool calling unsupported' : 'Tool generation failed or interrupted';
       if (writer != null) {
-        writer.error(message, unsupported ? 'unsupported' : 'model_error');
+        writer.error(
+            message,
+            unsupported
+                ? 'unsupported'
+                : handle.isCancelled
+                    ? 'interrupted'
+                    : 'model_error');
       } else {
         throw _ApiRequestError(unsupported ? 501 : 503, message);
       }
@@ -819,7 +834,7 @@ class OpenAiServerService {
           onToken: _trackOutput(request),
           handle: handle,
         );
-        if (handle.isCancelled) return;
+        if (await _ended(request, handle.isCancelled)) return;
         if (await _reportModelError(request, text)) return;
         await _json(request, _chatResponse(request, modelId, _applyStop(text, stop), handle));
       }
@@ -921,6 +936,7 @@ class OpenAiServerService {
       if (body['stream'] == true) {
         await _streamSystemChatResponse(
             request, system, parsed, maxTokens, stop, handle,
+            temperature: _temperature(body),
             includeUsage: _wantsUsage(body));
       } else {
         await _hold(request, handle.cancel);
@@ -929,10 +945,11 @@ class OpenAiServerService {
           systemPrompt: parsed.systemPrompt,
           conversationHistory: parsed.history,
           maxTokens: maxTokens,
+          temperature: _temperature(body),
           onToken: _trackOutput(request),
           handle: handle,
         );
-        if (handle.isCancelled) return;
+        if (await _ended(request, handle.isCancelled)) return;
         if (text.startsWith('ERROR:')) {
           await _json(request, {'error': text.substring(6).trim()},
               status: HttpStatus.serviceUnavailable);
@@ -954,6 +971,7 @@ class OpenAiServerService {
     int? maxTokens,
     List<String> stop,
     GenerationHandle handle, {
+    required double? temperature,
     required bool includeUsage,
   }) async {
     final sse = await _openStream(request, onDisconnect: handle.cancel);
@@ -967,6 +985,7 @@ class OpenAiServerService {
         systemPrompt: parsed.systemPrompt,
         conversationHistory: parsed.history,
         maxTokens: maxTokens,
+        temperature: temperature,
         onToken: writer.token,
         handle: handle,
       );
@@ -1029,6 +1048,15 @@ class OpenAiServerService {
     return (raw as String?)?.trim();
   }
 
+  /// Whether a plain JSON request was [stopped]. The client gets an answer
+  /// unless it is the one that hung up.
+  Future<bool> _ended(HttpRequest request, bool stopped) async {
+    if (stopped && !(_held[request]?._disconnected ?? true)) {
+      await _interrupted(request);
+    }
+    return stopped;
+  }
+
   Future<void> _interrupted(HttpRequest request) {
     _tracked[request]?.cancel('Interrupted by the app');
     return _json(
@@ -1047,6 +1075,38 @@ class OpenAiServerService {
     }
     return const [];
   }
+
+  /// Null leaves it to the app's own setting.
+  double? _temperature(Map<String, dynamic> body) {
+    final raw = body['temperature'];
+    if (raw == null) return null;
+    if (raw is! num || !raw.isFinite || raw < 0 || raw > 2) {
+      throw const _ApiRequestError(
+          HttpStatus.badRequest, 'temperature must be between 0 and 2');
+    }
+    return raw.toDouble();
+  }
+
+  /// OpenAI `response_format` as a JSON schema, null for plain text.
+  JsonObject? _responseSchema(Map<String, dynamic> body) {
+    final format = body['response_format'];
+    if (format == null) return null;
+    if (format is Map) {
+      if (format['type'] == 'text') return null;
+      if (format['type'] == 'json_object') return {'type': 'object'};
+      final spec = format['json_schema'];
+      if (format['type'] == 'json_schema' &&
+          spec is Map &&
+          spec['schema'] is JsonObject) {
+        return spec['schema'];
+      }
+    }
+    throw const _ApiRequestError(
+        HttpStatus.badRequest, 'Invalid response_format');
+  }
+
+  static const _noResponseFormat = _ApiRequestError(HttpStatus.notImplemented,
+      'This model or engine cannot give structured answers (response_format)');
 
   bool _wantsUsage(Map<String, dynamic> body) {
     final options = body['stream_options'];
@@ -1101,6 +1161,7 @@ class OpenAiServerService {
 
       final maxTokens = _maxTokens(body);
       final stop = _stop(body);
+      final temperature = _temperature(body);
       final handle = GenerationHandle();
       _trackSubmitted(request,
           engine: _localEngine(inference),
@@ -1112,6 +1173,7 @@ class OpenAiServerService {
       if (body['stream'] == true) {
         await _streamCompletionResponse(
             request, inference, prompt, maxTokens, stop, handle,
+            temperature: temperature,
             includeUsage: _wantsUsage(body));
       } else {
         final stopsBefore = inference.stopCount;
@@ -1121,13 +1183,13 @@ class OpenAiServerService {
           systemPrompt: _defaultSystemPrompt(inference.loadedModelName.value),
           source: 'server',
           maxTokens: maxTokens,
+          temperature: temperature,
           stopSequences: stop,
           onToken: _trackOutput(request),
           handle: handle,
         );
-        if (handle.isCancelled) return; // the client is gone
-        if (inference.stopCount != stopsBefore) {
-          await _interrupted(request);
+        if (await _ended(request,
+            handle.isCancelled || inference.stopCount != stopsBefore)) {
           return;
         }
         if (await _reportModelError(request, text)) return;
@@ -1342,6 +1404,8 @@ class OpenAiServerService {
     int? maxTokens,
     List<String> stop,
     GenerationHandle handle, {
+    required double? temperature,
+    required JsonObject? schema,
     required bool includeUsage,
   }) async {
     final sse = await _openStream(request, onDisconnect: handle.cancel);
@@ -1360,6 +1424,8 @@ class OpenAiServerService {
         imagePath: parsed.imagePath,
         audioPath: parsed.audioPath,
         maxTokens: maxTokens,
+        temperature: temperature,
+        jsonSchema: schema,
         stopSequences: stop,
         onToken: writer.token,
         handle: handle,
@@ -1384,6 +1450,7 @@ class OpenAiServerService {
     int? maxTokens,
     List<String> stop,
     GenerationHandle handle, {
+    required double? temperature,
     required bool includeUsage,
   }) async {
     final sse = await _openStream(request, onDisconnect: handle.cancel);
@@ -1399,6 +1466,7 @@ class OpenAiServerService {
         systemPrompt: _defaultSystemPrompt(model),
         source: 'server',
         maxTokens: maxTokens,
+        temperature: temperature,
         stopSequences: stop,
         onToken: writer.token,
         handle: handle,

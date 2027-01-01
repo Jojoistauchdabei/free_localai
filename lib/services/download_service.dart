@@ -11,7 +11,12 @@ import 'hive_service.dart';
 import 'lan_model_share_service.dart';
 import 'storage/chunk_source.dart';
 import 'storage/multi_source_downloader.dart' 
-    show MultiSourceCancelled, MultiSourceDownloader, sha256File;
+    show
+        MultiSourceCancelled,
+        MultiSourceDownloader,
+        matchingSources,
+        resumablePartSuffix,
+        sha256File;
 import 'storage/model_integrity.dart';
 import 'update_service.dart';
 
@@ -59,12 +64,6 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   final _expectedSha = <String, String>{};
 
   HiveService get _hive => Get.find<HiveService>();
-
-  /// Verified SHA-256 of a downloaded file, if it was checked before.
-  String? verifiedHashFor(String filename) {
-    final entry = _verifiedHashes[filename];
-    return entry is Map ? entry['sha256'] as String? : null;
-  }
 
   /// Records a hash that was verified elsewhere (e.g. a LAN copy).
   Future<void> recordVerified(String filename, String sha256, int size) =>
@@ -337,8 +336,11 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
 
     // If another device in the LAN already has this model, pull from it in
     // parallel with the internet source instead of making the user choose.
+    // A paused transfer of this kind continues even without the peers.
     final peers = _lanPeersWith(filename);
-    if (peers.isNotEmpty) {
+    if (peers.isNotEmpty ||
+        await File('${await ownPath(filename)}$resumablePartSuffix.json')
+            .exists()) {
       try {
         return await _multiSourceDownload(
             url, filename, downloadProgress, peers,
@@ -390,7 +392,9 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
 
   /// Expected SHA-256 for [filename]. The published hash comes first: the
   /// file behind a URL can change, and an old hash would reject every new
-  /// download. Stored hashes are the fallback.
+  /// download. The fallback is the one published when this download was last
+  /// started. The hash of an earlier local copy says nothing about the file
+  /// behind [url], and a mismatch deletes the download.
   Future<String?> _expectedHashFor(String url, String filename,
       {String? authToken}) async {
     final fetched = await fetchHfSha256(url, authToken: authToken);
@@ -401,8 +405,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       return fetched;
     }
     final known = _persistedExpected()[filename];
-    if (known is String && known.isNotEmpty) return known;
-    return verifiedHashFor(filename);
+    return known is String && known.isNotEmpty ? known : null;
   }
 
   Map<String, dynamic> _persistedExpected() {
@@ -456,7 +459,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     final headers = authToken == null || authToken.isEmpty
         ? const <String, String>{}
         : {HttpHeaders.authorizationHeader: 'Bearer $authToken'};
-    final sources = <ChunkSource>[
+    final (:sources, :id) = await matchingSources([
       HttpRangeChunkSource(Uri.parse(url),
           size: total,
           id: 'internet',
@@ -471,7 +474,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
           // LAN copies are usually far faster than the internet link.
           speedGbps: 1.0,
         ),
-    ];
+    ], total);
+    if (progress.stopRequested) throw const MultiSourceCancelled();
     progress.startedAt = DateTime.now();
     progress.status.value = 'Pulling from ${sources.length} sources…';
     final sha = await MultiSourceDownloader().download(
@@ -479,6 +483,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       totalSize: total,
       target: File(savePath),
       expectedSha256: _expectedSha[filename],
+      resumeId: '$id:${_expectedSha[filename] ?? ''}',
       isCancelled: () => progress.stopRequested,
       onProgress: (p) {
         progress.downloadedBytes.value = p.bytesDone;
@@ -556,6 +561,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     final savePath = await ownPath(filename);
     if (downloadProgress.stopRequested) return _stopped(filename);
     downloadProgress.startedAt = DateTime.now();
+    // Bytes of an earlier attempt took no time in this one.
+    int? resumedBytes;
     try {
       final result = await platform_dl.downloadModel(
         url: url,
@@ -565,11 +572,16 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
           downloadProgress.status.value = '';
           downloadProgress.downloadedBytes.value = received;
           downloadProgress.totalBytes.value = total;
+          if (resumedBytes == null || received < resumedBytes!) {
+            resumedBytes = received;
+            downloadProgress.startedAt = DateTime.now();
+          }
           final elapsed = DateTime.now()
               .difference(downloadProgress.startedAt)
               .inMilliseconds;
           if (elapsed > 0) {
-            downloadProgress.bytesPerSecond.value = received / (elapsed / 1000);
+            downloadProgress.bytesPerSecond.value =
+                (received - resumedBytes!) / (elapsed / 1000);
           }
           if (total > 0) {
             downloadProgress.progress.value = received / total;
@@ -629,13 +641,29 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
 
   Future<void> deleteModel(String filename) async {
     if (kIsWeb) return;
+    if (filename.isEmpty ||
+        filename.contains(RegExp(r'[\\/]')) ||
+        filename == '..' ||
+        filename == '.') {
+      throw ArgumentError.value(filename, 'filename', 'Not a model file name');
+    }
     final nativeId = _nativeDownloadIds[filename];
     if (nativeId != null && Platform.isAndroid) {
       await platform_dl.cancelNativeDownload(
           downloadId: nativeId, filename: filename);
       _nativeDownloadIds.remove(filename);
     }
-    await platform_dl.deleteModel(await ownPath(filename));
+    final path = await ownPath(filename);
+    await platform_dl.deleteModel(path);
+    for (final suffix in [
+      '.sha256',
+      resumablePartSuffix,
+      '$resumablePartSuffix.json',
+    ]) {
+      final file = File('$path$suffix');
+      if (await file.exists()) await file.delete();
+    }
+    await _hive.setSetting('model_sha256', _verifiedHashes..remove(filename));
   }
 
   static String formatBytes(int bytes) {

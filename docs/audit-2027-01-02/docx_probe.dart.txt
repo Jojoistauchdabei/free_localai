@@ -1,0 +1,12 @@
+import 'dart:convert';
+import 'package:archive/archive.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:privatelm/services/document_extractor_service.dart';
+void main(){
+ test('DOCX text probe',()async{
+ final xml=utf8.encode('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hallo</w:t></w:r><w:r><w:t>Welt</w:t></w:r></w:p></w:body></w:document>');
+ final archive=Archive()..addFile(ArchiveFile('word/document.xml',xml.length,xml));
+ final bytes=ZipEncoder().encode(archive);
+ print(await DocumentExtractorService.extractTextFromBytes(bytes,'docx'));
+ });
+}

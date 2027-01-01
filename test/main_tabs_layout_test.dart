@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:google_fonts/google_fonts.dart';
 // ignore: implementation_imports
 import 'package:google_fonts/src/google_fonts_base.dart' as google_fonts;
 import 'package:privatelm/controllers/agent_controller.dart';
@@ -126,6 +127,12 @@ Future<void> _open(WidgetTester tester, Size size,
 
 /// Lets toasts and timers of the closed app run out.
 Future<void> _close(WidgetTester tester) async {
+  // The engine reports fonts loaded by the first test a moment later, which
+  // would leave a frame pending after its end.
+  await tester.runAsync(() async {
+    await GoogleFonts.pendingFonts();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+  });
   await tester.pumpWidget(const SizedBox());
   await tester.pump(const Duration(seconds: 30));
 }

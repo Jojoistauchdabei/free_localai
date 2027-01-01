@@ -51,15 +51,24 @@ void main() {
     expect(doc, contains('place-items:center'));
   });
 
-  test('keeps an existing CSP untouched', () {
-    const code = '<html><head>'
-        '<meta http-equiv="Content-Security-Policy" content="default-src none">'
-        '</head><body></body></html>';
-    final doc = buildSandboxDocument(
-      code: code,
-      language: 'html',
-      sandboxId: 'four',
-    );
-    expect('Content-Security-Policy'.allMatches(doc).length, 1);
+  test('the policy comes before everything the model wrote', () {
+    const own = '<meta http-equiv="Content-Security-Policy" '
+        'content="default-src *">';
+    for (final code in const [
+      '<script>leak()</script><html><head></head><body></body></html>',
+      '<!-- <head> --><script>leak()</script><html><head></head></html>',
+      '<!doctype html><html><script>leak()</script><head></head></html>',
+      '<html data-x="<head>"><script>leak()</script></html>',
+      '<html><head>$own</head><body><script>leak()</script></body></html>',
+      '<html><!-- content-security-policy --><script>leak()</script></html>',
+    ]) {
+      final doc = buildSandboxDocument(
+          code: code, language: 'html', sandboxId: 'four');
+      final policy = doc.indexOf('<meta http-equiv="Content-Security-Policy" '
+          'content="default-src \'none\'');
+      expect(policy, greaterThanOrEqualTo(0), reason: code);
+      expect(doc.substring(0, policy), '<!doctype html><html><head>');
+      expect(doc.indexOf(code), greaterThan(policy), reason: code);
+    }
   });
 }

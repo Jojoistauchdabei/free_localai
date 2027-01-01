@@ -80,6 +80,21 @@ void main() {
       expect(await service.rename(one, 'Two'), isNotNull);
     });
 
+    test('a cancelled save changes nothing', () async {
+      expect(await service.save('New', '<p>x</p>', isCancelled: () => true),
+          contains('cancelled'));
+      expect(temp.listSync(), isEmpty);
+      await service.save('Demo', '<p>first</p>');
+      var saved = false;
+      expect(
+          await service.save('Demo', '<p>second</p>',
+              isCancelled: () => true, onSaved: () => saved = true),
+          contains('cancelled'));
+      expect(saved, isFalse);
+      expect(await service.read('Demo'), contains('first'));
+      expect(Directory('${temp.path}/Demo').listSync(), hasLength(1));
+    });
+
     test('save refuses to overwrite when asked', () async {
       expect(await service.save('Demo', '<p>first</p>'), isNull);
       expect(await service.save('Demo', '<p>second</p>', overwrite: false),

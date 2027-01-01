@@ -57,7 +57,6 @@ class LanModelShareService extends GetxService {
   final peers = <LanModelPeer>[].obs;
   final isScanning = false.obs;
   final activeTransfers = <String, LanModelTransfer>{}.obs;
-  final transferredBytes = 0.obs;
 
   /// A suspended app still accepts connections but never answers.
   static const answerTimeout = Duration(seconds: 5);
@@ -283,65 +282,6 @@ class LanModelShareService extends GetxService {
     }
   }
 
-  Future<String?> download(LanModelPeer peer, String filename) async {
-    if (!_isShareable(filename)) return 'Invalid model filename';
-    if (activeTransfers.containsKey(filename))
-      return 'This model is already being copied';
-    final uri = Uri.http('${peer.host}:${peer.port}', '/models/$filename');
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 15);
-    final transfer = LanModelTransfer(filename);
-    activeTransfers[filename] = transfer;
-    String? path;
-    var completed = false;
-    try {
-      final request = await client.getUrl(uri);
-      final response = await request.close().timeout(answerTimeout);
-      if (response.statusCode != HttpStatus.ok) {
-        await response.drain<void>().timeout(answerTimeout);
-        return 'Remote device returned HTTP ${response.statusCode}';
-      }
-      transfer.totalBytes.value =
-          response.contentLength > 0 ? response.contentLength : 0;
-      transfer.status.value = 'Copying…';
-      path = await _downloads.ownPath(filename);
-      final output = File(path).openWrite();
-      try {
-        await for (final chunk
-            in response.timeout(const Duration(seconds: 30))) {
-          output.add(chunk);
-          transfer.transferredBytes.value += chunk.length;
-          transferredBytes.value += chunk.length;
-          final seconds =
-              DateTime.now().difference(transfer.startedAt).inMilliseconds /
-                  1000;
-          if (seconds > 0) {
-            transfer.bytesPerSecond.value =
-                transfer.transferredBytes.value / seconds;
-          }
-        }
-      } finally {
-        await output.close();
-      }
-      completed = true;
-    } catch (e) {
-      transfer.status.value = 'Copy failed';
-      return 'Could not copy model: $e';
-    } finally {
-      client.close(force: true);
-      activeTransfers.remove(filename);
-      if (!completed && path != null) {
-        try {
-          await File(path).delete();
-        } catch (_) {}
-      }
-    }
-    try {
-      Get.find<ModelController>().refreshDownloaded();
-    } catch (_) {}
-    return null;
-  }
-
   /// Copies [filename] from every peer that has it at once (chunked, with
   /// automatic failover to the remaining peers when one drops out).
   Future<String?> downloadMulti(
@@ -362,7 +302,7 @@ class LanModelShareService extends GetxService {
         if (total > 0) break;
       }
       if (total <= 0) return 'Could not determine the model size';
-      final sources = <ChunkSource>[
+      var sources = <ChunkSource>[
         for (final peer in peers)
           HttpRangeChunkSource(
             Uri.http('${peer.host}:${peer.port}', '/models/$filename'),
@@ -371,14 +311,15 @@ class LanModelShareService extends GetxService {
             maxConcurrency: 4,
           ),
       ];
+      if (sources.length > 1) {
+        sources = (await matchingSources(sources, total)).sources;
+      }
       transfer.totalBytes.value = total;
       transfer.status.value = 'Copying from ${sources.length} device(s)…';
-      final expected = _downloads.verifiedHashFor(filename);
       final sha = await MultiSourceDownloader().download(
         sources: sources,
         totalSize: total,
         target: File(path),
-        expectedSha256: expected,
         onProgress: (p) {
           transfer.transferredBytes.value = p.bytesDone;
           transfer.totalBytes.value = p.bytesTotal;

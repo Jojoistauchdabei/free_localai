@@ -67,24 +67,40 @@ class HttpRangeChunkSource implements ChunkSource {
       req.abort();
       throw TimeoutException('No answer from ${uri.host}', idleTimeout);
     });
-    // Accept 206 (partial) or 200 (server ignored Range → slice ourselves).
-    final body = BytesBuilder(copy: false);
-    await for (final chunk in resp.timeout(idleTimeout)) {
-      body.add(chunk);
-    }
-    final all = body.toBytes();
     if (resp.statusCode == HttpStatus.partialContent) {
-      if (all.length != length) {
-        throw StateError('range short read ${all.length}!=$length');
+      // "bytes 0-99/1234": another total is another version of the file.
+      final range = resp.headers.value(HttpHeaders.contentRangeHeader);
+      final total = int.tryParse(range?.split('/').last.trim() ?? '');
+      if (total != null && total != _size) {
+        await resp.listen(null).cancel();
+        throw StateError('$id holds $total bytes, expected $_size');
       }
-      return all;
+      final body = BytesBuilder(copy: false);
+      await for (final chunk in resp.timeout(idleTimeout)) {
+        body.add(chunk);
+      }
+      if (body.length != length) {
+        throw StateError('range short read ${body.length}!=$length');
+      }
+      return body.takeBytes();
     }
     if (resp.statusCode == HttpStatus.ok) {
-      // Server ignored Range; slice.
-      if (all.length < offset + length) {
-        throw StateError('full body too short ${all.length}');
+      // The server ignored Range and sends the whole file; keep our part only.
+      if (resp.contentLength >= 0 && resp.contentLength != _size) {
+        await resp.listen(null).cancel();
+        throw StateError('$id holds ${resp.contentLength} bytes, '
+            'expected $_size');
       }
-      return Uint8List.fromList(all.sublist(offset, offset + length));
+      final body = BytesBuilder();
+      var at = 0;
+      await for (final chunk in resp.timeout(idleTimeout)) {
+        final from = (offset - at).clamp(0, chunk.length);
+        final to = (offset + length - at).clamp(0, chunk.length);
+        body.add(chunk.sublist(from, to));
+        at += chunk.length;
+        if (body.length == length) return body.takeBytes();
+      }
+      throw StateError('full body too short $at');
     }
     throw StateError('HTTP ${resp.statusCode} for $uri');
   }

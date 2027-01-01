@@ -1662,11 +1662,18 @@ class _ModelViewState extends State<ModelView> {
       BuildContext context, String filename) async {
     // A model found on another drive is never deleted, only hidden.
     final found = controller.foundModel(filename);
+    final companions = [
+      for (final MapEntry(key: name, value: bytes)
+          in (await controller.unsharedCompanions(filename)).entries)
+        if (bytes > 0) '$name (${DownloadService.formatBytes(bytes)})',
+    ];
+    if (!context.mounted) return;
     final confirmed = await confirmSheet(
       context,
       title: found == null ? 'Delete model?' : 'Hide model?',
       message: found == null
           ? '$filename will be permanently removed from this device.'
+              '${companions.isEmpty ? '' : ' So will the files only it uses: ${companions.join(', ')}.'}'
           : '$filename will only be removed from this list. '
               'The file on ${found.location} stays where it is.',
       confirmLabel: found == null ? 'Delete' : 'Hide',
@@ -1769,7 +1776,10 @@ class _ModelViewState extends State<ModelView> {
 
       // Secondary actions live in the ⋯ sheet.
       final secondary = <(IconData, String, bool, VoidCallback)>[
-        if (!isCurrentlyDownloading && isDownloaded && found == null)
+        if (!isCurrentlyDownloading &&
+            isDownloaded &&
+            found == null &&
+            controller.canSaveToDownloads)
           (
             Icons.save_alt_rounded,
             model.hasVisionProjector

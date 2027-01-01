@@ -228,6 +228,12 @@ Example: {"thought":"The browser is needed.","action":"open","target":"Firefox"}
   Future<String> _perform(ComputerAction action, ScreenRegion view) async {
     double x(String key) => view.x(action.coordinate(key));
     double y(String key) => view.y(action.coordinate(key));
+    // A stopped step can outlive its task; [_stop] then belongs to the next.
+    final stop = _stop;
+    void checkStopped() {
+      if (stop.isCompleted) throw const _Stopped();
+    }
+
     Future<void> point() => _desktop.move(x('x'), y('y'));
 
     switch (action.name) {
@@ -235,20 +241,21 @@ Example: {"thought":"The browser is needed.","action":"open","target":"Firefox"}
         await point();
       case 'click':
         await point();
-        _checkStopped();
+        checkStopped();
         await _desktop.click();
       case 'double_click':
         await point();
-        _checkStopped();
+        checkStopped();
         await _desktop.click(count: 2);
       case 'right_click':
         await point();
-        _checkStopped();
+        checkStopped();
         await _desktop.click(button: 'right');
       case 'drag':
         await _desktop.drag(x('x'), y('y'), x('x2'), y('y2'));
       case 'scroll':
         if (action.has('x') && action.has('y')) await point();
+        checkStopped();
         final direction = action.string('direction');
         final amount = action.integer('amount', 5).clamp(1, 15);
         await _desktop.scroll(
@@ -257,11 +264,11 @@ Example: {"thought":"The browser is needed.","action":"open","target":"Firefox"}
       case 'type':
         if (action.has('x') && action.has('y')) {
           await point();
-          _checkStopped();
+          checkStopped();
           await _desktop.click();
           await Future<void>.delayed(const Duration(milliseconds: 200));
         }
-        _checkStopped();
+        checkStopped();
         await _desktop.type(action.string('text'));
       case 'key':
         await _desktop.key(action.string('keys'));

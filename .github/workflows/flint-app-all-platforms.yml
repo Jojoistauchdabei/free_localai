@@ -268,6 +268,8 @@ jobs:
           # MSBuild compiles one file at a time per project by default, so
           # llama.cpp left most cores idle. cl.exe reads extra flags from CL.
           CL: /MP
+      - name: Check that no DLL is missing
+        run: python tool/check_windows_bundle.py build/windows/x64/runner/Release
       - name: zip bundle
         shell: pwsh
         run: |

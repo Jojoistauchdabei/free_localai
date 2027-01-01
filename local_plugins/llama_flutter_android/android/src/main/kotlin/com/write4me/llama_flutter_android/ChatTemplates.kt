@@ -158,23 +158,23 @@ class AlpacaTemplate : ChatTemplate {
         val systemMessage = messages.firstOrNull { it.role == "system" }?.content
             ?: "Below is an instruction that describes a task. Write a response that appropriately completes the request."
         
-        builder.append("$systemMessage\\n\\n")
+        builder.append("$systemMessage\n\n")
         
         for (message in messages) {
             when (message.role) {
                 "user" -> {
-                    builder.append("### Instruction:\\n")
-                    builder.append("${message.content}\\n\\n")
+                    builder.append("### Instruction:\n")
+                    builder.append("${message.content}\n\n")
                 }
                 "assistant" -> {
-                    builder.append("### Response:\\n")
-                    builder.append("${message.content}\\n\\n")
+                    builder.append("### Response:\n")
+                    builder.append("${message.content}\n\n")
                 }
             }
         }
         
         // Add final response prompt
-        builder.append("### Response:\\n")
+        builder.append("### Response:\n")
         
         return builder.toString()
     }
@@ -196,15 +196,15 @@ class VicunaTemplate : ChatTemplate {
         val systemMessage = messages.firstOrNull { it.role == "system" }?.content
             ?: "A chat between a curious user and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the user's questions."
         
-        builder.append("$systemMessage\\n\\n")
+        builder.append("$systemMessage\n\n")
         
         for (message in messages) {
             when (message.role) {
                 "user" -> {
-                    builder.append("USER: ${message.content}\\n")
+                    builder.append("USER: ${message.content}\n")
                 }
                 "assistant" -> {
-                    builder.append("ASSISTANT: ${message.content}\\n")
+                    builder.append("ASSISTANT: ${message.content}\n")
                 }
             }
         }
@@ -228,18 +228,18 @@ class PhiTemplate : ChatTemplate {
         for (message in messages) {
             when (message.role) {
                 "system" -> {
-                    builder.append("<|system|>\\n${message.content}<|end|>\\n")
+                    builder.append("<|system|>\n${message.content}<|end|>\n")
                 }
                 "user" -> {
-                    builder.append("<|user|>\\n${message.content}<|end|>\\n")
+                    builder.append("<|user|>\n${message.content}<|end|>\n")
                 }
                 "assistant" -> {
-                    builder.append("<|assistant|>\\n${message.content}<|end|>\\n")
+                    builder.append("<|assistant|>\n${message.content}<|end|>\n")
                 }
             }
         }
         
-        builder.append("<|assistant|>\\n")
+        builder.append("<|assistant|>\n")
         
         return builder.toString()
     }

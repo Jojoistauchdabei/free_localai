@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,7 +11,9 @@ import 'package:privatelm/services/app_log_service.dart';
 import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/hive_service.dart';
 import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/services/image_generation_notification_service.dart';
 import 'package:privatelm/services/local_image_service.dart';
+import 'package:privatelm/services/mesh_service.dart';
 
 class _Store extends HiveService {
   final sessions = <String, Map<String, dynamic>>{};
@@ -81,6 +84,58 @@ class _Inference extends InferenceService {
       if (!call.done.isCompleted) call.done.complete('cut');
     });
     return call.done.future;
+  }
+}
+
+class _Images extends LocalImageService {
+  final prompts = <String>[];
+  @override
+  Future<Uint8List?> generateImage({
+    required String prompt,
+    int? size,
+    void Function(int step, int totalSteps)? onProgress,
+  }) async {
+    prompts.add(prompt);
+    return Uint8List.fromList([prompts.length]);
+  }
+}
+
+class _Notifications implements ImageGenerationNotificationService {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => Future<void>.value();
+}
+
+/// Another device that hosts a model.
+class _Mesh extends MeshClusterService {
+  List<Map<String, String>>? history;
+  GenerationHandle? handle;
+  List<String> tokens = [];
+
+  @override
+  // ignore: must_call_super
+  void onInit() {}
+  @override
+  bool shouldAnswerLocally(String modelName) => false;
+
+  @override
+  Future<String> generateRemoteTo({
+    required String nodeId,
+    required bool systemMode,
+    String? modelName,
+    required String prompt,
+    String? systemPrompt,
+    List<Map<String, String>>? conversationHistory,
+    int? maxTokens,
+    void Function(String token)? onToken,
+    GenerationHandle? handle,
+  }) async {
+    history = conversationHistory;
+    this.handle = handle;
+    for (final token in tokens) {
+      if (handle!.isCancelled) throw StateError('Chat stopped');
+      onToken!(token);
+    }
+    return tokens.join();
   }
 }
 
@@ -159,6 +214,97 @@ void main() {
     expect(stored(b), ['user: zwei', 'assistant: halb']);
     expect(chat.generatingSessions, {a});
     expect(chat.isLoading.value, isFalse);
+  });
+
+  test('an answer moves its chat to the top of the list', () async {
+    final a = await ask('eins');
+    final b = await ask('zwei');
+    expect(chat.sessions.map((s) => s.id), [b, a]);
+    await Future<void>.delayed(const Duration(milliseconds: 2));
+    inference.call('eins').done.complete('antwort');
+    await pumpEventQueue();
+    expect(chat.sessions.map((s) => s.id), [a, b]);
+  });
+
+  test('a model on another device gets the question once', () async {
+    final mesh = Get.put<MeshClusterService>(_Mesh()) as _Mesh;
+    final settings = Get.find<SettingsController>();
+    settings.inferenceMode.value = 'mesh';
+    settings.meshModelIsSystem.value = true;
+    mesh.tokens = ['ok'];
+    final a = await ask('eins');
+    expect(mesh.history, isEmpty);
+    chat.textController.text = 'zwei';
+    await chat.sendMessage();
+    expect(mesh.history!.map((m) => m['content']), ['eins', 'ok']);
+    expect(stored(a).last, 'assistant: ok');
+  });
+
+  test('stop sequences also end the answer of another device', () async {
+    final mesh = Get.put<MeshClusterService>(_Mesh()) as _Mesh;
+    final settings = Get.find<SettingsController>();
+    settings.inferenceMode.value = 'mesh';
+    settings.stopSequences.value = ['END'];
+    mesh.tokens = ['eins ', 'E', 'ND', ' mehr'];
+    final a = await ask('x');
+    expect(stored(a).last, 'assistant: eins ');
+    expect(mesh.handle!.isCancelled, isTrue);
+    mesh.tokens = ['zwei', ' E'];
+    final b = await ask('y');
+    expect(stored(b).last, 'assistant: zwei E');
+  });
+
+  group('image series', () {
+    late _Images images;
+    setUp(() {
+      Get.delete<LocalImageService>(force: true);
+      images = Get.put<LocalImageService>(_Images()) as _Images;
+      images.isModelLoaded.value = true;
+      Get.put<ImageGenerationNotificationService>(_Notifications());
+    });
+    Future<void> reach(int count) async {
+      for (var i = 0; i < 200 && images.prompts.length < count; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      await pumpEventQueue();
+      expect(images.prompts, hasLength(count));
+    }
+
+    test('ends in the pause when another chat starts its own', () async {
+      chat.createNewChat();
+      final a = chat.currentSessionId.value;
+      chat.batchPrompts.addAll(['a1', 'a2']);
+      final first = chat.generateBatch();
+      await reach(1);
+      chat.createNewChat();
+      final b = chat.currentSessionId.value;
+      chat.batchPrompts.addAll(['b1', 'b2']);
+      await Future.wait([first, chat.generateBatch()]);
+      expect(images.prompts, ['a1', 'b1', 'b2']);
+      List<String> asked(String id) =>
+          stored(id).where((m) => m.startsWith('user')).toList();
+      expect(asked(a), ['user: a1']);
+      expect(asked(b), ['user: b1', 'user: b2']);
+      expect(chat.lastBatchImagesBase64, hasLength(2));
+    });
+
+    test('leaves the composer alone and can be stopped in the pause', () async {
+      chat.createNewChat();
+      chat.batchPrompts.addAll(['a1', 'a2']);
+      final run = chat.generateBatch();
+      await reach(1);
+      chat.textController.text = 'Entwurf';
+      await reach(2).timeout(const Duration(seconds: 5));
+      expect(chat.textController.text, 'Entwurf');
+      await run;
+
+      chat.batchPrompts.addAll(['b1', 'b2']);
+      final stopped = chat.generateBatch();
+      await reach(3);
+      chat.stopGenerating();
+      await stopped;
+      expect(images.prompts, ['a1', 'a2', 'b1']);
+    });
   });
 
   test('deleting a chat stops it for good', () async {

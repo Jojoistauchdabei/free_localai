@@ -11,6 +11,7 @@ import 'package:privatelm/services/app_log_service.dart';
 import 'package:privatelm/services/device_info_service.dart';
 import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/hive_service.dart';
+import 'package:privatelm/services/inference_android.dart';
 import 'package:privatelm/services/inference_linux_engine.dart';
 import 'package:privatelm/services/inference_service.dart';
 import 'package:privatelm/services/openai_tools.dart';
@@ -23,8 +24,9 @@ const _stub = r'''
 #include <time.h>
 static double now(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec/1e9;}
 static double t0;static int state,loaded,done,tokens;
-static char req[65536],mm[4096],rec[256];static int nb,tb,full;
+static char req[65536],mm[4096],rec[256];static int nb,tb,full,stall,wait,msgs;
 const char*stub_request(void){return req;} int stub_batch(void){return nb;} int stub_threads_batch(void){return tb;}
+int stub_messages(void){return msgs;}
 int plm_version(void){return 1;} const char*plm_last_error(void){return "busy";} void plm_set_quiet(int q){}
 void plm_set_parallel(int n){} int plm_parallel(void){return loaded?4:0;} int plm_kv_type_from_name(const char*n){return 1;}
 void plm_set_mmproj(const char*p){strncpy(mm,p,4095);} int plm_vision_loaded(void){return loaded&&mm[0];}
@@ -35,9 +37,10 @@ int plm_load_state(void){if(state==1&&now()-t0>0.4){state=2;loaded=1;}return sta
 float plm_load_progress(void){double p=(now()-t0)/0.4;return p>1?1:p;}
 const char*plm_load_error(void){return "";} int plm_is_loaded(void){return loaded;} void plm_stop(void){}
 int plm_gen_json_start(const char*r,double a,double b,int c,double d,double e,int f,int mt,int s){strncpy(req,r,65535);done=0;full=0;tokens=mt;return 1;}
-int plm_gen_start(void*r,void*c,int n,double t,double tp,int tk,double mp,double rp,int rl,int mt){done=0;tokens=mt;full=strcmp(((char**)c)[n-1],"overflow")==0;return 1;}
-int plm_gen_state(int i){return done?(full?3:2):1;} int plm_gen_waiting(int i){return 0;} int plm_gen_progress(int i){return 1;}
-int plm_gen_take(int i,char*o,int c){if(done)return -1;done=1;strcpy(o,"hello");return 5;}
+int plm_gen_start(void*r,void*c,int n,double t,double tp,int tk,double mp,double rp,int rl,int mt){done=0;tokens=mt;full=strcmp(((char**)c)[n-1],"overflow")==0;
+ stall=strcmp(((char**)c)[n-1],"stall")==0;wait=strcmp(((char**)c)[n-1],"wait")==0;msgs=n;return 1;}
+int plm_gen_state(int i){return done?(full?3:2):1;} int plm_gen_waiting(int i){return wait;} int plm_gen_progress(int i){return 1;}
+int plm_gen_take(int i,char*o,int c){if(wait||(done&&stall))return 0;if(done)return -1;done=1;strcpy(o,"hello");return 5;}
 int plm_gen_error(int i,char*o,int c){strcpy(o,"Decode failed: context full");return strlen(o);} void plm_gen_release(int i){}
 int plm_gen_tokens(int i){return tokens;} int plm_gen_prompt_tokens(int i){return 7;}
 int plm_gen_tool_calls(int i,char*o,int c){const char*s="[{\"broken\":1}]";int n=strlen(s);if(o&&c>n)strcpy(o,s);return n;}
@@ -191,6 +194,47 @@ void main() {
       expect(handle.truncated, isTrue);
     });
 
+    test('an engine that gets stuck is not reported as a full answer',
+        () async {
+      final (stall, queue) = (
+        InferenceEngine.tokenStallTimeout,
+        InferenceEngine.queueStallTimeout
+      );
+      addTearDown(() {
+        InferenceEngine.tokenStallTimeout = stall;
+        InferenceEngine.queueStallTimeout = queue;
+      });
+      InferenceEngine.tokenStallTimeout = const Duration(milliseconds: 500);
+      InferenceEngine.queueStallTimeout = const Duration(milliseconds: 500);
+      await inference.loadModel('/x/a.gguf');
+      final handle = GenerationHandle();
+      final cut = await inference
+          .generate(prompt: 'stall', handle: handle)
+          .timeout(const Duration(seconds: 5));
+      expect(cut, startsWith('hello\n\n⚠️'));
+      expect(handle.truncated, isTrue);
+      final queued = await inference
+          .generate(prompt: 'wait')
+          .timeout(const Duration(seconds: 5));
+      expect(queued, startsWith('ERROR: The model is stuck'));
+    });
+
+    test('API clients get their whole history, the chat its last 16', () async {
+      await inference.loadModel('/x/a.gguf');
+      final history = [
+        for (var i = 0; i < 20; i++)
+          {'role': i.isEven ? 'user' : 'assistant', 'content': '$i'},
+      ];
+      Future<int> sent(String source) async {
+        await inference.generate(
+            prompt: 'x', conversationHistory: history, source: source);
+        return stubInt('stub_messages') - 2; // system prompt and question
+      }
+
+      expect(await sent('server'), 20);
+      expect(await sent('chat'), 16);
+    });
+
     test('images and schemas go to the bridge', () async {
       await inference.loadModel('/x/a.gguf');
       expect(inference.isVisionLoaded.value, isFalse);
@@ -219,6 +263,25 @@ void main() {
       expect(result, contains('LocalMaxxer'));
       expect(inference.isModelLoaded.value, isFalse);
     });
+  });
+
+  test('a LiteRT conversation only goes on with the history it knows', () {
+    Map<String, String> turn(String role, String text) =>
+        {'role': role, 'content': text};
+    final a = turn('user', 'a'), b = turn('user', 'b');
+    final reply = turn('assistant', 'r'), other = turn('assistant', 'o');
+    bool goesOn(List<Map<String, String>> turns,
+            List<Map<String, String>> history) =>
+        InferenceEngine.continuesConversation(turns, history);
+    expect(goesOn([a], [a, reply]), isTrue);
+    expect(goesOn([a, reply, b], [a, reply, b, other]), isTrue);
+    // The last or the first answer is generated anew.
+    expect(goesOn([a, reply, b], [a, reply]), isFalse);
+    expect(goesOn([a], []), isFalse);
+    // An earlier message changed.
+    expect(goesOn([a, reply, b], [a, other, b, reply]), isFalse);
+    expect(goesOn([a, reply, b], [b, reply, b, reply]), isFalse);
+    expect(goesOn([a], [a, b]), isFalse);
   });
 
   test('the optimizer leaves the chosen context alone', () async {

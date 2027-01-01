@@ -485,6 +485,78 @@ void main() {
           reason: 'non-strings dropped, at most 4 like OpenAI');
     });
 
+    test('temperature and response format reach the model', () async {
+      const schema = {
+        'type': 'object',
+        'properties': {
+          'a': {'type': 'string'}
+        }
+      };
+      Future<int> ask(String path, Map<String, dynamic> extra) async =>
+          (await send('POST', path,
+                  headers: json,
+                  body: jsonEncode({
+                    if (path.contains('chat'))
+                      'messages': [
+                        {'role': 'user', 'content': 'hi'}
+                      ]
+                    else
+                      'prompt': 'hi',
+                    ...extra,
+                  })))
+              .statusCode;
+      const chat = '/v1/chat/completions';
+      for (final stream in [false, true]) {
+        for (final path in [chat, '/v1/completions']) {
+          expect(await ask(path, {'temperature': 0, 'stream': stream}), 200);
+          expect(fake.lastTemperature, 0);
+          expect(await ask(path, {'stream': stream}), 200);
+          expect(fake.lastTemperature, isNull, reason: 'the app decides');
+        }
+        expect(
+            await ask(chat, {
+              'stream': stream,
+              'response_format': {
+                'type': 'json_schema',
+                'json_schema': {'name': 'x', 'schema': schema}
+              }
+            }),
+            200);
+        expect(fake.lastSchema, schema);
+        expect(
+            await ask(chat, {
+              'stream': stream,
+              'response_format': {'type': 'json_object'}
+            }),
+            200);
+        expect(fake.lastSchema, {'type': 'object'});
+      }
+      expect(
+          await ask(chat, {
+            'response_format': {'type': 'text'}
+          }),
+          200);
+      expect(fake.lastSchema, isNull);
+      for (final bad in [
+        {'temperature': 'hot'},
+        {'temperature': 3},
+        {
+          'response_format': {'type': 'xml'}
+        },
+        {
+          'response_format': {'type': 'json_schema'}
+        },
+      ]) {
+        expect(await ask(chat, bad), 400);
+      }
+      fake.supportsJsonSchema = false;
+      expect(
+          await ask(chat, {
+            'response_format': {'type': 'json_object'}
+          }),
+          HttpStatus.notImplemented);
+    });
+
     test('waits in line while the app is generating', () async {
       fake.isGenerating.value = true;
       final res = await send('POST', '/v1/chat/completions',
@@ -856,6 +928,10 @@ class FakeInference extends GetxService implements InferenceService {
   final loadedModelRuntime = 'litert'.obs;
 
   int? lastMaxTokens;
+  double? lastTemperature;
+  Map<String, dynamic>? lastSchema;
+  @override
+  bool supportsJsonSchema = true;
   String? lastSystemPrompt;
   String? resultOverride;
   Object? throwError;
@@ -887,6 +963,8 @@ class FakeInference extends GetxService implements InferenceService {
     handle?.onCancel(stopGeneration);
     handle?.onWaiting?.call(false);
     lastMaxTokens = maxTokens;
+    lastTemperature = temperature;
+    lastSchema = jsonSchema;
     lastSystemPrompt = systemPrompt;
     lastStop = stopSequences;
     isGenerating.value = true;

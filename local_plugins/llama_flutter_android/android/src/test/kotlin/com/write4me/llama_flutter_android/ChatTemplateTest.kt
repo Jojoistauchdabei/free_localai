@@ -171,7 +171,7 @@ class ChatTemplateTest {
 
     @Test
     fun testGemmaFormat() {
-        val template = GemmaTemplate()
+        val template = Gemma2Template()
         val messages = listOf(
             TemplateChatMessage("system", "You are a helpful assistant."),
             TemplateChatMessage("user", "Hello!"),
@@ -282,6 +282,26 @@ class ChatTemplateTest {
     }
 
     @Test
+    fun testLineBreaksAreRealNewlines() {
+        val messages = listOf(
+            TemplateChatMessage("system", "Be brief."),
+            TemplateChatMessage("user", "Hello!")
+        )
+        assertEquals(
+            "Be brief.\n\n### Instruction:\nHello!\n\n### Response:\n",
+            AlpacaTemplate().format(messages)
+        )
+        assertEquals(
+            "Be brief.\n\nUSER: Hello!\nASSISTANT:",
+            VicunaTemplate().format(messages)
+        )
+        assertEquals(
+            "<|system|>\nBe brief.<|end|>\n<|user|>\nHello!<|end|>\n<|assistant|>\n",
+            PhiTemplate().format(messages)
+        )
+    }
+
+    @Test
     fun testTemplateManagerDetection() {
         // Test Qwen detection
         assertEquals("chatml", ChatTemplateManager.detectTemplate("Qwen2-7B-Instruct.gguf").name)
@@ -306,7 +326,7 @@ class ChatTemplateTest {
         assertEquals("deepseek-r1", ChatTemplateManager.detectTemplate("DeepSeek-R1-Distill-Qwen-7B.gguf").name)
         
         // Test Gemma detection
-        assertEquals("gemma", ChatTemplateManager.detectTemplate("gemma-2-9b-it-Q4_K_M.gguf").name)
+        assertEquals("gemma2", ChatTemplateManager.detectTemplate("gemma-2-9b-it-Q4_K_M.gguf").name)
         
         // Test Phi detection
         assertEquals("phi", ChatTemplateManager.detectTemplate("Phi-3-mini-4k-instruct.gguf").name)

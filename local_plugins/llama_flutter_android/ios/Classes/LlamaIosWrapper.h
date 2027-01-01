@@ -18,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
        progressCallback:(LlamaProgressCallback)progressCallback;
 
 /// Start text generation. Calls tokenCallback for each token synchronously (runs on caller thread).
+/// The prompt is the whole conversation; the part shared with the previous one is reused.
+/// Throws NSException when the prompt or a later token can't be decoded.
 - (void)generateWithPrompt:(NSString*)prompt
                  maxTokens:(int)maxTokens
                temperature:(double)temperature
@@ -38,6 +40,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Signal the current generation to stop.
 - (void)stop;
+
+/// Allow generating again after a stop. Call this before -generateWithPrompt:,
+/// which no longer does it itself, so a stop in between is not lost.
+- (void)resetStop;
 
 /// Free model and context resources.
 - (void)freeModel;

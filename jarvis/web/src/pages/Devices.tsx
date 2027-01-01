@@ -18,8 +18,8 @@ export default function Devices() {
 
   const wake = async (name: string) => {
     try {
-      await api.post(`/api/workers/${name}/wake`);
-      setMsg(`Wake-on-LAN an ${name} gesendet`);
+      const r = await api.post(`/api/workers/${name}/wake`);
+      setMsg(r.ok ? `Wake-on-LAN an ${name} gesendet` : `Fehler: Wake-on-LAN an ${name} nicht gesendet (MAC-Adresse prüfen)`);
     } catch (e) {
       setMsg(String(e));
     }

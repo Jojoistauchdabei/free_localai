@@ -207,6 +207,15 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([r["title"] for r in data], ["C++ API"])
         self.assertNotIn("Vegetables", self.core.memory_context("something completely unrelated"))
 
+    def test_update_of_a_deleted_memory_is_an_error(self):
+        # The web client clears the draft on success.
+        self.login()
+        draft = {"title": "a", "content": "new"}
+        self.assertEqual(self.client.put("/api/memory/99", json=draft).status_code, 404)
+        mid = self.client.post("/api/memory", json={"title": "a", "content": "old"}).json()["id"]
+        self.assertEqual(self.client.put(f"/api/memory/{mid}", json=draft).status_code, 200)
+        self.assertEqual(self.client.get("/api/memory").json()[0]["content"], "new")
+
     def test_moonraker_filename(self):
         self.login()
         with patch.object(self.core, "MOONRAKER_URL", "http://printer.invalid"), \
@@ -247,6 +256,100 @@ class ApiTests(unittest.TestCase):
         sid = packets[0]["session_id"]
         self.assertEqual(self.client.get(f"/api/sessions/{sid}").json()[-1]["content"], "hello")
         self.assertEqual(self.client.get("/api/usage").json()["today"]["tokens"], 5)
+
+
+class BackupTests(unittest.TestCase):
+    """Runs the real script. A fake ssh maps both NAS to local directories."""
+
+    SSH = """#!/usr/bin/env bash
+while [[ $1 == -o ]]; do shift 2; done
+host=$1; shift
+[[ $host == "$FAKE_DOWN" ]] && exit 255
+mkdir -p "$FAKE_NAS/$host"
+exec bash -c "${*//"'/"/"'$FAKE_NAS/$host/"}"
+"""
+    HOSTS = ("admin@192.168.1.60", "jonas@192.168.1.9")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.nas = self.home / "nas"
+        root, data = self.home / "root", self.home / "custom data"
+        for path in ("core/venv", "web/dist", "scripts"):
+            (root / path).mkdir(parents=True)
+        (root / "core/app.py").write_text("app")
+        (root / "core/venv/large").write_text("skip")
+        (data / "uploads").mkdir(parents=True)
+        (data / "uploads/note.txt").write_text("note")
+        self.workspace = self.home / "ws"
+        self.workspace.mkdir()
+        (self.workspace / "skill.md").write_text("skill")
+        self.db = sqlite3.connect(data / "own.db")
+        self.addCleanup(self.db.close)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE t(x)")
+        self.db.execute("INSERT INTO t VALUES('kept')")
+        self.db.commit()
+        (self.home / "bin").mkdir()
+        ssh = self.home / "bin/ssh"
+        ssh.write_text(self.SSH)
+        ssh.chmod(0o755)
+        self.env = {
+            "PATH": f"{self.home / 'bin'}:{os.environ['PATH']}", "FAKE_NAS": str(self.nas), "FAKE_DOWN": "",
+            "JARVIS_ROOT": str(root), "JARVIS_DATA": str(data), "JARVIS_DB": str(data / "own.db"),
+            "JARVIS_WORKSPACE": str(self.workspace)}
+
+    def backup(self, **env):
+        return subprocess.run(["bash", str(JARVIS / "scripts/backup.sh")], env={**self.env, **env},
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+
+    def snapshots(self, host):
+        return sorted((self.nas / host).rglob("jarvis-*"))
+
+    def test_both_targets_can_be_restored(self):
+        old = self.nas / self.HOSTS[0] / "share/CACHEDEV1_DATA/Backup_JARVIS/snapshots/jarvis-old.tar.gz"
+        old.parent.mkdir(parents=True)
+        old.write_text("old")
+        os.utime(old, (0, 0))
+        run = self.backup()
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertFalse(old.exists())
+        for i, host in enumerate(self.HOSTS):
+            snap, = self.snapshots(host)
+            out = self.home / f"restore{i}"
+            out.mkdir()
+            subprocess.run(["tar", "xzf", str(snap), "-C", str(out)], check=True)
+            self.assertEqual((out / "data/uploads/note.txt").read_text(), "note")
+            self.assertEqual((out / "workspace/skill.md").read_text(), "skill")
+            self.assertTrue((out / "core/app.py").exists())
+            self.assertFalse((out / "core/venv").exists())
+            self.assertEqual([p.name for p in (out / "data").glob("own.db*")], ["own.db"])
+            with sqlite3.connect(out / "data/own.db") as conn:
+                self.assertEqual(conn.execute("SELECT x FROM t").fetchall(), [("kept",)])
+            conn.close()
+
+    def test_one_dead_target_does_not_stop_the_other(self):
+        for dead, alive in (self.HOSTS, self.HOSTS[::-1]):
+            run = self.backup(FAKE_DOWN=dead)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(dead, run.stdout.splitlines()[-1])
+            self.assertTrue(self.snapshots(alive), run.stdout)
+
+    def test_missing_sources_are_reported(self):
+        old = self.nas / self.HOSTS[0] / "share/CACHEDEV1_DATA/Backup_JARVIS/snapshots/jarvis-old.tar.gz"
+        old.parent.mkdir(parents=True)
+        old.write_text("old")
+        os.utime(old, (0, 0))
+        run = self.backup(JARVIS_WORKSPACE=str(self.home / "gone"))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("gone", run.stdout)
+        # What could be read is kept, but it does not replace older snapshots.
+        self.assertEqual(len(self.snapshots(self.HOSTS[0])), 2)
+        self.assertEqual(len(self.snapshots(self.HOSTS[1])), 1)
+        run = self.backup(JARVIS_DB=str(self.home / "gone.db"))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(len(self.snapshots(self.HOSTS[1])), 1)
 
 
 class IntegrationTests(unittest.TestCase):

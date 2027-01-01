@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:get/get.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import '../core/constants.dart';
@@ -134,9 +132,10 @@ class HiveService extends GetxService {
   }
 
   Future<void> deleteSession(String id, {int? atMs}) async {
-    chatRevision.value++;
-    unawaited(_rememberDeleted(_deletedChatsKey, id,
-        atMs ?? DateTime.now().millisecondsSinceEpoch));
+    // Written before the chat goes: without the mark, a synced device would
+    // bring the chat back.
+    await _rememberDeleted(
+        _deletedChatsKey, id, atMs ?? DateTime.now().millisecondsSinceEpoch);
     await _sessionsBox.delete(id);
     // Delete all messages for this session
     final keysToDelete = <dynamic>[];
@@ -147,6 +146,7 @@ class HiveService extends GetxService {
       }
     }
     await _messagesBox.deleteAll(keysToDelete);
+    chatRevision.value++;
   }
 
   // ─── Chat Messages ─────────────────────────────
@@ -169,14 +169,14 @@ class HiveService extends GetxService {
   }
 
   Future<void> deleteMessage(String id, {String? chatId, int? atMs}) async {
-    chatRevision.value++;
     final stored = _messagesBox.get(id);
     final chat = chatId ?? (stored is Map ? stored['chatId'] : null);
     if (chat != null) {
-      unawaited(_rememberDeleted(_deletedMessagesKey, id,
-          [chat, atMs ?? DateTime.now().millisecondsSinceEpoch]));
+      await _rememberDeleted(_deletedMessagesKey, id,
+          [chat, atMs ?? DateTime.now().millisecondsSinceEpoch]);
     }
     await _messagesBox.delete(id);
+    chatRevision.value++;
   }
 
   // ─── Tasks ─────────────────────────────────────

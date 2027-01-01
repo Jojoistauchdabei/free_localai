@@ -1,0 +1,56 @@
+import 'dart:io';
+import 'dart:convert';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:privatelm/controllers/agent_controller.dart';
+import 'package:privatelm/services/localmaxxer_engine.dart';
+import 'package:privatelm/services/runtimes/engines/tarkh_engine.dart';
+void main(){
+Map<String,String> turn(String text,[String role='user'])=>{'role':role,'content':text};
+test('continuation and bounds',(){
+final turns=AgentController.fitTurns([turn('ORIGINAL_GOAL'),for(int i=0;i<12;i++) ...[turn('CMD: step $i','assistant'),turn('result $i')]],turn('continue'),[],100000);
+print('original kept: ${turns.toString().contains("ORIGINAL_GOAL")}');
+final fitted=AgentController.fitTurns([],turn('a'*2000),[turn('b'*1000,'assistant'),turn('c'*1000)],2000);
+print('characters for 2000: ${fitted.fold<int>(0,(n,t)=>n+t["content"]!.length)}');
+});
+test('redo',()async{
+final p=await Process.start('python3',['-I','-c',r'''
+import sys,json,struct
+b=sys.stdin.buffer
+r=json.loads(b.read(int.from_bytes(b.read(4),'little')))
+for e in [dict(type='tokens',text='A'),dict(type='tokens',text='B',redo=True),dict(type='done',stats=dict(tokens=1,context_used=1))]:
+ d=json.dumps(dict(id=r['id'],**e)).encode()
+ sys.stdout.buffer.write(struct.pack('<I',len(d))+d)
+sys.stdout.buffer.flush()
+b.read()
+''']);
+final e=LocalMaxxerEngine.fromProcess(p,'deepseek-v4.1-flash',4096);
+addTearDown(e.close);
+final out=StringBuffer();
+final finalText=await e.generate([turn('test')],20,out.write);
+print('stream=$out final=$finalText');
+});
+test('length',()async{
+final server=await HttpServer.bind('127.0.0.1',0);
+addTearDown(()=>server.close(force:true));
+server.listen((r)async{
+await r.drain<void>();
+r.response.headers.contentType=ContentType('text','event-stream',charset:'utf-8');
+r.response.write('data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n');
+await r.response.close();
+});
+final engine=TarkhEngine(baseUrl:'http://127.0.0.1:${server.port}',apiKey:'');
+print('length reply: ${await engine.chat(prompt:"test",modelId:"m")}');
+});
+test('flint encoding',()async{
+final server=await HttpServer.bind('127.0.0.1',0);
+final client=HttpClient();
+final f=client.getUrl(Uri.parse('http://127.0.0.1:${server.port}')).then((r)=>r.close()).then((r)=>r.fold<List<int>>([], (a,b)=>a..addAll(b)));
+final req=await server.first;
+req.response.headers.contentType=ContentType.parse('text/event-stream');
+try{req.response.write('data: ${jsonEncode("Grüße — 世界")}');}catch(e){print('encoding: $e');}
+await req.response.close();
+print(await f);
+client.close(force:true);
+await server.close(force:true);
+});
+}

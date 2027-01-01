@@ -428,8 +428,13 @@ class _WebPaneState extends State<_WebPane> {
     final target = _urlController.text.trim();
     if (target.isEmpty) return;
     FocusManager.instance.primaryFocus?.unfocus();
-    await _service.open(target);
-    if (mounted && _service.currentUrl.value.isNotEmpty) {
+    final result = await _service.open(target);
+    if (!mounted) return;
+    // Anything else is the reason why the page is not shown here.
+    if (!result.startsWith('Opened')) {
+      showToast('Not shown in the app', result, tone: ToastTone.warning);
+    }
+    if (_service.currentUrl.value.isNotEmpty) {
       _urlController.text = _service.currentUrl.value;
     }
   }

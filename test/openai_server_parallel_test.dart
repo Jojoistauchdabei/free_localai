@@ -29,10 +29,18 @@ class Engine extends FakeInference {
   bool truncated = false;
   int? promptTokens = 7;
   ToolRequest? seen;
+  GenerationHandle? last;
+
+  /// Like the real service: every request is cancelled through its handle.
+  @override
+  Future<void> stopGeneration() async {
+    stops++;
+    last?.cancel();
+  }
 
   Future<T> _run<T>(GenerationHandle? handle, T stopped, T Function() reply) async {
     prompts++;
-    final request = handle ?? GenerationHandle();
+    final request = last = handle ?? GenerationHandle();
     return await gate.run(request, () async {
           if (gate.active > peak) peak = gate.active;
           final cancelled = Completer<void>();
@@ -218,6 +226,34 @@ void main() {
     await until(() => engine.gate.waiting == 0);
     engine.answer.complete();
     expect((await first).$1, 200);
+  });
+
+  test('a stop in the app answers clients that are still connected', () async {
+    await start(1);
+    for (final (path, body) in [
+      (chat, {'messages': messages}),
+      ('/v1/completions', {'prompt': 'hi'}),
+      (chat, {'messages': messages, 'tools': LocalToolRegistry.specs}),
+    ]) {
+      final prompts = engine.prompts;
+      final pending = post(path, body);
+      await until(() => engine.prompts > prompts);
+      await engine.stopGeneration();
+      final (status, text) = await pending;
+      expect(status, 503);
+      expect(text, contains('interrupted'));
+    }
+    final prompts = engine.prompts;
+    final pending = post(chat, {
+      'messages': messages,
+      'tools': LocalToolRegistry.specs,
+      'stream': true
+    });
+    await until(() => engine.prompts > prompts);
+    await engine.stopGeneration();
+    final (_, text) = await pending;
+    expect(text, contains('"type":"interrupted"'));
+    expect(text, isNot(contains('[DONE]')));
   });
 
   test('stopping the server ends running and waiting requests', () async {

@@ -44,4 +44,26 @@ void main() {
     ));
     expect(find.text('JavaScript artifact'), findsOneWidget);
   });
+
+  testWidgets('a running artifact does not move on to another message',
+      (tester) async {
+    Future<void> show(String id, String code) =>
+        tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: ArtifactCard(
+                artifact: Artifact(language: 'html', code: code),
+                messageId: id),
+          ),
+        ));
+    await show('chat-a', '<p>a</p>');
+    await tester.tap(find.text('Run artifact'));
+    await tester.pump();
+    expect(find.text('Run artifact'), findsNothing);
+
+    await show('chat-a', '<p>a</p>'); // An ordinary rebuild keeps it running.
+    expect(find.text('Run artifact'), findsNothing);
+
+    await show('chat-b', '<p>b</p>');
+    expect(find.text('Run artifact'), findsOneWidget);
+  });
 }

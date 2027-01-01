@@ -6,7 +6,7 @@
 /// failed chunks are re-queued (work-stealing, preferring a *different*
 /// source); progress is reported; integrity is verified (always whole-file
 /// SHA-256 at the end). Output is assembled to a temp file and atomically
-/// renamed. [skipChunks] enables resume.
+/// renamed. A cancelled transfer with a `resumeId` continues later.
 ///
 /// HONEST LIMIT: real speed = min(sum of *independent* source bandwidth,
 /// target disk write, this client's NIC). Parallel sources only help when
@@ -15,6 +15,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -27,7 +28,7 @@ class DownloadProgress {
   final int chunksTotal;
   final int bytesDone;
   final int bytesTotal;
-  final double bytesPerSecond; // over the whole transfer so far
+  final double bytesPerSecond; // since this start, without resumed bytes
 
   const DownloadProgress({
     required this.chunksDone,
@@ -53,6 +54,43 @@ class MultiSourceCancelled extends MultiSourceException {
   const MultiSourceCancelled() : super('cancelled');
 }
 
+/// Devices can hold different versions of a model under one name, and mixing
+/// them gives a broken file. Compares samples from across the file and keeps
+/// the sources that agree with the first one that answers.
+///
+/// The returned id stands for that content, see `resumeId`.
+Future<({List<ChunkSource> sources, String id})> matchingSources(
+    List<ChunkSource> sources, int totalSize) async {
+  const count = 8;
+  final length = totalSize < 16384 ? totalSize : 16384;
+  Future<String?> sample(ChunkSource source) async {
+    try {
+      final parts = await Future.wait([
+        for (var i = 0; i < count; i++)
+          source.read((totalSize - length) * i ~/ (count - 1), length),
+      ]).timeout(const Duration(seconds: 20));
+      return sha256Hex([for (final part in parts) ...part]);
+    } catch (_) {
+      return null; // Not reachable, or a file of another size.
+    }
+  }
+
+  final samples = await Future.wait(sources.map(sample));
+  final id = samples.nonNulls.firstOrNull;
+  if (id == null) throw const MultiSourceException('no source answers');
+  return (
+    sources: [
+      for (var i = 0; i < sources.length; i++)
+        if (samples[i] == id) sources[i],
+    ],
+    id: '$totalSize:$id',
+  );
+}
+
+/// Suffix of a cancelled transfer that can be resumed. Its finished chunks
+/// are listed in a `.json` file next to it.
+const resumablePartSuffix = '.multi';
+
 class MultiSourceDownloader {
   /// Retries per chunk before giving up.
   final int maxAttemptsPerChunk;
@@ -61,13 +99,16 @@ class MultiSourceDownloader {
 
   /// Download [totalSize] bytes from [sources] (all hold identical content)
   /// into [target]; returns final whole-file SHA-256 (hex).
+  ///
+  /// With a [resumeId] a cancelled transfer keeps its chunks, and the next
+  /// one with the same id fetches only the rest.
   Future<String> download({
     required List<ChunkSource> sources,
     required int totalSize,
     required File target,
     String? expectedSha256,
     int chunkSize = kDefaultChunkSize,
-    Set<int> skipChunks = const {},
+    String? resumeId,
     void Function(DownloadProgress)? onProgress,
     bool Function()? isCancelled,
   }) async {
@@ -75,7 +116,9 @@ class MultiSourceDownloader {
     final effChunk = chunkSize > 0 ? chunkSize : kDefaultChunkSize;
     final chunks = planChunks(totalSize, chunkSize: effChunk);
 
-    final tmp = File('${target.path}.part');
+    final tmp = File(
+        '${target.path}${resumeId == null ? '.part' : resumablePartSuffix}');
+    final state = File('${tmp.path}.json');
 
     if (chunks.isEmpty) {
       await tmp.writeAsBytes(const []);
@@ -92,24 +135,25 @@ class MultiSourceDownloader {
       }
     }
 
-    // Resume support: capture any already-written chunks before truncating.
-    Uint8List? preserved;
-    if (skipChunks.isNotEmpty && await tmp.exists()) {
-      preserved = await tmp.readAsBytes();
-    }
-    final out = await tmp.open(mode: FileMode.write);
-    await out.truncate(totalSize);
-    if (preserved != null) {
-      for (final i in skipChunks) {
-        if (i < 0 || i >= chunks.length) continue;
-        final c = chunks[i];
-        final end = c.offset + c.length;
-        if (end <= preserved.length) {
-          await out.setPosition(c.offset);
-          await out.writeFrom(preserved.sublist(c.offset, end));
+    final doneChunks = <int>{};
+    if (resumeId != null) {
+      try {
+        final saved = jsonDecode(await state.readAsString()) as Map;
+        if (saved['id'] == resumeId &&
+            saved['chunkSize'] == effChunk &&
+            await tmp.length() == totalSize) {
+          doneChunks.addAll((saved['done'] as List)
+              .cast<int>()
+              .where((i) => i >= 0 && i < chunks.length));
         }
+      } catch (_) {
+        // Nothing usable from an earlier transfer.
       }
+      if (doneChunks.isEmpty && await state.exists()) await state.delete();
     }
+    final out = await tmp.open(
+        mode: doneChunks.isEmpty ? FileMode.write : FileMode.append);
+    if (doneChunks.isEmpty) await out.truncate(totalSize);
 
     // Serialize writes (chunks are disjoint but RandomAccessFile isn't
     // concurrent-safe). Reads happen in parallel; writes are queued.
@@ -136,14 +180,15 @@ class MultiSourceDownloader {
 
     final queue = <int>[
       for (var i = 0; i < chunks.length; i++)
-        if (!skipChunks.contains(i)) i,
+        if (!doneChunks.contains(i)) i,
     ];
 
     var chunksDone = chunks.length - queue.length;
     var bytesDone = 0;
-    for (var i = 0; i < chunks.length; i++) {
-      if (skipChunks.contains(i)) bytesDone += chunks[i].length;
+    for (final i in doneChunks) {
+      bytesDone += chunks[i].length;
     }
+    final resumedBytes = bytesDone;
 
     final attempts = <int, int>{};
     final lastFailedSource = <int, String>{};
@@ -158,8 +203,9 @@ class MultiSourceDownloader {
         chunksTotal: chunks.length,
         bytesDone: bytesDone,
         bytesTotal: totalSize,
-        bytesPerSecond:
-            sw.elapsedMilliseconds <= 0 ? 0 : bytesDone * 1000 / sw.elapsedMilliseconds,
+        bytesPerSecond: sw.elapsedMilliseconds <= 0
+            ? 0
+            : (bytesDone - resumedBytes) * 1000 / sw.elapsedMilliseconds,
       ));
     }
 
@@ -216,6 +262,7 @@ class MultiSourceDownloader {
             active--;
             if (error == null) {
               chunksDone++;
+              doneChunks.add(idx);
               bytesDone += chunk.length;
               report();
             }
@@ -258,21 +305,33 @@ class MultiSourceDownloader {
             'whole-file sha256 mismatch: got $actual want $expectedSha256');
       }
       await _atomicMove(tmp, target);
+      if (resumeId != null && await state.exists()) await state.delete();
       return actual;
-    } catch (_) {
+    } catch (e) {
+      if (e is MultiSourceCancelled &&
+          resumeId != null &&
+          doneChunks.isNotEmpty) {
+        await state.writeAsString(
+            jsonEncode({
+              'id': resumeId,
+              'chunkSize': effChunk,
+              'done': doneChunks.toList(),
+            }),
+            flush: true);
+        rethrow;
+      }
       // Never leave a multi-GB leftover behind, above all on a full disk.
-      try {
-        await tmp.delete();
-      } catch (_) {}
+      for (final file in [tmp, if (resumeId != null) state]) {
+        try {
+          await file.delete();
+        } catch (_) {}
+      }
       rethrow;
     }
   }
 
   Future<void> _atomicMove(File tmp, File target) async {
-    try {
-      if (await target.exists()) await target.delete();
-    } catch (_) {}
-    await tmp.rename(target.path);
+    await tmp.rename(target.path); // Replaces an existing file.
   }
 }
 

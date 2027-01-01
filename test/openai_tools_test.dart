@@ -371,6 +371,100 @@ void main() {
       await post(withSchema(schema), 400);
     }
   });
+  test('schemas of common generators are accepted and enforced', () async {
+    JsonObject withSchema(JsonObject value) => {
+          ...body,
+          'tools': [
+            {
+              'type': 'function',
+              'function': {
+                'name': 'custom',
+                'parameters': {
+                  r'$schema': 'https://json-schema.org/draft/2020-12/schema',
+                  'type': 'object',
+                  'properties': {'value': value},
+                  'additionalProperties': false
+                }
+              }
+            }
+          ]
+        };
+    const text = {'type': 'string'}, whole = {'type': 'integer'};
+    for (final (schema, good, bad) in <(JsonObject, String, String?)>[
+      // Pydantic: Optional[str] = None
+      (
+        {
+          'anyOf': [
+            text,
+            {'type': 'null'}
+          ],
+          'default': null,
+          'title': 'Value'
+        },
+        'null',
+        '1'
+      ),
+      (
+        {
+          'type': ['string', 'null'],
+          'minLength': 1,
+          'enum': ['a', null]
+        },
+        'null',
+        '"b"'
+      ),
+      (
+        {
+          'oneOf': [
+            whole,
+            {'type': 'number', 'minimum': 5}
+          ]
+        },
+        '1',
+        '7'
+      ),
+      ({'type': 'string', 'format': 'uri', 'examples': <String>[]}, '"a"', '1'),
+      ({'type': 'string', 'const': 'a'}, '"a"', '"b"'),
+      ({'enum': ['a', 1]}, '1', '2'),
+      (
+        {'type': 'object', 'additionalProperties': whole},
+        '{"a":1}',
+        '{"a":"x"}'
+      ),
+      ({'type': 'array'}, '[1,"a"]', '{}'),
+      ({'description': 'anything'}, '{"a":[1]}', null),
+    ]) {
+      final request = withSchema(schema);
+      backend.reply =
+          (content: '', calls: [call('ok', 'custom', '{"value":$good}')]);
+      expect((await choice(request))['finish_reason'], 'tool_calls',
+          reason: '$schema');
+      if (bad == null) continue;
+      backend.reply =
+          (content: '', calls: [call('no', 'custom', '{"value":$bad}')]);
+      await post(request, 503);
+    }
+    for (final schema in <JsonObject>[
+      {'anyOf': <JsonObject>[]},
+      {
+        'anyOf': [text],
+        'minLength': 1
+      },
+      {
+        'anyOf': [
+          {'type': 'string', 'pattern': 'a'}
+        ]
+      },
+      {'type': <String>[]},
+      {
+        'type': ['string', 'text']
+      },
+      {'type': 'string', 'const': 1},
+      {'type': 'object', 'additionalProperties': 'no'},
+    ]) {
+      await post(withSchema(schema), 400);
+    }
+  });
   test('the temperature of the client is used, 0 without one', () async {
     expect(ToolRequest(body).temperature, 0);
     expect(ToolRequest({...body, 'temperature': 1}).temperature, 1);

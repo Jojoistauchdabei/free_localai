@@ -225,7 +225,14 @@ class FlutterLitertLmPlugin : FlutterPlugin, MethodCallHandler, EventChannel.Str
         }
     }
 
+    // Every event carries the id of its request, so that a late one is not
+    // taken for part of the next answer. The sink stays open between answers.
     private fun handleStartMessageStream(call: MethodCall, result: Result) {
+        val requestId = call.argument<String>("requestId")
+        if (requestId == null) {
+            result.error("BAD_ARGS", "requestId missing", null)
+            return
+        }
         scope.launch {
             try {
                 val convId = call.argument<String>("conversationId")!!
@@ -244,18 +251,25 @@ class FlutterLitertLmPlugin : FlutterPlugin, MethodCallHandler, EventChannel.Str
                 }
 
                 flow.collect { message: Message ->
-                    val map = messageToMap(message)
+                    val map = messageToMap(message) + ("requestId" to requestId)
                     withContext(Dispatchers.Main) {
                         eventSink?.success(map)
                     }
                 }
 
                 withContext(Dispatchers.Main) {
-                    eventSink?.endOfStream()
+                    eventSink?.success(mapOf("requestId" to requestId, "done" to true))
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    eventSink?.error("STREAM_ERROR", e.message, e.stackTraceToString())
+                    eventSink?.success(mapOf(
+                        "requestId" to requestId,
+                        "error" to mapOf(
+                            "code" to "STREAM_ERROR",
+                            "message" to e.message,
+                            "details" to e.stackTraceToString(),
+                        ),
+                    ))
                 }
             }
         }

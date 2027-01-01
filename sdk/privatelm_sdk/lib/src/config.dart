@@ -23,7 +23,8 @@ class PrivateLmConfig {
   /// does not require one (loopback access without a key).
   final String? apiKey;
 
-  /// Timeout for a whole request, including long generations.
+  /// Timeout for a whole request, including long generations. For streams,
+  /// the longest time without any data from the server.
   final Duration requestTimeout;
 
   /// Timeout for establishing the connection.

@@ -48,10 +48,23 @@ Future<LocalVision> findLocalVision() async {
     if (models.downloadedFiles.isEmpty && !models.isImporting.value) {
       await models.refreshDownloaded();
     }
+    // A model found on another drive brings its vision file along.
+    bool hasOwnProjector(AiModel m) {
+      final found = models.foundModel(m.filename);
+      return found != null &&
+          found.available &&
+          found.complete &&
+          found.mmprojPath != null;
+    }
+
     final onDisk = models.availableModels
-        .where((m) => m.hasVisionProjector && models.isDownloaded(m.filename))
+        .where((m) =>
+            models.isDownloaded(m.filename) &&
+            (m.hasVisionProjector || hasOwnProjector(m)))
         .toList();
-    final ready = onDisk.where(models.isVisionFileReady).toList();
+    final ready = onDisk
+        .where((m) => models.isVisionFileReady(m) || hasOwnProjector(m))
+        .toList();
     if (ready.isNotEmpty) {
       final loaded = inference.loadedModelName.value;
       return LocalVision(

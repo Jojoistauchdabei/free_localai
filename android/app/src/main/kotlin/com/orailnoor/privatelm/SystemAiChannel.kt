@@ -293,7 +293,8 @@ class SystemAiChannel(messenger: BinaryMessenger) :
                         maxOutputTokens = requestedMaxTokens
                     }
                     if (requestedTemperature != null) {
-                        temperature = requestedTemperature
+                        // ML Kit allows 0 to 1 only; the app's slider goes higher.
+                        temperature = requestedTemperature.coerceIn(0f, 1f)
                     }
                 }
 

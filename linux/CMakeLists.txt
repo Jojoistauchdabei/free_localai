@@ -207,6 +207,9 @@ find_program(TARKH_CORE NAMES quanta_core HINTS "$ENV{HOME}/.local/bin")
 if(TARKH_CORE)
   install(PROGRAMS "${TARKH_CORE}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
           RENAME quanta_core COMPONENT Runtime)
+else()
+  message(WARNING "quanta_core not found in PATH or ~/.local/bin: this bundle "
+    "cannot run Tarkh models itself. tool/package_linux_engines.sh adds it.")
 endif()
 
 # sd-cli has its own pinned ggml. Keep its CMake build separate from llama.cpp.

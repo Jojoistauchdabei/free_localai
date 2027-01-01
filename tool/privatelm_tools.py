@@ -319,11 +319,19 @@ def finished(messages):
 
 
 def check_repeat(delta, calls):
-    """Small models can walk in circles. Only commands may run twice."""
+    """Small models can walk in circles. Only commands may run twice.
+
+    Keeps only the new calls. Returns whether finished ones were taken out.
+    """
     news = [c for c in delta.get('tool_calls', []) if calls.get(key := same_call(c['function']), 0)
             < (2 if key[0] in COMMANDS else 1)]
     if 'tool_calls' in delta and not news:
         raise Repeated(delta['tool_calls'][0]['function'])
+    dropped = len(delta.get('tool_calls', [])) - len(news)
+    if dropped:
+        print(f'left out {dropped} finished call(s)', flush=True)
+        delta['tool_calls'] = news
+    return bool(dropped)
 
 
 def without(names, text):
@@ -451,6 +459,8 @@ async def chat(req):
         body = await req.json(loads=strict_json)
         if body['model'] != MODEL:
             raise ValueError()
+        if not isinstance(body.get('stream_options') or {}, dict):
+            raise ValueError()
         limit = body.get('max_completion_tokens', body.get('max_tokens', 4096))
         if type(limit) is not int or not 1 <= limit < 262144 - 8:
             raise ValueError()
@@ -500,26 +510,53 @@ async def chat(req):
             await asyncio.gather(task, return_exceptions=True)
 
 
+class Turn:
+    """The engine's only place, kept for a whole answer with all its tries.
+
+    Given up while the graphics card is in use, so others can try meanwhile.
+    """
+    held = False
+
+    async def take(self):
+        await lock.acquire()
+        self.held = True
+
+    def give(self):
+        if self.held:
+            self.held = False
+            lock.release()
+
+
 async def complete(body, msgs, schemas, choice, limit):
+    turn = Turn()
+    try:
+        await turn.take()
+        return await converse(turn, body, msgs, schemas, choice, limit)
+    finally:
+        turn.give()
+
+
+async def converse(turn, body, msgs, schemas, choice, limit):
     # Nothing is guessed from a malformed call. The model is told what was
     # wrong and has to send a valid one itself.
-    async with lock, ClientSession(timeout=ClientTimeout(total=None)) as session:
+    async with ClientSession(timeout=ClientTimeout(total=None)) as session:
         start = len(msgs)
         note_cache(msgs)
         calls = finished(body['messages'])
         closing = reminded = False
         shown = None
         for attempt in range(ATTEMPTS + 1):
-            text, failure = await ask(session, msgs, limit)
+            answer, failure = await ask(turn, session, msgs, limit)
             if failure is not None:
                 return failure
+            text, finish, usage = answer
             try:
                 delta = result(text, schemas, choice)
-                check_repeat(delta, calls)
+                reduced = check_repeat(delta, calls)
                 if schemas and not closing and not reminded and 'tool_calls' not in delta and promised(text):
                     reminded = True
                     print('reply announced a step without a call', flush=True)
-                    shown = text
+                    shown = answer
                     msgs = msgs + [
                         {'role': 'assistant', 'content': text},
                         {'role': 'user', 'content': '[You announced a step but called no tool, so nothing happened. '
@@ -536,7 +573,7 @@ async def complete(body, msgs, schemas, choice, limit):
                         {'role': 'user', 'content': f'[{name} was only shown in the chat, no file was written. If '
                                                     'the task asks for the file, write it now with the write '
                                                     'tool. If not, answer in one sentence.]'}]
-                    shown = text
+                    shown = answer
                     continue
             except ValueError as e:
                 why = f'repeated {e.args[0]["name"]} call' if isinstance(e, Repeated) else str(e)[:200]
@@ -548,7 +585,7 @@ async def complete(body, msgs, schemas, choice, limit):
                     continue
                 if isinstance(e, Repeated):
                     # Ending the turn is honest. An error would be retried.
-                    return reply(body, {'content': ended(body['messages'])})
+                    return reply(body, {'content': ended(body['messages'])}, 'stop', usage)
                 if attempt >= ATTEMPTS - 1:
                     break
                 msgs = msgs + [
@@ -557,17 +594,22 @@ async def complete(body, msgs, schemas, choice, limit):
                                                 'Continue with a corrected reply.]'}]
                 continue
             if closing and 'tool_calls' not in delta:
-                return reply(body, {'content': ended(body['messages'], text)})
+                return reply(body, {'content': ended(body['messages'], text)}, 'stop', usage)
             if shown and 'tool_calls' not in delta:
-                delta = {'content': shown}  # It was meant as an answer after all.
+                # It was meant as an answer after all.
+                content, finish, usage = shown
+                delta = {'content': content}
             said = msgs[start:] + [{'role': 'assistant', 'content': text}]
             if 'tool_calls' in delta:
                 calls = [(c['function']['name'], json.loads(c['function']['arguments']))
                          for c in delta['tool_calls']]
+                if reduced:
+                    # The client only reports results for the calls it gets.
+                    said[-1]['content'] = written(calls, delta.get('content', ''), schemas)
                 remember(delta['tool_calls'][0]['id'], said + [{'content': '', 'calls': calls}])
             elif len(said) > 1:
                 remember(digest(msgs[:start], delta['content']), said)
-            return reply(body, delta)
+            return reply(body, delta, finish, usage)
     return invalid_output()
 
 
@@ -575,12 +617,12 @@ def invalid_output():
     return web.json_response({'error': {'message': 'Invalid model tool output'}}, status=422)
 
 
-async def ask(session, msgs, limit):
+async def ask(turn, session, msgs, limit):
     start = time.monotonic()
     while True:
         patience, pause = PATIENCE, PAUSE
         try:
-            text, failure, retry = await ask_once(session, msgs, limit)
+            answer, failure, retry = await ask_once(session, msgs, limit)
         except ClientConnectorError:
             if time.monotonic() >= start + patience:
                 raise
@@ -588,12 +630,22 @@ async def ask(session, msgs, limit):
             if retry == 'card':
                 patience, pause = CARD_PATIENCE, CARD_PAUSE
             if failure is None or not retry or time.monotonic() >= start + patience:
-                return text, failure
+                return answer, failure
+            if retry == 'card':
+                turn.give()
         await asyncio.sleep(pause)
+        if not turn.held:
+            # Waiting for other requests does not use up the patience.
+            queued = time.monotonic()
+            await turn.take()
+            start += time.monotonic() - queued
 
 
 async def ask_once(session, msgs, limit):
-    """One model turn: (text, None) or (None, error response)."""
+    """One model turn: (answer, None, False) or (None, error response, retry).
+
+    An answer is its text, why it ended and the token counts, if reported.
+    """
     turns = [{'role': m['role'], 'content': m['content']} for m in msgs]
     payload = dict(model=MODEL, messages=turns, stream=False, max_tokens=limit)
     async with session.post(URL+'/chat/completions', json=payload, allow_redirects=False) as r:
@@ -629,21 +681,35 @@ async def ask_once(session, msgs, limit):
             raise ValueError()
     except Exception:
         return None, invalid_output(), False
-    return message['content'], None, False
+    usage = answer.get('usage')
+    if not isinstance(usage, dict) or any(
+            type(usage.get(key)) is not int for key in ('prompt_tokens', 'completion_tokens', 'total_tokens')):
+        usage = None
+    return (message['content'], turn['finish_reason'], usage), None, False
 
 
-def reply(body, delta):
-    finish = 'tool_calls' if 'tool_calls' in delta else 'stop'
+def reply(body, delta, finish, usage):
+    """The counts are those of the try that gave the answer.
+
+    Clients measure the size of the conversation by them, so rejected tries
+    are not added up. Unknown counts are left out.
+    """
+    if 'tool_calls' in delta:
+        finish = 'tool_calls'
     base = dict(id='chatcmpl-'+secrets.token_hex(10),created=int(time.time()),model=MODEL)
     if not body.get('stream'):
+        counts = {} if usage is None else {'usage': usage}
         return web.json_response(dict(base,object='chat.completion',choices=[
-            dict(index=0,message=dict(role='assistant',**delta),finish_reason=finish)]))
+            dict(index=0,message=dict(role='assistant',**delta),finish_reason=finish)],**counts))
     if 'tool_calls' in delta:
         for i, call in enumerate(delta['tool_calls']):
             call['index'] = i
-    chunks = [dict(index=0,delta=dict(role='assistant',**delta),finish_reason=None),
-              dict(index=0,delta={},finish_reason=finish)]
-    frames = ''.join('data: '+json.dumps(dict(base,object='chat.completion.chunk',choices=[c]))+'\n\n' for c in chunks)
+    chunks = [dict(choices=[dict(index=0,delta=dict(role='assistant',**delta),finish_reason=None)]),
+              dict(choices=[dict(index=0,delta={},finish_reason=finish)])]
+    if usage is not None and (body.get('stream_options') or {}).get('include_usage') is True:
+        # As in the OpenAI API: null until a last chunk without choices.
+        chunks = [dict(c,usage=None) for c in chunks] + [dict(choices=[],usage=usage)]
+    frames = ''.join('data: '+json.dumps(dict(base,object='chat.completion.chunk',**c))+'\n\n' for c in chunks)
     return web.Response(text=frames+'data: [DONE]\n\n',content_type='text/event-stream')
 
 

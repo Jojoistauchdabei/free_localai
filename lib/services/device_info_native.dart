@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:llama_flutter_android/llama_flutter_android.dart';
 
+import 'inference_linux_engine.dart';
+
 /// Detected SoC family.
 enum SocFamily {
   apple,
@@ -132,7 +134,7 @@ SocFamily _detectSocFamily(String cpuinfo, String hardware) {
   return SocFamily.unknown;
 }
 
-/// Native (Android/iOS/macOS/Linux) device info implementation.
+/// Native (Android/iOS/macOS/Linux/Windows) device info implementation.
 Future<Map<String, dynamic>> getDeviceInfo() async {
   double totalRam = 4.0;
   double availableRam = 2.0;
@@ -167,6 +169,11 @@ Future<Map<String, dynamic>> getDeviceInfo() async {
       totalRam = gpuInfo.deviceLocalMemoryBytes / (1024 * 1024 * 1024);
       availableRam = gpuInfo.freeRamBytes / (1024 * 1024 * 1024);
       socFamily = SocFamily.apple;
+    } else if (Platform.isWindows) {
+      final total = LinuxLlamaEngine.totalRamBytes;
+      if (total == 0) throw StateError('Windows reported no memory size');
+      totalRam = total / (1024 * 1024 * 1024);
+      availableRam = LinuxLlamaEngine.freeRamBytes / (1024 * 1024 * 1024);
     } else if (Platform.isMacOS) {
       totalRam = 16.0;
       availableRam = 8.0;

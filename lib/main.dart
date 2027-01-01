@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Platform, File;
+import 'dart:io' show File, FileSystemEntity, FileSystemEntityType, Platform;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -242,7 +242,7 @@ void main() {
     }
 
     // Keep last model as a quick-load option, but do not auto-load on startup.
-    _validateLastModel();
+    unawaited(validateLastModel());
 
     // Debug hook: SYSTEM_AI_AUTO_PREPARE=true starts the Gemini Nano download
     // on launch (used for automated device runs).
@@ -379,7 +379,7 @@ Future<bool> _openStorage(AppLogService appLog) async {
           damaged.incompleteWrite
               ? 'The last write to "${damaged.box}" was incomplete'
               : 'Saved data "${damaged.box}" was damaged',
-          details: 'Removed part: ${damaged.savedTo ?? 'not saved'}',
+          details: 'Removed part: ${damaged.savedTo}',
         );
       }
       Get.put(hive);
@@ -492,38 +492,41 @@ Future<void> _debugAutoScreenshot() async {
   }
 }
 
-/// Validates that remembered models still exist on disk.
+/// Forgets remembered models that no longer exist on disk.
 /// Does NOT auto-load — the HomeView will ask the user on first launch.
-void _validateLastModel() async {
+@visibleForTesting
+Future<void> validateLastModel() async {
   final hive = Get.find<HiveService>();
-  final downloadService = Get.find<DownloadService>();
-
-  // Validate last text/LLM model
-  final textModelName = hive.getSetting<String>(AppConstants.keyLocalModelName);
-  final textModelPath = hive.getSetting<String>(AppConstants.keyLocalModelPath);
-  if (textModelName != null &&
-      textModelName.isNotEmpty &&
-      textModelPath != null &&
-      textModelPath.isNotEmpty) {
-    if (!await downloadService.isModelDownloaded(textModelName)) {
-      await hive.setSetting(AppConstants.keyLocalModelPath, '');
-      await hive.setSetting(AppConstants.keyLocalModelName, '');
+  for (final (nameKey, pathKey) in const [
+    (AppConstants.keyLocalModelName, AppConstants.keyLocalModelPath),
+    (AppConstants.keyImageModelName, AppConstants.keyImageModelPath),
+  ]) {
+    final name = hive.getSetting<String>(nameKey) ?? '';
+    final path = hive.getSetting<String>(pathKey) ?? '';
+    if (name.isEmpty || path.isEmpty || !await _isModelGone(name, path)) {
+      continue;
     }
+    // Another model may have been loaded while the disk was checked.
+    if (hive.getSetting<String>(pathKey) != path) continue;
+    await hive.setSetting(pathKey, '');
+    await hive.setSetting(nameKey, '');
   }
+}
 
-  // Validate last image model
-  final imageModelName =
-      hive.getSetting<String>(AppConstants.keyImageModelName);
-  final imageModelPath =
-      hive.getSetting<String>(AppConstants.keyImageModelPath);
-  if (imageModelName != null &&
-      imageModelName.isNotEmpty &&
-      imageModelPath != null &&
-      imageModelPath.isNotEmpty) {
-    if (!await downloadService.isModelDownloaded(imageModelName)) {
-      await hive.setSetting(AppConstants.keyImageModelPath, '');
-      await hive.setSetting(AppConstants.keyImageModelName, '');
-    }
+Future<bool> _isModelGone(String name, String path) async {
+  final downloads = Get.find<DownloadService>();
+  Future<bool> exists(String path) async =>
+      await FileSystemEntity.type(path) != FileSystemEntityType.notFound;
+  if (await exists(await downloads.ownPath(name))) return false;
+  final folder = File(path).parent.path;
+  if (!ModelFinder.supported) return true;
+  // A model elsewhere. Without its folder the drive is just not connected,
+  // and a network drive that is gone can block for minutes.
+  try {
+    return await exists(folder).timeout(const Duration(seconds: 5)) &&
+        !await exists(path).timeout(const Duration(seconds: 5));
+  } on TimeoutException {
+    return false;
   }
 }
 

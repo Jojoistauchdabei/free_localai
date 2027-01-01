@@ -229,6 +229,59 @@ void main() {
     expect(inference.runtime, 'localmaxxer');
   });
 
+  test('a worker added by address gets the id of its device', () async {
+    final device = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => device.close(force: true));
+    var rpcPort = 7001;
+    device.listen((request) async {
+      await request.drain<void>();
+      request.response.write(jsonEncode({
+        'id': 'real-id',
+        'name': 'Laptop',
+        'sinceMs': 42,
+        'rpcEndpoint': '192.168.1.9:$rpcPort',
+      }));
+      await request.response.close();
+    });
+    Future<void> pair(int port) async {
+      cluster.workers
+          .add(ClusterWorker(name: 'w', host: '127.0.0.1', port: port));
+      await mesh.onPeerPaired(
+          host: '127.0.0.1', port: port, peerControlPort: device.port);
+    }
+
+    await pair(7001);
+    final node =
+        mesh.nodes.firstWhere((n) => n.rpcEndpoint == '127.0.0.1:7001');
+    expect((node.id, node.name, node.sinceMs), ('real-id', 'Laptop', 42));
+    expect(store.values['mesh_peer_meta']['127.0.0.1:7001']['id'], 'real-id');
+
+    // The control port belongs to another instance on the same host.
+    cluster.workers.clear();
+    await pair(7002);
+    expect(store.values['mesh_peer_meta']['127.0.0.1:7002']['id'],
+        'peer-127.0.0.1:7002');
+  });
+
+  test('returning to the app revives a dead control server', () async {
+    mesh.autoconnect.value = false;
+    mesh.onClose(); // closes the socket, as iOS does to a suspended app
+    await expectLater(post('/mesh/announce', {'id': 'phone'}),
+        throwsA(isA<SocketException>()));
+    mesh.clusterEnabled.value = true;
+    mesh.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    int? status;
+    for (var i = 0; i < 50 && status == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      try {
+        status = await post('/mesh/announce', {'id': 'phone', 'name': 'P'});
+      } on SocketException {
+        // not yet
+      }
+    }
+    expect(status, 200);
+  });
+
   test('stop sequences with line breaks stay in one piece', () async {
     final settings = Get.put<SettingsController>(_Settings()) as _Settings;
     expect(

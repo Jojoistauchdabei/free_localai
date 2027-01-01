@@ -5,7 +5,7 @@
 /// unit-tested on any machine. Call sites ask [current] once and pass it in.
 ///
 /// A platform is not a "desktop" or "phone" in general: the app has features
-/// that exist on Android only (LiteRT), on desktop only (the unkernel shell)
+/// that exist on Android only (LiteRT), on Linux and macOS only (the unkernel shell)
 /// or on the platforms with a camera plugin (QR scanning). Each predicate
 /// names the one platform set its feature really supports.
 library;
@@ -32,8 +32,10 @@ class PlatformCaps {
   /// platform the engine throws [UnsupportedError].
   static bool canRunLiteRt(String platform) => platform == 'android';
 
-  /// The unkernel shell boots a PTY with python3 + npx: desktop only.
-  static bool canRunUnkernelShell(String platform) => isDesktop(platform);
+  /// The unkernel shell boots a PTY with python3 + npx. Python's `pty` and
+  /// `fcntl` modules do not exist on Windows.
+  static bool canRunUnkernelShell(String platform) =>
+      platform == 'linux' || platform == 'macos';
 
   /// QR codes can be scanned where `mobile_scanner` has an implementation
   /// (android/ios/macos/web); elsewhere the code is typed in as text or IP.

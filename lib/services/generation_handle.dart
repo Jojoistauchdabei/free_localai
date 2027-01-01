@@ -22,7 +22,7 @@ class GenerationHandle {
   int? promptTokens;
   int? completionTokens;
 
-  /// The answer ended at the token limit, not by itself.
+  /// The answer was cut off, usually at the token limit.
   bool truncated = false;
 
   bool get isCancelled => _cancelled;

@@ -40,6 +40,7 @@ class NodeBackgroundService extends GetxService {
   final FlutterLocalNotificationsPlugin _notifications =
       FlutterLocalNotificationsPlugin();
   bool _notificationsReady = false;
+  Timer? _aliveTimer;
 
   Future<NodeBackgroundService> init() async {
     if (!_isAndroid) return this;
@@ -52,6 +53,8 @@ class NodeBackgroundService extends GetxService {
         // Restored after a reboot/restart. No permission prompts here: the
         // app was just started by the user or by BootReceiver.
         await start(requestPermissions: false);
+      } else if (wanted) {
+        _sendAlive();
       }
     } catch (e) {
       _log('Background node init failed', e);
@@ -104,6 +107,7 @@ class NodeBackgroundService extends GetxService {
         }
       }
       service.invoke('nodeStatus', {'title': title, 'content': content});
+      _sendAlive();
       enabled.value = true;
       isRunning.value = true;
       await _persist(true);
@@ -113,6 +117,21 @@ class NodeBackgroundService extends GetxService {
       _log('Background node start failed', e);
       return false;
     }
+  }
+
+  /// The servers run in the app, not in the service: tell the service that
+  /// the app is still there.
+  void _sendAlive() {
+    _aliveTimer?.cancel();
+    void send(_) => FlutterBackgroundService().invoke('nodeAlive');
+    send(null);
+    _aliveTimer = Timer.periodic(NodeLiveness.interval, send);
+  }
+
+  @override
+  void onClose() {
+    _aliveTimer?.cancel();
+    super.onClose();
   }
 
   /// Updates the foreground notification text while the service runs.
@@ -125,6 +144,7 @@ class NodeBackgroundService extends GetxService {
   }
 
   Future<void> stop() async {
+    _aliveTimer?.cancel();
     enabled.value = false;
     isRunning.value = false;
     await _persist(false);
@@ -178,6 +198,31 @@ class NodeBackgroundService extends GetxService {
   }
 }
 
+/// Notices in the background isolate that the app is gone. Swiping it away
+/// ends the mesh node and the servers, while this service and its
+/// notification stay.
+class NodeLiveness {
+  static const interval = Duration(seconds: 15);
+  static const _allowedMisses = 3;
+
+  int? _missed; // null until the node has reported for the first time
+
+  /// The app reported. True when it had been counted as gone.
+  bool alive() {
+    final wasGone = (_missed ?? 0) >= _allowedMisses;
+    _missed = 0;
+    return wasGone;
+  }
+
+  /// One [interval] passed. True when the app has to be counted as gone now.
+  /// Counting instead of comparing times: in deep sleep both sides pause.
+  bool tick() {
+    final missed = _missed;
+    if (missed == null || missed >= _allowedMisses) return false;
+    return (_missed = missed + 1) == _allowedMisses;
+  }
+}
+
 /// Entry point of the background isolate. Must be a top-level function and
 /// annotated for AOT builds.
 @pragma('vm:entry-point')
@@ -186,13 +231,27 @@ void nodeBackgroundStart(ServiceInstance service) async {
 
   if (service is AndroidServiceInstance) {
     await service.setAsForegroundService();
+    final liveness = NodeLiveness();
+    var title = 'Mesh node running';
+    var content = 'The mesh node keeps running in the background.';
+    Future<void> show() => service.setForegroundNotificationInfo(
+        title: title, content: content);
     service.on('nodeStatus').listen((event) async {
-      final title = event?['title'] as String? ?? 'Mesh node running';
-      final content = event?['content'] as String? ??
-          'The mesh node keeps running in the background.';
-      await service.setForegroundNotificationInfo(
-          title: title, content: content);
+      title = event?['title'] as String? ?? title;
+      content = event?['content'] as String? ?? content;
+      liveness.alive();
+      await show();
     });
+    service.on('nodeAlive').listen((_) async {
+      if (liveness.alive()) await show();
+    });
+    final watch = Timer.periodic(NodeLiveness.interval, (_) async {
+      if (!liveness.tick()) return;
+      await service.setForegroundNotificationInfo(
+          title: 'Mesh node stopped',
+          content: 'PrivateLM was closed. Open it to start the node again.');
+    });
+    service.on('stopService').listen((_) => watch.cancel());
     // Image generation shares this isolate (see the class comment).
     service.on('progress').listen((event) async {
       final content = event?['content'] as String?;

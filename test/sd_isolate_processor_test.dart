@@ -51,6 +51,10 @@ void main() {
         .generate(prompt: 'die')
         .timeout(const Duration(seconds: 5));
     expect(dead.error, isNotNull);
+    final next = await processor
+        .generate(prompt: 'a')
+        .timeout(const Duration(seconds: 5));
+    expect(next.error, contains('Load the image model again'));
     await processor.dispose().timeout(const Duration(seconds: 5));
   });
 

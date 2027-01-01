@@ -137,13 +137,19 @@ import FoundationModels
       lines.append("User: \(prompt)")
       let finalPrompt = lines.joined(separator: "\n")
 
+      // Apple allows temperatures from 0 to 1 only; the app's slider goes
+      // higher. The token limit has to be positive.
+      let options = GenerationOptions(
+        temperature: (args["temperature"] as? Double).map { min(max($0, 0), 1) },
+        maximumResponseTokens: (args["maxTokens"] as? Int).flatMap { $0 > 0 ? $0 : nil })
+
       systemAiTask?.cancel()
       systemAiTask = Task { @MainActor in
         do {
           let session = LanguageModelSession()
           var previous = ""
           var full = ""
-          let stream = session.streamResponse(to: finalPrompt)
+          let stream = session.streamResponse(to: finalPrompt, options: options)
           for try await snapshot in stream {
             if Task.isCancelled { break }
             let content = snapshot.content

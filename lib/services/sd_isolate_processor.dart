@@ -54,6 +54,7 @@ class SdIsolateProcessor {
   final _modelLoadedCompleter = Completer<bool>();
   final _disposedCompleter = Completer<void>();
   bool _disposed = false;
+  bool _exited = false;
 
   Future<bool> get modelLoaded => _modelLoadedCompleter.future;
 
@@ -111,7 +112,9 @@ class SdIsolateProcessor {
         }
         if (message == null) {
           // The isolate ended: nobody may wait for it any longer.
-          _handleError('The image engine stopped unexpectedly');
+          _exited = true;
+          _sendPort = null;
+          _handleError(_exitedError);
           if (!_disposedCompleter.isCompleted) _disposedCompleter.complete();
           return;
         }
@@ -159,6 +162,9 @@ class SdIsolateProcessor {
       }
     }
   }
+
+  static const _exitedError =
+      'The image engine stopped unexpectedly. Load the image model again.';
 
   void _handleResult(Map message) {
     final completer = _activeCompleter;
@@ -222,6 +228,7 @@ class SdIsolateProcessor {
     if (!modelLoaded) {
       return GenerationResult(error: 'Model failed to load');
     }
+    if (_exited) return GenerationResult(error: _exitedError);
 
     if (_activeCompleter != null && !_activeCompleter!.isCompleted) {
       return GenerationResult(error: 'Generation already in progress');

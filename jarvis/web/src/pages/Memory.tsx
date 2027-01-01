@@ -29,6 +29,7 @@ export default function Memory() {
       setForm({ title: "", content: "", tags: "" });
       setEditId(null);
       setOpen(false);
+      setErr("");
       load();
     } catch (e) {
       setErr(String(e));

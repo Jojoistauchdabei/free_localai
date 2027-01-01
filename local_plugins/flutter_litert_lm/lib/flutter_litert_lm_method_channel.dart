@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
@@ -8,6 +7,15 @@ import 'flutter_litert_lm_platform_interface.dart';
 class MethodChannelFlutterLitertLm extends FlutterLitertLmPlatform {
   static const _methodChannel = MethodChannel('flutter_litert_lm');
   static const _eventChannel = EventChannel('flutter_litert_lm/stream');
+
+  // One shared stream for all answers: the native side has a single sink, and
+  // ending one answer must not disconnect another. The timestamp keeps the ids
+  // apart from those of answers that outlived a hot restart.
+  static final Stream<Map<String, dynamic>> _events = _eventChannel
+      .receiveBroadcastStream()
+      .map((event) => Map<String, dynamic>.from(event as Map));
+  static final _session = DateTime.now().microsecondsSinceEpoch;
+  static int _requests = 0;
 
   @override
   Future<String> createEngine(Map<String, dynamic> config) async {
@@ -74,24 +82,45 @@ class MethodChannelFlutterLitertLm extends FlutterLitertLmPlatform {
     List<Map<String, dynamic>> contents,
     Map<String, Object>? extraContext,
   ) {
-    // First, tell native side to start streaming
-    _methodChannel.invokeMethod('startMessageStream', {
-      'conversationId': conversationId,
-      'contents': contents,
-      if (extraContext != null) 'extraContext': extraContext,
-    });
+    final requestId = '$_session-${_requests++}';
+    final answer = StreamController<Map<String, dynamic>>();
+    StreamSubscription<Map<String, dynamic>>? events;
 
-    return _eventChannel.receiveBroadcastStream({
-      'conversationId': conversationId,
-    }).map((event) {
-      if (event is Map) {
-        return Map<String, dynamic>.from(event);
+    void fail(Object error, [StackTrace? stackTrace]) {
+      if (answer.isClosed) return;
+      answer.addError(error, stackTrace);
+      answer.close();
+    }
+
+    answer.onListen = () async {
+      // Listen first: the native side drops events nobody listens to.
+      events = _events.listen((event) {
+        if (event['requestId'] != requestId || answer.isClosed) return;
+        if (event['error'] case final Map error) {
+          fail(PlatformException(
+            code: error['code'] as String,
+            message: error['message'] as String?,
+            details: error['details'],
+          ));
+        } else if (event['done'] == true) {
+          answer.close();
+        } else {
+          answer.add(event);
+        }
+      }, onError: fail);
+      try {
+        await _methodChannel.invokeMethod('startMessageStream', {
+          'requestId': requestId,
+          'conversationId': conversationId,
+          'contents': contents,
+          if (extraContext != null) 'extraContext': extraContext,
+        });
+      } catch (error, stackTrace) {
+        fail(error, stackTrace);
       }
-      if (event is String) {
-        return Map<String, dynamic>.from(jsonDecode(event) as Map);
-      }
-      return <String, dynamic>{'text': event.toString()};
-    });
+    };
+    answer.onCancel = () => events?.cancel();
+    return answer.stream;
   }
 
   @override

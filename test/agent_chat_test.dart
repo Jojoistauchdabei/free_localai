@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,6 +11,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:privatelm/controllers/agent_controller.dart';
 import 'package:privatelm/controllers/settings_controller.dart';
 import 'package:privatelm/models/chat_message.dart';
+import 'package:privatelm/services/apps_service.dart';
 import 'package:privatelm/services/cloud_service.dart';
 import 'package:privatelm/services/execution_service.dart';
 import 'package:privatelm/services/generation_handle.dart';
@@ -33,6 +35,7 @@ class _Hive extends HiveService {
 class _Cloud extends CloudService {
   final requests = <List<Map<String, String>>>[];
   final replies = <String>[];
+  bool truncated = false;
 
   @override
   Future<String> sendMessage({
@@ -44,7 +47,42 @@ class _Cloud extends CloudService {
     GenerationHandle? handle,
   }) async {
     requests.add(messages);
+    handle?.truncated = truncated;
     return replies.isEmpty ? 'ok' : replies.removeAt(0);
+  }
+}
+
+/// Pauses right before or right after the app file is replaced.
+class _Apps extends AppsService {
+  _Apps(Directory dir) : super(rootDirectory: dir);
+  final reached = Completer<void>();
+  final go = Completer<void>();
+  bool pauseAfter = false;
+
+  @override
+  // ignore: must_call_super
+  void onInit() {}
+
+  @override
+  Future<String?> save(String name, String html,
+      {bool overwrite = true,
+      bool Function()? isCancelled,
+      void Function()? onSaved}) async {
+    if (!pauseAfter) {
+      reached.complete();
+      await go.future;
+    }
+    return super.save(name, html,
+        overwrite: overwrite, isCancelled: isCancelled, onSaved: onSaved);
+  }
+
+  @override
+  Future<void> load() async {
+    if (pauseAfter) {
+      reached.complete();
+      await go.future;
+    }
+    await super.load();
   }
 }
 
@@ -65,6 +103,15 @@ void main() {
   tearDown(Get.reset);
 
   List<Map<String, String>> sent(int i) => cloud.requests[i].skip(1).toList();
+
+  test('a step that was cut off is not run', () async {
+    cloud.truncated = true;
+    cloud.replies.add('CMD: rm -r build/tem');
+    await agent.send('Clean up');
+    expect(cloud.requests, hasLength(1));
+    expect(agent.messages.any((m) => m.isCommand), isFalse);
+    expect(agent.messages.last.content, contains('was not run'));
+  });
 
   test('a chat remembers earlier turns, but no errors or reasoning', () async {
     cloud.replies.addAll(['<think>hm</think>Hi Jo', 'ERROR: offline', 'Jo']);
@@ -118,6 +165,104 @@ void main() {
     for (var i = 0; i < fitted.length; i++) {
       expect(fitted[i]['role'], i.isEven ? 'user' : 'assistant');
     }
+  });
+
+  test('fitTurns shortens a goal and a step that are too long together', () {
+    Map<String, String> turn(String role, String text) =>
+        {'role': role, 'content': text};
+    for (final (goal, call, output) in [
+      (2000, 1000, 1000),
+      (5000, 20, 20),
+      (20, 5000, 5000),
+      (5000, 5000, 5000),
+    ]) {
+      final fitted = AgentController.fitTurns(
+        [turn('user', 'h' * 300)],
+        turn('user', 'GOAL${'a' * goal}ASK'),
+        [turn('assistant', 'b' * call), turn('user', '${'c' * output}END')],
+        2000,
+      );
+      expect(fitted.fold(0, (sum, t) => sum + t['content']!.length),
+          lessThanOrEqualTo(2000));
+      expect(fitted, hasLength(3));
+      expect(fitted[0]['content'], allOf(contains('GOAL'), endsWith('ASK')));
+      expect(fitted[2]['content'], endsWith('END'));
+    }
+    final alone =
+        AgentController.fitTurns([], turn('user', '\u{1F600}' * 3000), [], 2000);
+    expect(alone.single['content']!.length, lessThanOrEqualTo(2000));
+    expect(utf8.decode(utf8.encode(alone.single['content']!)),
+        alone.single['content']);
+  });
+
+  int goals(List<Map<String, String>> turns) =>
+      'ORIGINAL_GOAL'.allMatches(turns.map((t) => t['content']).join()).length;
+
+  test('"continue" keeps the original goal exactly once, also after restarts',
+      () async {
+    var current = agent;
+    Future<void> use() async {
+      // More rounds than the 100 saved messages can hold.
+      for (var round = 0; round < 10; round++) {
+        cloud.replies.addAll([
+          for (var i = 0; i < AgentController.maxAgentSteps; i++)
+            'APP: save x$i', // without html: a step without side effects
+        ]);
+        await current.send(round == 0 ? 'ORIGINAL_GOAL' : 'continue');
+        expect(goals(sent(cloud.requests.length - 1)), 1, reason: '$round');
+        current = AgentController()..onInit();
+      }
+    }
+
+    await use();
+    await current.send('continue');
+    expect(goals(sent(cloud.requests.length - 1)), 1);
+    expect(sent(cloud.requests.length - 1).last['content'],
+        endsWith('continue'));
+    expect(jsonDecode(hive.values['agent_messages'] as String),
+        hasLength(lessThanOrEqualTo(100)));
+
+    // That one was answered, so the next question stands for itself.
+    await current.send('Something else');
+    expect(sent(cloud.requests.length - 1).last['content'], 'Something else');
+  });
+
+  group('stopping while an app is saved', () {
+    late Directory dir;
+    late _Apps apps;
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('agent-app-');
+      apps = Get.put<AppsService>(_Apps(dir)) as _Apps;
+    });
+    tearDown(() => dir.deleteSync(recursive: true));
+
+    Future<void> saveAndStop() async {
+      cloud.replies.add('APP: save Demo\n```html\n<p>new</p>\n```');
+      final run = agent.send('Build it');
+      await apps.reached.future;
+      agent.stop();
+      apps.go.complete();
+      await run;
+    }
+
+    test('before the change leaves the old app', () async {
+      File('${dir.path}/Demo/index.html')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('old');
+      await saveAndStop();
+      expect(File('${dir.path}/Demo/index.html').readAsStringSync(), 'old');
+      expect(Directory('${dir.path}/Demo').listSync(), hasLength(1));
+      expect(agent.messages.last.cmdOutput, 'Stopped by the user.');
+    });
+
+    test('after the change says that the app was saved', () async {
+      apps.pauseAfter = true;
+      await saveAndStop();
+      expect(File('${dir.path}/Demo/index.html').readAsStringSync(),
+          contains('new'));
+      expect(agent.messages.last.content, 'APP: save Demo');
+      expect(agent.messages.last.cmdOutput, startsWith('Saved app "Demo"'));
+    });
   });
 
   group('view', () {

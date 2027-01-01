@@ -228,6 +228,109 @@ void main() {
           File('${studio.models.path}/vae/bad.bin.part').existsSync(), isFalse);
     });
 
+    Future<void> put(String path, String text) async {
+      await File('${root.path}/own/$path').create(recursive: true);
+      await File('${root.path}/own/$path').writeAsString(text);
+    }
+
+    Future<String> read(String path) =>
+        File('${root.path}/own/$path').readAsString();
+
+    test('an update keeps workflows, settings and own nodes', () async {
+      await put('app/main.py', 'old');
+      await put('app/user/default/workflows/a.json', 'mine');
+      await put('app/custom_nodes/mine/node.py', 'mine');
+      await put('app/custom_nodes/shipped.py', 'old');
+      await Link('${root.path}/own/app/custom_nodes/linked').create('mine');
+      await put('tmp/app/main.py', 'new');
+      await put('tmp/app/custom_nodes/shipped.py', 'new');
+      await studio.replaceApp('${root.path}/own/tmp/app');
+      expect(await read('app/main.py'), 'new');
+      expect(await read('app/user/default/workflows/a.json'), 'mine');
+      expect(await read('app/custom_nodes/mine/node.py'), 'mine');
+      expect(await read('app/custom_nodes/linked/node.py'), 'mine');
+      expect(await read('app/custom_nodes/shipped.py'), 'new');
+      expect(Directory('${root.path}/own/app.old').existsSync(), isFalse);
+    });
+
+    test('an update that cannot copy the workflows leaves the old version',
+        () async {
+      await put('app/main.py', 'old');
+      await put('app/user/default/workflows/a.json', 'mine');
+      await put('app/custom_nodes/mine/node.py', 'mine');
+      await put('tmp/app/custom_nodes/shipped.py', 'new');
+      await put('tmp/app/main.py', 'new');
+      final locked = '${root.path}/own/app/user/default/workflows/a.json';
+      await Process.run('chmod', ['000', locked]);
+      await expectLater(studio.replaceApp('${root.path}/own/tmp/app'),
+          throwsA(isA<StudioException>()));
+      await Process.run('chmod', ['600', locked]);
+      expect(await read('app/main.py'), 'old');
+      expect(await read('app/user/default/workflows/a.json'), 'mine');
+    }, skip: !Platform.isLinux);
+
+    test('an update interrupted between the renames is picked up', () async {
+      await put('app.old/user/a.json', 'mine');
+      await put('tmp/app/main.py', 'new');
+      await studio.replaceApp('${root.path}/own/tmp/app');
+      expect(await read('app/main.py'), 'new');
+      expect(await read('app/user/a.json'), 'mine');
+      expect(Directory('${root.path}/own/app.old').existsSync(), isFalse);
+    });
+
+    for (final cancel in [true, false]) {
+      test(
+          'a server that stalls mid-answer ends the run '
+          '${cancel ? 'when cancelled' : 'after the limit'}', () async {
+        final own = '${root.path}/own';
+        final python = await Process.run('which', ['python3']);
+        await put(
+            'app/launch.py',
+            _fakeComfy.replaceFirst('''        else:
+            self.reply({})
+''', '''        elif self.path.startswith('/history'):
+            import time
+            self.send_response(200)
+            self.send_header('Content-Length', '100')
+            self.end_headers()
+            self.wfile.write(b'{')
+            self.wfile.flush()
+            time.sleep(60)
+        else:
+            self.reply({})
+'''));
+        await Directory('$own/venv/bin').create(recursive: true);
+        await Link('$own/venv/bin/python').create('${python.stdout}'.trim());
+        studio.gpu.value = _gpu();
+        studio.phase.value = StudioPhase.stopped;
+        studio.pollTimeout = const Duration(milliseconds: 300);
+        studio.silenceLimit =
+            cancel ? const Duration(hours: 1) : const Duration(seconds: 1);
+        addTearDown(studio.stop);
+        Object? error;
+        final run = studio
+            .generate(StudioModel.flux, prompt: 'x')
+            .then<void>((_) {}, onError: (Object e) => error = e);
+        if (cancel) {
+          while (!studio.status.value.startsWith('Loading')) {
+            if (error != null) fail('Ended before it ran: $error');
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          }
+          await Future<void>.delayed(const Duration(seconds: 1));
+          expect(error, isNull);
+          await studio.cancelGenerate();
+        }
+        await run.timeout(const Duration(seconds: 15));
+        expect(error,
+            cancel ? isA<StudioCancelled>() : isA<StudioException>());
+        expect(studio.generating.value, isFalse);
+        expect(studio.phase.value,
+            cancel ? StudioPhase.ready : StudioPhase.stopped);
+      },
+          skip: !Platform.isLinux,
+          timeout: const Timeout(Duration(seconds: 40)));
+    }
+
     test('cancelling a waiting run ends it and removes the photo copy',
         () async {
       final own = '${root.path}/own';

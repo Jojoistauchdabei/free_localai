@@ -39,6 +39,22 @@ class _ArtifactCardState extends State<ArtifactCard> {
         sandboxId: _sandboxId,
       );
 
+  /// The chat list reuses this state for whatever message comes to stand in
+  /// its place, so a running artifact must not stay when the content changes.
+  @override
+  void didUpdateWidget(ArtifactCard old) {
+    super.didUpdateWidget(old);
+    final otherMessage = old.messageId != widget.messageId;
+    if (otherMessage) _showCode = false;
+    if (otherMessage ||
+        old.artifact.code != widget.artifact.code ||
+        old.artifact.language != widget.artifact.language) {
+      _hasRun = false;
+      _runId++;
+      _console.clear();
+    }
+  }
+
   void _run() {
     Haptics.selectionClick();
     setState(() {
@@ -106,6 +122,7 @@ class _ArtifactCardState extends State<ArtifactCard> {
   Widget build(BuildContext context) {
     final t = AppTokens.of(context);
     final lang = widget.artifact.language;
+    final runId = _runId;
     final label = lang == 'js'
         ? 'JavaScript'
         : lang == 'svg'
@@ -180,7 +197,7 @@ class _ArtifactCardState extends State<ArtifactCard> {
                   html: _html,
                   sandboxId: _sandboxId,
                   onConsole: (line) {
-                    if (!mounted) return;
+                    if (!mounted || runId != _runId) return;
                     setState(() {
                       _console.add(line);
                       if (_console.length > 20) _console.removeAt(0);

@@ -559,6 +559,47 @@ void main() {
       );
     });
 
+    test('Windows adapter names are recognized', () {
+      LinkType link(String name, [String? address = '192.168.1.5']) =>
+          MeshLogic.interfaceLink(name, address, 'windows');
+      expect(link('Wi-Fi'), LinkType.wifi);
+      expect(link('WLAN 2'), LinkType.wifi);
+      expect(link('Drahtlosnetzwerkverbindung'), LinkType.wifi);
+      expect(link('Ethernet'), LinkType.ethernet);
+      expect(link('LAN-Verbindung'), LinkType.ethernet);
+      expect(link('Local Area Connection'), LinkType.ethernet);
+      expect(link('Tailscale', '100.64.0.1'), LinkType.tailscale);
+      expect(link('Mobilfunk'), LinkType.cellular);
+      expect(link('vEthernet (WSL)', '172.20.0.1'), LinkType.unknown);
+    });
+
+    test('Linux and phone interfaces keep their meaning', () {
+      LinkType link(String name, String platform) =>
+          MeshLogic.interfaceLink(name, '192.168.1.5', platform);
+      expect(link('wlp5s0', 'linux'), LinkType.wifi);
+      expect(link('enp4s0', 'linux'), LinkType.ethernet);
+      expect(link('docker0', 'linux'), LinkType.unknown);
+      expect(link('wlan0', 'android'), LinkType.wifi);
+      expect(link('rmnet_data0', 'android'), LinkType.cellular);
+      expect(link('en0', 'ios'), LinkType.wifi);
+      expect(link('pdp_ip0', 'ios'), LinkType.cellular);
+    });
+
+    test('the LAN address wins over containers and tunnels in any order', () {
+      const all = [
+        (name: 'docker0', address: '172.17.0.1'),
+        (name: 'tailscale0', address: '100.64.0.1'),
+        (name: 'wg0', address: '10.8.0.2'),
+        (name: 'enp4s0', address: '192.168.1.5'),
+      ];
+      expect(MeshLogic.lanAddress(all, 'linux'), '192.168.1.5');
+      expect(MeshLogic.lanAddress(all.reversed, 'linux'), '192.168.1.5');
+      expect(
+          MeshLogic.lanAddress(
+              const [(name: 'rmnet0', address: '10.1.2.3')], 'android'),
+          isNull);
+    });
+
     test('cluster on a wifi link contributes fully', () {
       final policy = MeshLogic.localPolicy(
           mobileLink: false, clusterEnabled: true);
@@ -670,6 +711,24 @@ void main() {
         ),
         'a',
       );
+    });
+
+    test('a chosen master that is switched off is not brought back', () {
+      String? follow(String? claimed, {String by = 'peer', int since = 50}) =>
+          MeshLogic.resolveMaster(
+            selfId: 'me',
+            selfSinceMs: 100,
+            currentMasterId: 'me',
+            claimedMasterId: claimed,
+            claimedById: by,
+            preferredId: 'off',
+            claimedSinceMs: since,
+            offlineIds: const {'off'},
+          );
+      expect(follow('off'), 'me', reason: 'the peer still follows it');
+      expect(follow('me'), 'me');
+      expect(follow('peer'), 'peer', reason: 'the normal order decides');
+      expect(follow('off', by: 'off'), 'off', reason: 'it is back');
     });
 
     test('two masters agree on the earliest-joined one, not on each other', () {

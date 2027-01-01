@@ -21,6 +21,7 @@ import 'package:privatelm/services/computer/local_brain.dart';
 import 'package:privatelm/services/generation_handle.dart';
 import 'package:privatelm/services/hive_service.dart';
 import 'package:privatelm/services/inference_service.dart';
+import 'package:privatelm/services/model_finder.dart';
 import 'package:privatelm/services/computer/uinput_device.dart';
 import 'package:privatelm/widgets/computer_button.dart';
 
@@ -29,6 +30,7 @@ final _pixel = img.encodePng(img.Image(width: 1, height: 1));
 class FakeDesktop implements Desktop {
   final calls = <String>[];
   Completer<String>? hang;
+  Completer<void>? moving;
   bool cancelled = false;
 
   @override
@@ -38,8 +40,11 @@ class FakeDesktop implements Desktop {
   @override
   Future<Uint8List> screenshot(ScreenRegion v) async => _pixel;
   @override
-  Future<void> move(double x, double y) async =>
-      calls.add('move ${x.toStringAsFixed(3)} ${y.toStringAsFixed(3)}');
+  Future<void> move(double x, double y) async {
+    calls.add('move ${x.toStringAsFixed(3)} ${y.toStringAsFixed(3)}');
+    await moving?.future;
+  }
+
   @override
   Future<void> click({String button = 'left', int count = 1}) async =>
       calls.add('click $button $count');
@@ -162,7 +167,12 @@ class FakeModels extends GetxController implements ModelController {
   @override
   bool isDownloaded(String filename) => downloadedFiles.contains(filename);
   @override
-  bool isVisionFileReady(AiModel model) => visionFile;
+  final foundModels = <String, FoundModel>{}.obs;
+  @override
+  FoundModel? foundModel(String filename) => foundModels[filename];
+  @override
+  bool isVisionFileReady(AiModel model) =>
+      model.hasVisionProjector && visionFile;
   @override
   String modelSizeLabel(AiModel model) => '986 MB';
   @override
@@ -189,6 +199,14 @@ class FakeBrain implements ComputerBrain {
     return replies[
         seen.length <= replies.length ? seen.length - 1 : replies.length - 1];
   }
+}
+
+class _WaitingBrain extends FakeBrain {
+  _WaitingBrain(this.reply) : super(const []);
+  final Completer<String> reply;
+  @override
+  Future<String> next(List<Map<String, String>> messages, Uint8List i) =>
+      reply.future;
 }
 
 const done = '{"thought":"","action":"done","text":"Fertig"}';
@@ -334,6 +352,26 @@ void main() {
       expect(agent.running, isFalse);
     });
 
+    test('a stopped step does not go on in the next task', () async {
+      desktop.moving = Completer();
+      final first = agent.run(
+          'x',
+          FakeBrain(['{"action":"click","x":1,"y":1}']),
+          ComputerPolicy.autonomous);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      agent.stop();
+      await first;
+      final brain = Completer<String>();
+      final second =
+          agent.run('y', _WaitingBrain(brain), ComputerPolicy.autonomous);
+      await pumpEventQueue();
+      desktop.moving!.complete();
+      await pumpEventQueue();
+      brain.complete(done);
+      await second;
+      expect(desktop.calls.where((c) => c.startsWith('click')), isEmpty);
+    });
+
     test('scrolling and waiting may repeat', () async {
       const step = '{"action":"scroll","direction":"down"}';
       final brain = FakeBrain([for (var i = 0; i < 6; i++) step, done]);
@@ -373,12 +411,15 @@ void main() {
       tool('wl-copy',
           r'[ "$1" = --primary ] && cat > primary || cat > clip; echo >> writes');
       tool('wl-paste', r'''
+file=clip
+[ "$1" = --primary ] && { file=primary; shift; }
 if [ "$1" = --list-types ]; then
   echo "text/plain;charset=utf-8"
 else
-  cat clip
+  cat $file
 fi''');
       File('${dir.path}/clip').writeAsStringSync('mine');
+      File('${dir.path}/primary').writeAsStringSync('selected');
       // The display does not exist, so the real tools could do nothing.
       desktop = LinuxDesktop(
           toolTimeout: const Duration(seconds: 2),
@@ -395,9 +436,16 @@ fi''');
       dir.deleteSync(recursive: true);
     });
 
-    test('typing pastes and puts the clipboard back', () async {
+    test('typing pastes and puts both clipboards back', () async {
+      tool('wl-copy', r'''
+file=clip
+[ "$1" = --primary ] && file=primary
+cat > $file
+echo "$file $(cat $file)" >> log''');
       await desktop.type('hello\n');
-      expect(read('primary'), 'hello');
+      expect(read('log').trim().split('\n'),
+          ['primary hello', 'clip hello', 'primary selected', 'clip mine']);
+      expect(read('primary'), 'selected');
       expect(read('clip'), 'mine');
       expect(input.chords, [
         [42, 110],
@@ -437,6 +485,22 @@ exit 0''');
       expect(File('${dir.path}/writes').existsSync(), isFalse);
       expect(read('clip'), 'mine');
       expect(input.chords, isEmpty);
+    });
+
+    test('a stop while the process starts ends it', () async {
+      for (final step in [
+        () => desktop.shell('sleep 0.3; touch ran'),
+        () => desktop.open('computer-test:x'),
+      ]) {
+        tool('xdg-open', 'sleep 0.3; touch ran');
+        final stopped = expectLater(step(), throwsStateError);
+        desktop.cancel(); // Process.start has not returned yet.
+        await stopped;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(File('${dir.path}/ran').existsSync(), isFalse);
+      // The next task is not affected.
+      expect(await desktop.shell('echo ok'), contains('ok'));
     });
 
     test('only the beginning of a launcher error is kept', () async {
@@ -533,6 +597,38 @@ exit 0''');
       final missing = await findLocalVision();
       expect(missing.options, isEmpty);
       expect(missing.note, contains('Download the vision file of Qwen2-VL'));
+    });
+
+    test('offers a model whose vision file lies next to it on another drive',
+        () async {
+      final models = FakeModels()..visionFile = false;
+      Get.put<ModelController>(models);
+      void add(String name, {bool available = true, bool vision = true}) {
+        models.downloadedFiles.add(name);
+        models.availableModels.add(AiModel(
+            name: name,
+            filename: name,
+            url: '',
+            size: '',
+            description: '',
+            template: 'chatml'));
+        models.foundModels[name] = FoundModel(
+            name: name,
+            path: '/nas/$name',
+            size: 1,
+            modified: DateTime(2027),
+            location: 'NAS',
+            available: available,
+            companions: [if (vision) '/nas/mmproj-F16.gguf']);
+      }
+
+      add('eyes.gguf');
+      add('offline.gguf', available: false);
+      add('text.gguf', vision: false);
+      final option = (await findLocalVision()).options.single;
+      expect(option.label, contains('eyes.gguf'));
+      await option.load();
+      expect(models.loaded, 'eyes.gguf');
     });
 
     testWidgets('a small context is raised on request, then it comes first',

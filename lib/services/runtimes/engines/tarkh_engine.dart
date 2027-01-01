@@ -26,6 +26,9 @@ typedef TarkhConnectionSnapshot = ({
 /// Modell nutzen, ohne es jeweils herunterzuladen – das Modell liegt nur
 /// einmal auf dem Host-Gerät.
 class TarkhEngine extends RuntimeEngine {
+  /// Tells our DeepSeek backend that a `replacement` event is understood.
+  static const revisionsHeader = 'x-privatelm-revisions';
+
   TarkhEngine({
     String? baseUrl,
     String? apiKey,
@@ -459,6 +462,7 @@ class TarkhEngine extends RuntimeEngine {
           handle?.countToken();
           onToken?.call(token);
         },
+        onTruncated: () => handle?.truncated = true,
       );
     } finally {
       unregister?.call();
@@ -475,6 +479,7 @@ class TarkhEngine extends RuntimeEngine {
     required int maxTokens,
     required double temperature,
     required void Function(String token) onToken,
+    required void Function() onTruncated,
   }) async {
     final endpoint = baseUrl;
     final credential = apiKey;
@@ -522,6 +527,7 @@ class TarkhEngine extends RuntimeEngine {
     final buffer = StringBuffer();
     var tokenCount = 0;
     var finished = false;
+    var truncated = false;
     _activeConnections++;
     try {
       final payload = utf8.encode(
@@ -537,6 +543,7 @@ class TarkhEngine extends RuntimeEngine {
         final request = await client.postUrl(uri).timeout(_timeout);
         request.followRedirects = false;
         request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+        request.headers.set(revisionsHeader, '1');
         if (credential.isNotEmpty) {
           request.headers.set(
             HttpHeaders.authorizationHeader,
@@ -596,6 +603,7 @@ class TarkhEngine extends RuntimeEngine {
             choices is List && choices.isNotEmpty ? choices.first : null;
         final message = choice is Map ? choice['message'] : null;
         addContent(message is Map ? message['content'] : null);
+        truncated = choice is Map && choice['finish_reason'] == 'length';
         finished = true;
       } else {
         final lines = StreamIterator(
@@ -618,11 +626,19 @@ class TarkhEngine extends RuntimeEngine {
           if (decoded is! Map) continue;
           final error = decoded['error'];
           if (error != null) throw StateError('Tarkh: $error');
+          // Our DeepSeek backend revised text that it had already sent.
+          if (decoded['replacement'] case final String text) {
+            buffer
+              ..clear()
+              ..write(text);
+            continue;
+          }
           final choices = decoded['choices'];
           if (choices is! List || choices.isEmpty) continue;
           final choice = choices.first;
           if (choice is! Map) continue;
           if (choice['finish_reason'] != null) finished = true;
+          if (choice['finish_reason'] == 'length') truncated = true;
           final delta = choice['delta'];
           addContent(delta is Map ? delta['content'] : null);
         }
@@ -639,9 +655,15 @@ class TarkhEngine extends RuntimeEngine {
       final seconds = stopwatch.elapsedMicroseconds / 1000000.0;
       _lastSpeed = seconds > 0 && tokenCount > 0 ? tokenCount / seconds : 0;
       lastTokensPerSecond.value = _lastSpeed;
-      return finished
-          ? buffer.toString()
-          : '${buffer.toString()}\n\n⚠️ The answer was cut off.';
+      if (truncated) {
+        onTruncated();
+        return '$buffer\n\n⚠️ The answer was cut off at the token limit.';
+      }
+      if (!finished) {
+        onTruncated();
+        return '$buffer\n\n⚠️ The answer was cut off.';
+      }
+      return buffer.toString();
     } catch (e) {
       if (run.isCancelled) {
         // The next waiting chat only gets its turn now.

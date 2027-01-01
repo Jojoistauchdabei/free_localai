@@ -295,3 +295,84 @@ test('editing the key while generating keeps the generating status', async () =>
   ui.send.onclick();
   await pending;
 });
+
+// A stand-in for the transformers.js runtime. WebGPU mode runs the real page
+// code; only the import from the CDN is replaced.
+async function webGpuClient({ load = async () => {}, answer }) {
+  const devices = [];
+  const runtime = {
+    env: {},
+    InterruptableStoppingCriteria: class { interrupt() { this.stopped = true; } },
+    TextStreamer: class { constructor(_, opts) { this.write = opts.callback_function; } },
+    pipeline: async (_, model, { device }) => {
+      devices.push(device);
+      await load();
+      return Object.assign((_, opts) => answer(device, opts), { tokenizer: {} });
+    },
+  };
+  const source = script.replace('await import(CDN)', 'runtime');
+  assert.notEqual(source, script);
+  const element = () => ({
+    value: '', textContent: '', style: {}, classList: { add() {}, remove() {}, toggle() {} },
+    querySelector() {}, appendChild() {}, focus() {}, addEventListener() {},
+  });
+  const ui = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], element()]));
+  ui.model.value = 'org/model';
+  const saved = new Map([['plm.mode', JSON.stringify('webgpu')]]);
+  new Function('document', 'localStorage', 'fetch', 'console', 'navigator', 'runtime', source)(
+    { getElementById: id => ui[id], createElement: element },
+    { getItem: key => saved.get(key) ?? null, setItem: (key, val) => saved.set(key, val) },
+    async () => ({ json: async () => ({ data: [] }) }),
+    { error() {}, warn() {}, log() {} },
+    { gpu: { requestAdapter: async () => ({}) } },
+    runtime,
+  );
+  ui.input.value = 'two';
+  return { ui, devices, history: () => JSON.parse(saved.get('plm.hist.webgpu')) };
+}
+
+test('WebGPU: Stop ends a running answer', async () => {
+  const { ui, history } = await webGpuClient({
+    answer: async (_, { streamer, stopping_criteria }) => {
+      for (let i = 0; i < 50 && !stopping_criteria.stopped; i++) {
+        streamer.write('x');
+        await new Promise(resolve => setTimeout(resolve, 2));
+      }
+    },
+  });
+  const pending = ui.send.onclick();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(!ui.send.disabled);
+  ui.send.onclick();
+  await pending;
+  assert.ok(history()[1].content.length < 50);
+});
+
+test('WebGPU: Stop while the model loads skips the answer', async () => {
+  let loaded;
+  let answers = 0;
+  const { ui, history } = await webGpuClient({
+    load: () => new Promise(resolve => { loaded = resolve; }),
+    answer: async () => { answers++; },
+  });
+  const pending = ui.send.onclick();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  ui.send.onclick();
+  assert.match(ui.status.innerHTML, /Stopping/);
+  loaded();
+  await pending;
+  assert.equal(answers, 0);
+  assert.match(history()[1].content, /stopped/);
+});
+
+test('WebGPU: a failed GPU session is retried on the CPU, without its text', async () => {
+  const { ui, devices, history } = await webGpuClient({
+    answer: async (device, { streamer }) => {
+      streamer.write(device === 'webgpu' ? 'broken' : 'fine');
+      if (device === 'webgpu') throw new Error('no adapter');
+    },
+  });
+  await ui.send.onclick();
+  assert.deepEqual(devices, ['webgpu', 'wasm']);
+  assert.equal(history()[1].content, 'fine');
+});

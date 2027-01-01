@@ -24,6 +24,34 @@ const _limits = {
   'maxItems': {'array'},
 };
 
+const _types = {
+  'object',
+  'array',
+  'number',
+  'integer',
+  'string',
+  'boolean',
+  'null'
+};
+
+// Describe a value without limiting it. `format` is one of them: JSON Schema
+// does not require a check, and the bridge applies the formats it knows.
+const _notes = {
+  'description',
+  'title',
+  'format',
+  'default',
+  'examples',
+  'deprecated',
+  'readOnly',
+  'writeOnly',
+  r'$schema',
+  r'$id',
+  r'$comment',
+};
+
+const _unions = {'anyOf', 'oneOf'};
+
 // Only accept schema constraints that we can enforce on both sides of the bridge.
 void _schema(JsonObject s, {int depth = 0}) {
   if (depth > 16 ||
@@ -33,42 +61,55 @@ void _schema(JsonObject s, {int depth = 0}) {
             'required',
             'additionalProperties',
             'items',
-            'description',
             'enum',
-            'title'
+            'const',
           }.contains(k) &&
+          !_notes.contains(k) &&
+          !_unions.contains(k) &&
           !_limits.containsKey(k))) {
     _invalid();
   }
-  final type = s['type'];
-  if (!const {
-        'object',
-        'array',
-        'number',
-        'integer',
-        'string',
-        'boolean',
-        'null'
-      }.contains(type) ||
-      (depth == 0 && type != 'object')) {
-    _invalid();
-  }
-  for (final key in ['description', 'title']) {
+  for (final key in ['description', 'title', 'format']) {
     if (s.containsKey(key) && s[key] is! String) _invalid();
+  }
+  final union = _unions.where(s.containsKey).firstOrNull;
+  if (union != null) {
+    final options = s[union];
+    // The bridge does not read anything next to the options.
+    if (depth == 0 ||
+        options is! List ||
+        options.isEmpty ||
+        s.keys.any((k) => k != union && !_notes.contains(k))) {
+      _invalid();
+    }
+    for (final option in options) {
+      _schema(_map(option), depth: depth + 1);
+    }
+    return;
+  }
+  // Without a type any value fits.
+  final type = s['type'];
+  final types = type is List ? type : [if (s.containsKey('type')) type];
+  if (type is List && type.isEmpty ||
+      !types.every(_types.contains) ||
+      types.toSet().length != types.length ||
+      depth == 0 && type != 'object') {
+    _invalid();
   }
   for (final limit in _limits.entries.where((e) => s.containsKey(e.key))) {
     final value = s[limit.key];
-    if (!limit.value.contains(type) ||
+    if (!types.any(limit.value.contains) ||
         value is! num ||
         !value.isFinite ||
-        (type == 'string' || type == 'array') &&
-            (value is! int || value < 0)) {
+        !limit.value.contains('number') && (value is! int || value < 0)) {
       _invalid();
     }
   }
-  if (s.containsKey('items') && type != 'array') _invalid();
-  if (type == 'array') _schema(_map(s['items']), depth: depth + 1);
-  if (type == 'object') {
+  if (s.containsKey('items')) {
+    if (!types.contains('array')) _invalid();
+    _schema(_map(s['items']), depth: depth + 1);
+  }
+  if (types.contains('object')) {
     final props = _map(
         s.containsKey('properties') ? s['properties'] : <String, dynamic>{});
     for (final child in props.values) {
@@ -77,48 +118,75 @@ void _schema(JsonObject s, {int depth = 0}) {
     final required = s.containsKey('required') ? s['required'] : [];
     if (required is! List ||
         required.toSet().length != required.length ||
-        required.any((key) => !props.containsKey(key)) ||
-        (s.containsKey('additionalProperties') &&
-            s['additionalProperties'] is! bool)) {
+        required.any((key) => !props.containsKey(key))) {
       _invalid();
+    }
+    final others = s['additionalProperties'];
+    if (s.containsKey('additionalProperties') && others is! bool) {
+      _schema(_map(others), depth: depth + 1);
     }
   } else if (['properties', 'required', 'additionalProperties']
       .any(s.containsKey)) {
     _invalid();
   }
-  if (s.containsKey('enum')) {
-    final options = s['enum'];
-    if (options is! List ||
-        options.isEmpty ||
-        type == 'array' ||
-        type == 'object') {
-      _invalid();
-    }
-    for (final option in options) {
-      _check({'type': type}, option);
-    }
+  final options = s['enum'];
+  if (s.containsKey('enum') && (options is! List || options.isEmpty)) {
+    _invalid();
+  }
+  for (final option in [
+    ...?(options as List?),
+    if (s.containsKey('const')) s['const'],
+  ]) {
+    if (option is List || option is Map) _invalid();
+    _check({if (type != null) 'type': type}, option);
+  }
+}
+
+bool _fits(JsonObject s, dynamic v) {
+  try {
+    _check(s, v);
+    return true;
+  } on FormatException {
+    return false;
   }
 }
 
 void _check(JsonObject s, dynamic v) {
   if (s.containsKey('enum') && !(s['enum'] as List).contains(v)) _invalid();
-  switch (s['type']) {
+  if (s.containsKey('const') && s['const'] != v) _invalid();
+  final any = s['anyOf'] as List?;
+  if (any != null && !any.any((option) => _fits(option, v))) _invalid();
+  final one = s['oneOf'] as List?;
+  if (one != null && one.where((option) => _fits(option, v)).length != 1) {
+    _invalid();
+  }
+  final type = s['type'];
+  if (type == null) return;
+  if (type is List) {
+    if (!type.any((t) => _fits({...s, 'type': t}, v))) _invalid();
+    return;
+  }
+  switch (type) {
     case 'object':
       final obj = _map(v);
       final props = s['properties'] as JsonObject? ?? {};
       for (final key in s['required'] ?? []) {
         if (!obj.containsKey(key)) _invalid();
       }
+      final others = s['additionalProperties'];
       for (final entry in obj.entries) {
         if (props.containsKey(entry.key)) {
           _check(props[entry.key], entry.value);
-        } else if (s['additionalProperties'] == false) {
+        } else if (others == false) {
           _invalid();
+        } else if (others is JsonObject) {
+          _check(others, entry.value);
         }
       }
     case 'array':
       if (v is! List) _invalid();
       _checkSize(v.length, s['minItems'], s['maxItems']);
+      if (s['items'] == null) return;
       for (final item in v) {
         _check(s['items'], item);
       }

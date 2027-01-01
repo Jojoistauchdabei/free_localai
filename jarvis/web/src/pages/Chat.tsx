@@ -48,6 +48,9 @@ export default function Chat() {
   const fullRef = useRef("");
   const recRef = useRef<any>(null);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  // Die sichtbare Unterhaltung. Jeder Wechsel legt ein neues Objekt an, damit
+  // ein laufender Stream erkennt, ob seine Nachrichten noch angezeigt werden.
+  const viewRef = useRef<{ session: number | null }>({ session: null });
 
   const stopSpeech = () => {
     window.speechSynthesis?.cancel();
@@ -83,14 +86,29 @@ export default function Chat() {
     setErr("");
     setBusy(true);
     fullRef.current = "";
+    const view = { session };
+    viewRef.current = view;
+    let sid = session;
+    const visible = () => viewRef.current === view;
+    const fail = (text: string) => setErr(visible() ? text : `Andere Unterhaltung: ${text}`);
     setMsgs((m) => [...m, { role: "user", content: text }, { role: "assistant", content: "" }]);
     try {
       await streamChat(
         text,
         session,
         (e) => {
-          if (e.type === "start") {
-            setSession(e.session_id ?? null);
+          if (e.type === "start") sid = e.session_id ?? null;
+          if (e.type === "error") {
+            fail(e.error || "Fehler");
+          } else if (!visible()) {
+            // Der Server speichert die Antwort in ihrer Sitzung.
+            if (e.type === "done") {
+              loadSessions();
+              if (sid !== null && viewRef.current.session === sid) openSession(sid);
+            }
+          } else if (e.type === "start") {
+            view.session = sid;
+            setSession(sid);
             setModel(e.model ?? "");
           } else if (e.type === "delta") {
             fullRef.current += e.text || "";
@@ -112,8 +130,6 @@ export default function Chat() {
               copy[copy.length - 1] = { ...last, content: last.content + `⚙️ ${e.name}(${JSON.stringify(e.args ?? {})})\n` };
               return copy;
             });
-          } else if (e.type === "error") {
-            setErr(e.error || "Fehler");
           } else if (e.type === "done") {
             loadSessions();
             if (tts && fullRef.current) {
@@ -139,7 +155,7 @@ export default function Chat() {
         true,
       );
     } catch (e) {
-      setErr(String(e));
+      fail(String(e));
     } finally {
       setBusy(false);
     }
@@ -189,11 +205,25 @@ export default function Chat() {
     }
   };
 
-  const openSession = async (sid: number) => {
-    const history = await api.get(`/api/sessions/${sid}`);
+  const show = (sid: number | null) => {
+    const view = { session: sid };
+    viewRef.current = view;
     setSession(sid);
-    setMsgs(history.map((h: any) => ({ role: h.role, content: h.content })));
+    setMsgs([]);
+    setErr("");
+    return view;
+  };
+
+  const openSession = async (sid: number) => {
+    const view = show(sid);
     setShowSessions(false);
+    try {
+      const history = await api.get(`/api/sessions/${sid}`);
+      if (viewRef.current !== view) return;
+      setMsgs(history.map((h: any) => ({ role: h.role, content: h.content })));
+    } catch (e) {
+      if (viewRef.current === view) setErr(String(e));
+    }
   };
 
   const last = msgs.length - 1;
@@ -205,10 +235,7 @@ export default function Chat() {
           ☰ Verlauf
         </button>
         <button
-          onClick={() => {
-            setSession(null);
-            setMsgs([]);
-          }}
+          onClick={() => show(null)}
           className="rounded-lg border border-[#1f2a37] px-2 py-1 text-[11px] text-gray-300"
         >
           + Neu

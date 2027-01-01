@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
 import 'package:path_provider/path_provider.dart';
@@ -41,6 +42,18 @@ class _ImageViewerState extends State<ImageViewer> {
   Future<void> _download() async {
     setState(() => _isSaving = true);
     try {
+      if (Platform.isLinux) {
+        // No gallery here: ask for a place instead.
+        final path = await FilePicker.saveFile(
+          dialogTitle: 'Save image',
+          fileName: 'privatelm_${DateTime.now().millisecondsSinceEpoch}.png',
+          bytes: _bytes,
+        );
+        if (path != null && mounted) {
+          showToast('Saved', path, tone: ToastTone.success);
+        }
+        return;
+      }
       // Request permission if needed
       final hasAccess = await Gal.hasAccess();
       if (!hasAccess && !await Gal.requestAccess()) {
@@ -135,13 +148,16 @@ class _ImageViewerState extends State<ImageViewer> {
                       isLoading: _isSaving,
                       onTap: _download,
                     ),
-                    const SizedBox(width: 10),
-                    _ChromeButton(
-                      icon: Icons.ios_share_rounded,
-                      tooltip: 'Share',
-                      isLoading: _isSharing,
-                      onTap: _share,
-                    ),
+                    // share_plus cannot share files on Linux.
+                    if (!Platform.isLinux) ...[
+                      const SizedBox(width: 10),
+                      _ChromeButton(
+                        icon: Icons.ios_share_rounded,
+                        tooltip: 'Share',
+                        isLoading: _isSharing,
+                        onTap: _share,
+                      ),
+                    ],
                   ],
                 ),
               ),

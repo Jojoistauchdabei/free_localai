@@ -159,17 +159,27 @@ class MeshDiscovery {
       } catch (_) {}
       return;
     }
-    final targets = <InternetAddress>[InternetAddress('255.255.255.255')];
-    for (final address in await _refreshLocalAddresses()) {
-      final parts = address.split('.');
-      if (parts.length != 4) continue;
-      targets.add(InternetAddress('${parts[0]}.${parts[1]}.${parts[2]}.255'));
-    }
-    for (final t in targets.toSet()) {
+    final addresses = await _refreshLocalAddresses();
+    for (final t in broadcastTargets(addresses, PlatformCaps.current)) {
       try {
         socket.send(payload, t, port);
       } catch (_) {}
     }
+  }
+
+  /// Where announcements are broadcast to. Empty on iOS: it refuses broadcasts
+  /// without an entitlement that Apple grants on request only, and the failed
+  /// send would make Dart close the socket and end the subnet scan with it.
+  /// iOS devices are found by that scan, in both directions.
+  static Set<InternetAddress> broadcastTargets(
+      List<String> localAddresses, String platform) {
+    if (platform == 'ios') return const {};
+    return {
+      InternetAddress('255.255.255.255'),
+      for (final address in localAddresses)
+        if (address.split('.') case [final a, final b, final c, _])
+          InternetAddress('$a.$b.$c.255'),
+    };
   }
 
   Map<String, dynamic> _payload() {

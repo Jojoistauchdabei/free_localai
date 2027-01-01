@@ -27,9 +27,11 @@ import '../services/mesh_service.dart';
 import '../services/cloud_service.dart';
 import '../services/agent_mesh_service.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
+import '../services/stop_sequence_filter.dart';
 import '../services/system_ai_service.dart';
 import '../services/system_ai_notification_service.dart';
 import '../services/t3_agent_service.dart';
+import '../services/tarkh_context.dart';
 import '../services/local_image_service.dart';
 import '../services/app_log_service.dart';
 import '../services/image_generation_notification_service.dart';
@@ -87,6 +89,13 @@ class _ChatRun {
 
   double? get tokensPerSecond =>
       handle.tokensPerSecond > 0 ? handle.tokensPerSecond : null;
+}
+
+/// One series of images. It belongs to the chat it was started in.
+class _BatchRun {
+  _BatchRun(this.sessionId);
+  final String sessionId;
+  bool cancelled = false;
 }
 
 class ChatController extends GetxController {
@@ -161,8 +170,7 @@ class ChatController extends GetxController {
   ScrollPosition? _lastScrollPosition;
   double _lastScrollPixels = 0;
   bool _scrollListenerAttached = false;
-  bool _batchCancelled = false;
-  String? _batchSessionId;
+  _BatchRun? _batch;
 
   /// Scaled copies made by the app. Only these may be deleted: on desktop the
   /// pickers return the user's original file.
@@ -390,9 +398,8 @@ class ChatController extends GetxController {
   /// Opens a chat. Answers in other chats keep generating.
   void openChat(String sessionId) {
     cancelDictation();
-    if (_batchSessionId != null && _batchSessionId != sessionId) {
-      _batchCancelled = true; // a batch types into the open chat
-    }
+    // A batch sends to the open chat.
+    if (_batch?.sessionId != sessionId) _batch?.cancelled = true;
     currentSessionId.value = sessionId;
     final session = sessions.firstWhereOrNull((s) => s.id == sessionId);
     currentWorkspaceId.value = session?.workspaceId;
@@ -409,7 +416,7 @@ class ChatController extends GetxController {
   void deleteChat(String sessionId) {
     final run = _runs[sessionId];
     if (run != null) _stopRun(run, keepPartial: false);
-    if (_batchSessionId == sessionId) _batchCancelled = true;
+    if (_batch?.sessionId == sessionId) _batch?.cancelled = true;
     _hive.deleteSession(sessionId);
     if (Get.isRegistered<T3AgentService>()) {
       unawaited(Get.find<T3AgentService>().forgetChat(sessionId));
@@ -624,6 +631,10 @@ class ChatController extends GetxController {
       selectedImagePath.value = null;
       selectedImageBase64.value = null;
 
+      if (Get.find<SettingsController>().inferenceMode.value == 'tarkh') {
+        await TarkhContext.refresh();
+      }
+
       if (fileType == 'pdf' || fileType == 'docx') {
         final path = file.path;
         if (path != null) {
@@ -703,8 +714,7 @@ class ChatController extends GetxController {
           : s.contextSize.value;
       if (ctx > 0) limit = (ctx * 2).clamp(2000, 12000).toInt();
     } else if (s.inferenceMode.value == 'tarkh') {
-      // quanta_core läuft standardmäßig mit 2048 Kontext.
-      limit = 6000;
+      limit = (TarkhContext.tokens * 2).clamp(2000, 12000).toInt();
     }
     return limit;
   }
@@ -753,6 +763,8 @@ class ChatController extends GetxController {
 
   Future<void> generateBatch() async {
     if (batchPrompts.isEmpty || isLoading.value || isStreaming.value) return;
+    // Between two images the chat is not loading, but still taken.
+    if (!(_batch?.cancelled ?? true)) return;
 
     // Copy the list to avoid concurrent modification issues
     final promptsToRun = List<String>.from(batchPrompts);
@@ -760,16 +772,17 @@ class ChatController extends GetxController {
     lastBatchImagesBase64.clear();
 
     final generatedImagesBase64 = <String>[];
-    _batchCancelled = false;
     if (currentSessionId.value.isEmpty) createNewChat();
-    _batchSessionId = currentSessionId.value;
+    final batch = _batch = _BatchRun(currentSessionId.value);
+    bool ended() =>
+        batch.cancelled || currentSessionId.value != batch.sessionId;
 
     for (final prompt in promptsToRun) {
-      if (_batchCancelled) break;
-      textController.text = prompt;
-      // sendMessage() returns once this prompt's generation has finished.
-      await sendMessage();
-      if (_batchCancelled) break; // User tapped stop
+      if (ended()) break;
+      // Returns once this prompt's generation has finished. The composer
+      // stays with the user, who may be typing already.
+      await _sendMessage(batchPrompt: prompt);
+      if (ended()) break; // User tapped stop or opened another chat
 
       // Capture generated image
       final lastMsg = messages.lastOrNull;
@@ -783,7 +796,8 @@ class ChatController extends GetxController {
       await Future.delayed(const Duration(milliseconds: 1000));
     }
 
-    _batchSessionId = null;
+    if (!identical(_batch, batch)) return; // a newer batch shows its images
+    _batch = null;
     if (generatedImagesBase64.isNotEmpty) {
       lastBatchImagesBase64.value = generatedImagesBase64;
     }
@@ -829,23 +843,26 @@ class ChatController extends GetxController {
 
   Future<void> sendMessage() => _sendMessage();
 
-  Future<void> _sendMessage({bool cloudReady = false}) async {
+  /// [batchPrompt] is sent instead of the composer's text and attachment.
+  Future<void> _sendMessage(
+      {bool cloudReady = false, String? batchPrompt}) async {
     if (isLoading.value || isStreaming.value) return;
 
-    final text = textController.text.trim();
-    final hasAttachment =
-        selectedImagePath.value != null || selectedFileName.value != null;
+    final fromComposer = batchPrompt == null;
+    final text = (batchPrompt ?? textController.text).trim();
+    final hasAttachment = fromComposer &&
+        (selectedImagePath.value != null || selectedFileName.value != null);
     if (text.isEmpty && !hasAttachment) return;
     if (!cloudReady &&
         Get.find<SettingsController>().inferenceMode.value == 'cloud' &&
         !await _prepareCloudChat()) return;
-    final fileName = selectedFileName.value;
-    final fileContent = selectedFileContent.value;
-    final filePath = selectedFilePath.value;
-    final fileType = selectedFileType.value;
-    final fileSize = selectedFileSize.value;
-    final imagePath = selectedImagePath.value;
-    final imageBase64 = selectedImageBase64.value;
+    final fileName = fromComposer ? selectedFileName.value : null;
+    final fileContent = fromComposer ? selectedFileContent.value : null;
+    final filePath = fromComposer ? selectedFilePath.value : null;
+    final fileType = fromComposer ? selectedFileType.value : null;
+    final fileSize = fromComposer ? selectedFileSize.value : 0;
+    final imagePath = fromComposer ? selectedImagePath.value : null;
+    final imageBase64 = fromComposer ? selectedImageBase64.value : null;
     final visibleText =
         text.isEmpty ? _defaultAttachmentPrompt(fileType) : text;
     final effectiveText = (fileContent != null && fileContent.trim().isNotEmpty)
@@ -870,6 +887,10 @@ class ChatController extends GetxController {
       try {
         imgBase64 = base64Encode(await File(imagePath).readAsBytes());
       } catch (_) {}
+    }
+
+    if (Get.find<SettingsController>().inferenceMode.value == 'tarkh') {
+      await TarkhContext.refresh(); // limits the workspace text
     }
 
     // Another chat was opened meanwhile: the draft stays in the composer.
@@ -897,10 +918,12 @@ class ChatController extends GetxController {
 
     // Clear input preview UI state — but KEEP the physical file on disk
     // because the native inference engine needs to read it during generation.
-    textController.clear();
-    inputText.value = '';
-    clearImage(deleteFile: false); // Reset visual fields, do NOT delete file!
-    clearFile();
+    if (fromComposer) {
+      textController.clear();
+      inputText.value = '';
+      clearImage(deleteFile: false); // Reset visual fields, do NOT delete file!
+      clearFile();
+    }
     _scrollToBottom(force: true);
 
     // Update session title (use first message as title)
@@ -912,9 +935,7 @@ class ChatController extends GetxController {
         (s) => s.id == currentSessionId.value,
       );
       final updated = session.copyWith(title: title, lastMessage: visibleText);
-      _hive.saveSession(updated.id, updated.toMap());
-      final idx = sessions.indexWhere((s) => s.id == updated.id);
-      if (idx >= 0) sessions[idx] = updated;
+      _updateSession(updated);
     }
 
     // Start generating
@@ -974,6 +995,8 @@ class ChatController extends GetxController {
             },
           )
           .toList();
+      // System models on other devices add the prompt themselves.
+      final remoteHistory = history.sublist(0, history.length - 1);
 
       if (inferenceMode == 'local') {
         final localImage = Get.find<LocalImageService>();
@@ -1027,13 +1050,17 @@ class ChatController extends GetxController {
               fileType != 'audio' &&
               mesh.chatTargetEndpoint != null) {
             // No model here: the mesh picks the least busy host.
-            rawResponse = await mesh.generateRemote(
-              prompt: effectiveText,
-              systemPrompt: systemPrompt,
-              conversationHistory: history,
-              maxTokens: Get.find<SettingsController>().maxTokens.value,
-              onToken: onToken,
-              handle: run.handle,
+            rawResponse = await _withStopSequences(
+              run,
+              onToken,
+              (onToken, handle) => mesh.generateRemote(
+                prompt: effectiveText,
+                systemPrompt: systemPrompt,
+                conversationHistory: remoteHistory,
+                maxTokens: Get.find<SettingsController>().maxTokens.value,
+                onToken: onToken,
+                handle: handle,
+              ),
             );
           } else {
             // LiteRT models can consume image/audio attachments. GGUF currently
@@ -1048,16 +1075,20 @@ class ChatController extends GetxController {
             String? remote;
             if (host != null) {
               try {
-                remote = await mesh!.generateRemoteTo(
-                  nodeId: host,
-                  systemMode: false,
-                  modelName: inference.loadedModelName.value,
-                  prompt: effectiveText,
-                  systemPrompt: systemPrompt,
-                  conversationHistory: history,
-                  maxTokens: Get.find<SettingsController>().maxTokens.value,
-                  onToken: onToken,
-                  handle: run.handle,
+                remote = await _withStopSequences(
+                  run,
+                  onToken,
+                  (onToken, handle) => mesh!.generateRemoteTo(
+                    nodeId: host,
+                    systemMode: false,
+                    modelName: inference.loadedModelName.value,
+                    prompt: effectiveText,
+                    systemPrompt: systemPrompt,
+                    conversationHistory: remoteHistory,
+                    maxTokens: Get.find<SettingsController>().maxTokens.value,
+                    onToken: onToken,
+                    handle: handle,
+                  ),
                 );
               } catch (_) {
                 if (run.handle.isCancelled || run.text.isNotEmpty) rethrow;
@@ -1137,16 +1168,20 @@ class ChatController extends GetxController {
             handle: run.handle,
           );
         } else {
-          rawResponse = await mesh.generateRemoteTo(
-            nodeId: settings.meshModelNodeId.value,
-            systemMode: settings.meshModelIsSystem.value,
-            modelName: settings.meshModelName.value,
-            prompt: effectiveText,
-            systemPrompt: systemPrompt,
-            conversationHistory: history,
-            maxTokens: settings.maxTokens.value,
-            onToken: onToken,
-            handle: run.handle,
+          rawResponse = await _withStopSequences(
+            run,
+            onToken,
+            (onToken, handle) => mesh.generateRemoteTo(
+              nodeId: settings.meshModelNodeId.value,
+              systemMode: settings.meshModelIsSystem.value,
+              modelName: settings.meshModelName.value,
+              prompt: effectiveText,
+              systemPrompt: systemPrompt,
+              conversationHistory: remoteHistory,
+              maxTokens: settings.maxTokens.value,
+              onToken: onToken,
+              handle: handle,
+            ),
           );
         }
       } else if (inferenceMode == 'system') {
@@ -1269,6 +1304,43 @@ class ChatController extends GetxController {
       );
     }
     if (_isOpen(run)) _scrollToBottom();
+  }
+
+  /// Other devices do not know this app's stop sequences. Applies them here
+  /// and ends the remote answer at the first one.
+  Future<String> _withStopSequences(
+    _ChatRun run,
+    void Function(String token) onToken,
+    Future<String> Function(
+            void Function(String token) onToken, GenerationHandle handle)
+        ask,
+  ) async {
+    final filter =
+        StopSequenceFilter(Get.find<SettingsController>().stopSequences);
+    if (!filter.isActive) return ask(onToken, run.handle);
+    // Cancelling [run] itself would count as stopped by the user.
+    final remote = GenerationHandle();
+    final unregister = run.handle.onCancel(remote.cancel);
+    void flush() {
+      final tail = filter.flush();
+      if (tail.isNotEmpty) onToken(tail);
+    }
+
+    try {
+      final answer = await ask((token) {
+        final text = filter.add(token);
+        if (text.isNotEmpty) onToken(text);
+        if (filter.stopped) remote.cancel();
+      }, remote);
+      flush();
+      return filter.stopped ? filter.text : answer;
+    } catch (_) {
+      if (filter.stopped && !run.handle.isCancelled) return filter.text;
+      flush();
+      rethrow;
+    } finally {
+      unregister();
+    }
   }
 
   void _requireTextOnly(String? imagePath, String? fileType, String target) {
@@ -1457,10 +1529,9 @@ class ChatController extends GetxController {
 
   /// Stops the answer in the open chat. Other chats keep generating.
   void stopGenerating() {
+    if (_batch?.sessionId == currentSessionId.value) _batch?.cancelled = true;
     final run = _runs[currentSessionId.value];
-    if (run == null) return;
-    _batchCancelled = true;
-    _stopRun(run);
+    if (run != null) _stopRun(run);
   }
 
   void _stopRun(_ChatRun run, {bool keepPartial = true}) {
@@ -1507,8 +1578,15 @@ class ChatController extends GetxController {
     _hive.saveMessage(aiMsg.id, aiMsg.toMap());
 
     final updated = sessions[idx].copyWith(lastMessage: aiMsg.content);
+    _updateSession(updated);
+  }
+
+  /// Saves a chat and moves it to its place in the list, newest first.
+  void _updateSession(ChatSession updated) {
     _hive.saveSession(updated.id, updated.toMap());
-    sessions[idx] = updated;
+    sessions.value = [
+      for (final s in sessions) s.id == updated.id ? updated : s,
+    ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
   }
 
   /// Any way of scrolling up (finger, wheel, keys, scrollbar) stops following

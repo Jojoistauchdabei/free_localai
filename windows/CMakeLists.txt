@@ -78,6 +78,9 @@ set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
 set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+# The bridge never downloads anything. With OpenSSL installed on the builder,
+# the app would need libssl-3-x64.dll and libcrypto-3-x64.dll to start.
+set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(GGML_RPC ON CACHE BOOL "" FORCE)
 set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 # GGML_NATIVE would bake the CI runner's instruction set (e.g. AVX-512) into
@@ -157,3 +160,11 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
 install(TARGETS plm_bridge llama llama-common mtmd ggml ggml-base ggml-cpu ggml-rpc
   RUNTIME DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
+
+# A fresh Windows has neither the Visual C++ runtime nor OpenMP (ggml).
+# tool/check_windows_bundle.py checks the result.
+set(CMAKE_INSTALL_OPENMP_LIBRARIES TRUE)
+set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
+set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION "${INSTALL_BUNDLE_LIB_DIR}")
+set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT Runtime)
+include(InstallRequiredSystemLibraries)

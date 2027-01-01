@@ -4,7 +4,7 @@ import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart' show kIsWeb, debugPrint, compute;
+import 'package:flutter/foundation.dart' show kIsWeb, debugPrint, compute, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -56,6 +56,30 @@ class AppRelease {
     this.apkSize = 0,
     this.apkSha256,
   });
+
+  Map<String, Object?> toMap() => {
+        'version': version,
+        'name': name,
+        'notes': notes,
+        'pageUrl': pageUrl,
+        'publishedAt': publishedAt?.toIso8601String(),
+        'apkName': apkName,
+        'apkUrl': apkUrl,
+        'apkSize': apkSize,
+        'apkSha256': apkSha256,
+      };
+
+  factory AppRelease.fromMap(Map map) => AppRelease(
+        version: map['version'] as String,
+        name: map['name'] as String,
+        notes: map['notes'] as String,
+        pageUrl: map['pageUrl'] as String,
+        publishedAt: DateTime.tryParse(map['publishedAt'] as String? ?? ''),
+        apkName: map['apkName'] as String,
+        apkUrl: map['apkUrl'] as String,
+        apkSize: map['apkSize'] as int,
+        apkSha256: map['apkSha256'] as String,
+      );
 }
 
 enum UpdateState { idle, checking, downloading, verifying, installing, error }
@@ -65,6 +89,10 @@ enum UpdateState { idle, checking, downloading, verifying, installing, error }
 class UpdateService extends GetxService with WidgetsBindingObserver {
   static const _channel = MethodChannel('com.aichat.ai_chat/model_import');
   static const _promptInterval = Duration(hours: 24);
+
+  /// The running download. Android's DownloadManager continues it when the
+  /// app's process ends, so the next start has to find it again.
+  static const _downloadKey = 'update_download';
 
   final HiveService _hive = Get.find<HiveService>();
 
@@ -88,7 +116,11 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
   // Store builds update through the store. The stable release feed contains a
   // different package/signing identity than test packages.
   static bool get isSupported =>
-      directDistribution && !isTestPackage && !kIsWeb && Platform.isAndroid;
+      debugSupported ??
+      (directDistribution && !isTestPackage && !kIsWeb && Platform.isAndroid);
+
+  @visibleForTesting
+  static bool? debugSupported;
 
   @override
   void onInit() {
@@ -115,6 +147,7 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
     try {
       currentVersion.value = (await PackageInfo.fromPlatform()).version;
     } catch (_) {}
+    await _resumeDownload();
     unawaited(_cleanupOldApks());
     if (!autoCheck.value) return;
     await Future.delayed(const Duration(seconds: 5));
@@ -345,12 +378,58 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
         return;
       }
       _downloadId = id.toInt();
+      await _hive.setSetting(_downloadKey, {
+        'id': id.toInt(),
+        'filename': filename,
+        'release': release.toMap(),
+      });
     } catch (e) {
       if (attempt != _activeFilename) return;
       _activeFilename = null;
       _fail("Couldn't start the download.");
     }
   }
+
+  /// Takes up a download that an earlier process of the app started.
+  Future<void> _resumeDownload() async {
+    final saved = _hive.getSetting<Map>(_downloadKey);
+    if (saved == null || state.value != UpdateState.idle) return;
+    final int id;
+    final String filename;
+    final AppRelease release;
+    try {
+      id = saved['id'] as int;
+      filename = saved['filename'] as String;
+      release = AppRelease.fromMap(saved['release'] as Map);
+    } catch (e) {
+      debugPrint('Unreadable update download: $e');
+      return _forgetDownload();
+    }
+    if (compareVersions(release.version, currentVersion.value) <= 0) {
+      await _forgetDownload();
+      return _removeDownload(id);
+    }
+    availableUpdate.value = release;
+    totalBytes.value = release.apkSize;
+    _downloadId = id;
+    _activeFilename = filename;
+    state.value = UpdateState.downloading;
+    var found = false;
+    try {
+      found = await _channel.invokeMethod<bool>('resumeUpdateDownload',
+              {'downloadId': id, 'filename': filename}) ??
+          false;
+    } catch (e) {
+      debugPrint('Update download not resumed: $e');
+    }
+    if (found || _activeFilename != filename) return;
+    _downloadId = null;
+    _activeFilename = null;
+    state.value = UpdateState.idle;
+    await _forgetDownload();
+  }
+
+  Future<void> _forgetDownload() => _hive.setSetting(_downloadKey, null);
 
   Future<void> _removeDownload(int id) async {
     try {
@@ -364,6 +443,7 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
     _downloadId = null;
     _activeFilename = null;
     state.value = UpdateState.idle;
+    await _forgetDownload();
     if (id != null) await _removeDownload(id);
   }
 
@@ -385,8 +465,10 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
       state.value = UpdateState.verifying;
       unawaited(_verifyDownloaded(filename, availableUpdate.value!));
     } else if (status == 'Update cancelled') {
+      unawaited(_forgetDownload());
       state.value = UpdateState.idle;
     } else {
+      unawaited(_forgetDownload());
       _fail('The download failed. Try again.');
     }
   }
@@ -398,11 +480,14 @@ class UpdateService extends GetxService with WidgetsBindingObserver {
       final file = File('${cached.parent.path}/$filename');
       if (!await release.matches(file)) {
         if (await file.exists()) await file.delete();
+        await _forgetDownload();
         return _fail('Update integrity check failed. Download again.');
       }
       await file.rename(cached.path);
+      await _forgetDownload();
       await _install(cached, release);
     } catch (_) {
+      await _forgetDownload();
       _fail('Could not verify the downloaded update.');
     }
   }

@@ -103,8 +103,16 @@ class _Engine extends TarkhLocalEngineService {
     return result.future;
   }
 
+  /// Like the real service: a load in progress ends with an error.
+  bool stopEndsStart = false;
+
   @override
-  Future<void> stop() async => stops++;
+  Future<void> stop() async {
+    stops++;
+    if (stopEndsStart && started && !result.isCompleted) {
+      result.completeError(StateError('Load cancelled'));
+    }
+  }
 }
 
 Future<_Engine> _openModels(WidgetTester tester, List<String> files,
@@ -400,6 +408,29 @@ void main() {
     expect(TarkhEngine.localServerUrl.value, isEmpty);
     expect(TarkhEngine.loadedModelName.value, isEmpty);
     expect(find.text('Load'), findsOneWidget);
+  });
+
+  testWidgets('cancelling on Linux ends a load that is still starting',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    TarkhLocalEngineService.debugBinary = Platform.resolvedExecutable;
+    try {
+      final engine = await _openModels(tester, ['Tiny.tarkh'])
+        ..stopEndsStart = true;
+      await tester.tap(find.text('Load'));
+      await _pumpUntil(tester, () => engine.started);
+      expect(engine.stops, 0);
+      // The start never returns by itself here.
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(engine.stops, greaterThanOrEqualTo(1));
+      expect(Get.find<ModelController>().isLoadingTarkh, isFalse);
+      expect(find.text('Load'), findsOneWidget);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+      TarkhLocalEngineService.debugBinary = null;
+    }
   });
 
   testWidgets('Load shows progress and allows cancelling a pending start',

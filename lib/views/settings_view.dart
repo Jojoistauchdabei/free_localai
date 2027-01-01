@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -899,12 +900,6 @@ class SettingsView extends GetView<SettingsController> {
       Get.find<DeviceInfoService>().maxSafeTokens,
     );
 
-    if (tokenSnapped != controller.maxTokens.value) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        controller.setMaxTokens(tokenSnapped);
-      });
-    }
-
     return AppGroup(children: [
       _modelParameterSlider(
         context,
@@ -927,7 +922,8 @@ class SettingsView extends GetView<SettingsController> {
         safeMax: tokenSafeIndex,
         onChanged: (v) => controller.setMaxTokens(
             tokenSteps[v.round().clamp(0, tokenSteps.length - 1)]),
-        displayValue: AppConstants.formatContextTokens(tokenSnapped),
+        displayValue: AppConstants.formatContextTokens(
+            math.min(controller.maxTokens.value, tokenSteps.last)),
         recommendedLabel: AppConstants.formatContextTokens(
             tokenSteps[tokenSafeIndex.round()]),
         warning: isLiteRtActive
@@ -956,12 +952,6 @@ class SettingsView extends GetView<SettingsController> {
         final index = steps.indexOf(snapped).toDouble();
         final safeIndex = _contextSafeIndex(steps);
 
-        if (snapped != controller.contextSize.value) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            controller.setContextSize(snapped);
-          });
-        }
-
         return _modelParameterSlider(
           context,
           label: 'Context size',
@@ -974,7 +964,8 @@ class SettingsView extends GetView<SettingsController> {
               AppConstants.formatContextTokens(steps[safeIndex.round()]),
           onChanged: (v) => controller
               .setContextSize(steps[v.round().clamp(0, steps.length - 1)]),
-          displayValue: AppConstants.formatContextTokens(snapped),
+          displayValue: AppConstants.formatContextTokens(
+              math.min(controller.contextSize.value, steps.last)),
           warning: isLiteRtActive
               ? 'Context capped at 4096 to prevent driver memory crash for LiteRT models.'
               : 'Context this large will eat all your RAM!',

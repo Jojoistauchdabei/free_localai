@@ -87,6 +87,54 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(end.removeprefix('data: '))['choices'][0]['finish_reason'], 'tool_calls')
         self.assertEqual(done, 'data: [DONE]')
 
+    async def test_end_reason_and_usage_reach_the_client(self):
+        turn, counts = self.answer['choices'][0], dict(prompt_tokens=21, completion_tokens=1, total_tokens=22)
+        turn.update(finish_reason='length', message=dict(role='assistant', content='partial'))
+        self.assertNotIn('usage', json.loads(await self.send()))
+        self.answer['usage'] = dict(counts, prompt_tokens=None)
+        self.assertNotIn('usage', json.loads(await self.send()))
+        self.answer['usage'] = counts
+        reply = json.loads(await self.send())
+        self.assertEqual(reply['choices'][0]['finish_reason'], 'length')
+        self.assertEqual(reply['usage'], counts)
+
+        async def stream():
+            *frames, done = (await self.send()).strip().split('\n\n')
+            self.assertEqual(done, 'data: [DONE]')
+            return [json.loads(f.removeprefix('data: ')) for f in frames]
+        self.body['stream'] = True
+        chunks = await stream()
+        self.assertEqual([c['choices'][0]['finish_reason'] for c in chunks], [None, 'length'])
+        self.assertFalse(any('usage' in c for c in chunks))
+        self.body['stream_options'] = {'include_usage': True}
+        *chunks, last = await stream()
+        self.assertEqual([c['usage'] for c in chunks], [None, None])
+        self.assertEqual((last['choices'], last['usage']), ([], counts))
+        # A complete call stays a call, with its counts.
+        turn.update(finish_reason='stop', message=dict(role='assistant', content=self.call))
+        _, end, last = await stream()
+        self.assertEqual(end['choices'][0]['finish_reason'], 'tool_calls')
+        self.assertEqual(last['usage'], counts)
+        self.body['stream_options'] = 'yes'
+        await self.send(400)
+
+    async def test_finished_call_next_to_a_new_one_is_left_out(self):
+        self.body['tools'].append(dict(type='function', function=dict(name='write', parameters={
+            'type': 'object', 'properties': {'path': {'type': 'string'}}})))
+        write = {'name': 'write', 'args': {'path': 'a'}}
+        read = {'name': 'read', 'args': {'path': 'b'}}
+        raw = ['[[lmx:call]]' + json.dumps({'text': '', 'calls': c}) for c in ([write], [write, read])]
+        self.answer['choices'][0]['message']['content'] = raw + ['done']
+        for expected in ('write', 'read'):
+            message = json.loads(await self.send())['choices'][0]['message']
+            call, = message['tool_calls']
+            self.assertEqual(call['function']['name'], expected)
+            self.body['messages'] += [message, dict(role='tool', tool_call_id=call['id'], content='ok')]
+        await self.send()
+        # One result, so the engine must see one call.
+        seen = self.requests[-1]['messages'][-2]['content']
+        self.assertEqual(json.loads(seen.removeprefix('[[lmx:call]]'))['calls'], [read])
+
     async def test_invalid_model_output_never_yields_a_call(self):
         self.body['stream'] = True
         for text in (self.call.replace('"read"', '"write"'),
@@ -331,6 +379,18 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.answer = 'card'
             with patch.object(adapter, 'CARD_PATIENCE', .05):
                 self.assertIn('0.2 of 8.0 GB', await self.send(503))
+
+    async def test_others_get_a_try_while_one_waits_for_the_card(self):
+        ok, self.answer = self.answer, 'card'
+        with patch.object(adapter, 'CARD_PAUSE', .5), patch.object(adapter, 'DEADLINE', 5):
+            first = asyncio.create_task(self.send())
+            while not self.requests or adapter.lock.locked():
+                await asyncio.sleep(.01)
+            self.answer = ok
+            self.assertIn('tool_calls', await asyncio.wait_for(self.send(), .3))
+            self.assertFalse(first.done())
+            self.assertIn('tool_calls', await first)
+        self.assertFalse(adapter.lock.locked())
 
     async def test_file_shown_in_chat_is_written(self):
         self.body['tools'].append(dict(type='function', function=dict(name='write', parameters={

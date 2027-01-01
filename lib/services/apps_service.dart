@@ -134,8 +134,13 @@ class AppsService extends GetxService {
   /// Creates or overwrites an app. Returns null on success, else a message.
   /// With [overwrite] false an existing app is left untouched (the "New app"
   /// flow); the artifact preview keeps overwriting by default.
+  ///
+  /// [isCancelled] is asked right before the app is replaced; [onSaved] runs
+  /// right after, when the change can no longer be cancelled.
   Future<String?> save(String name, String html,
-      {bool overwrite = true}) async {
+      {bool overwrite = true,
+      bool Function()? isCancelled,
+      void Function()? onSaved}) async {
     final normalized = normalizeName(name);
     if (!isValidName(normalized)) {
       return 'Invalid app name. Use letters, digits, spaces, "-", "_" or "." '
@@ -149,8 +154,27 @@ class AppsService extends GetxService {
         return 'An app named "$normalized" already exists. Pick another name '
             'or edit the existing app.';
       }
-      if (!dir.existsSync()) await dir.create(recursive: true);
-      await File('${dir.path}/index.html').writeAsString(html, flush: true);
+      final isNew = !dir.existsSync();
+      if (isNew) await dir.create(recursive: true);
+      // Written next to the old version, so that one stays complete until the
+      // new one is.
+      final draft = File('${dir.path}/'
+          '.index.html.${DateTime.now().microsecondsSinceEpoch}.tmp');
+      var saved = false;
+      try {
+        await draft.writeAsString(html, flush: true);
+        if (isCancelled?.call() ?? false) {
+          return 'Saving app "$normalized" was cancelled.';
+        }
+        draft.renameSync('${dir.path}/index.html');
+        saved = true;
+      } finally {
+        if (!saved) {
+          if (draft.existsSync()) draft.deleteSync();
+          if (isNew && dir.listSync().isEmpty) dir.deleteSync();
+        }
+      }
+      onSaved?.call();
       await load();
       return null;
     } catch (e) {

@@ -524,7 +524,7 @@ class AppConstants {
       'filename': 'Qwen-Image-2.1-Turbo-Uncensored-AD-Q4_K.gguf',
       'url':
           'https://huggingface.co/AtomicChat/Qwen-Image-2.1-Turbo-Uncensored-GGUF/resolve/main/Qwen-Image-2.1-Turbo-Uncensored-AD-Q4_K.gguf',
-      'size': 'about 7 GB',
+      'size': '5.29 GB',
       'description':
           'Uncensored Qwen image model in GGUF format; requires a desktop-class device',
       // Diffusion models: sd.cpp loads them, llama.cpp cannot.
@@ -536,7 +536,7 @@ class AppConstants {
       'filename': 'MiniMax-H3-Image-Pruned-Q4_K_M.gguf',
       'url':
           'https://huggingface.co/Abiray/MiniMax-H3-Image-GGUF/resolve/main/MiniMax-H3-Image-Pruned-Q4_K_M.gguf',
-      'size': 'about 8 GB',
+      'size': '11.6 GB',
       'description':
           'MiniMax H3 image model, quantized for local GGUF inference',
       'template': 'sd',
@@ -591,7 +591,8 @@ class AppConstants {
       'filename': 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf',
       'url':
           'https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF/resolve/main/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf',
-      'size': 'multi-file, about 20 GB total',
+      // The first number is this file; it gates the load.
+      'size': '39.5 GB (155.2 GB with all 4 shards)',
       'description':
           'DeepSeek V4.1 Flash shard 1; all four shards must be imported before loading',
       'template': 'chatml',

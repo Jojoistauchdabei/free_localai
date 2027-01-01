@@ -82,3 +82,31 @@ class SlowLocal(unittest.IsolatedAsyncioTestCase):
             r = await self.client.post('/chat', json=dict(self.body, stream=False))
             self.assertEqual(r.status, 504)
             self.assertFalse(hasattr(self, 'payload'))
+
+    async def test_one_engine_request_at_a_time(self):
+        # Three requests, each refused once because the card is in use.
+        running = most = seen = 0
+
+        async def once(*_):
+            nonlocal running, most, seen
+            running, seen = running + 1, seen + 1
+            most, refused = max(most, running), seen <= 3
+            await asyncio.sleep(.02)
+            running -= 1
+            return (None, adapter.invalid_output(), 'card') if refused else (('OK', 'stop', None), None, False)
+        with patch.object(adapter, 'ask_once', once), patch.object(adapter, 'CARD_PAUSE', .01):
+            replies = await asyncio.gather(*[self.client.post('/chat', json=dict(self.body, stream=False))
+                                           for _ in range(3)])
+        self.assertEqual([r.status for r in replies], [200] * 3)
+        self.assertEqual((seen, most), (6, 1))
+
+    async def test_disconnect_while_waiting_for_the_card(self):
+        async def once(*_):
+            return None, adapter.invalid_output(), 'card'
+        with patch.object(adapter, 'ask_once', once):
+            r = await asyncio.wait_for(self.client.post('/chat', json=self.body), .5)
+            async with adapter.lock:  # Another request is running now.
+                r.close()
+                await asyncio.sleep(.1)
+                self.assertTrue(adapter.lock.locked())
+            self.assertFalse(adapter.lock.locked())

@@ -209,6 +209,25 @@ void main() {
     expect(result, contains('cut off'));
   });
 
+  test('an answer that hit the token limit is marked on the handle', () async {
+    respond = (res) async {
+      res.write('data: ${jsonEncode({
+            'choices': [
+              {
+                'delta': {'content': 'CMD: rm -r build/tem'},
+                'finish_reason': 'length'
+              }
+            ]
+          })}\n\ndata: [DONE]\n\n');
+      await res.close();
+    };
+    final handle = GenerationHandle();
+    await cloud.sendMessage(messages: [
+      {'role': 'user', 'content': 'hi'}
+    ], onToken: (_) {}, handle: handle);
+    expect(handle.truncated, isTrue);
+  });
+
   test('an empty stream is an ERROR, not a blank reply', () async {
     respond = (res) async {
       res.write('data: [DONE]\n\n');
@@ -345,6 +364,40 @@ void main() {
       expect(await pending.timeout(const Duration(seconds: 2)),
           startsWith('ERROR:'),
           reason: provider);
+    }
+  });
+
+  test('only OpenAI itself gets max_completion_tokens', () async {
+    for (final (provider, key, field) in const [
+      ('openai', AppConstants.keyOpenaiKey, 'max_completion_tokens'),
+      ('nvidia', AppConstants.keyNvidiaKey, 'max_tokens'),
+      ('kimi', AppConstants.keyKimiKey, 'max_tokens'),
+      ('openrouter', AppConstants.keyOpenRouterKey, 'max_tokens'),
+      ('deepseek', AppConstants.keyDeepSeekKey, 'max_tokens'),
+      ('custom', AppConstants.keyCustomCloudKey, 'max_tokens'),
+    ]) {
+      await hive.setSetting(AppConstants.keyCloudProvider, provider);
+      await hive.setSetting(key, 'k');
+      for (final onToken in [null, (String _) {}]) {
+        late Map<String, dynamic> body;
+        final service = CloudService(newClient: () => MockClient((r) async {
+              body = jsonDecode(r.body) as Map<String, dynamic>;
+              return http.Response(
+                  '{"choices":[{"message":{"content":"ok"}}]}', 200,
+                  headers: {'content-type': 'application/json'});
+            }));
+        expect(
+            await service.sendMessage(messages: [
+              {'role': 'user', 'content': 'Hi'},
+            ], maxTokens: 77, onToken: onToken),
+            'ok');
+        expect({
+          for (final e in body.entries)
+            if (e.key.startsWith('max_')) e.key: e.value
+        }, {
+          field: 77
+        }, reason: '$provider, streaming: ${onToken != null}');
+      }
     }
   });
 

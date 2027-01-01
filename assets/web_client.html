@@ -320,6 +320,7 @@ let mode = store.get('mode', 'master');
 let busy = false;
 let aborter = null;          // master mode: aborts the fetch
 let stopper = null;          // webgpu mode: InterruptableStoppingCriteria
+let stopRequested = false;   // webgpu mode: also while the model still loads
 let pipeline = null, transformers = null, pipelineKey = '';
 
 els.key.value = store.get('key', '');
@@ -516,6 +517,9 @@ async function streamMaster(onToken) {
 }
 
 // ── WebGPU mode ──────────────────────────────────────────────────────────
+// Models whose WebGPU session failed here; they stay on the CPU.
+const cpuOnly = new Set();
+
 async function ensurePipeline(progress) {
   const modelId = els.model.value;
   const key = modelId;
@@ -531,7 +535,7 @@ async function ensurePipeline(progress) {
   // cache for the wasm retry. So probe the adapter up front.
   let device = 'wasm';
   try {
-    if (await navigator.gpu?.requestAdapter()) device = 'webgpu';
+    if (!cpuOnly.has(modelId) && await navigator.gpu?.requestAdapter()) device = 'webgpu';
   } catch {}
   const dtype = device === 'webgpu' ? 'q4f16' : 'q4';
   let usedDevice = device;
@@ -578,7 +582,7 @@ async function ensurePipeline(progress) {
   return pipeline;
 }
 
-async function runWebGpu(onToken) {
+async function runWebGpu(onToken, restart) {
   try {
     return await generateLocally(onToken);
   } catch (e) {
@@ -586,8 +590,9 @@ async function runWebGpu(onToken) {
     // (headless shells, blocked drivers). The failure only surfaces when
     // the ONNX session is created, i.e. during the first generation —
     // so retry once on the CPU.
-    if (pipeline && pipeline._device === 'webgpu' && !pipeline._fellBack) {
-      pipeline._fellBack = true;
+    if (!stopRequested && pipeline?._device === 'webgpu') {
+      cpuOnly.add(els.model.value);
+      restart(); // drop what the failed attempt already wrote
       pipeline = null; pipelineKey = '';
       setStatus('orange', 'WebGPU unavailable — falling back to the CPU (WASM, slower)…');
       return await generateLocally(onToken);
@@ -601,6 +606,7 @@ async function generateLocally(onToken) {
   const modelId = els.model.value.split('/').pop();
   const where = pipeline._device === 'wasm' ? 'CPU (WASM)' : 'GPU (WebGPU)';
   setStatus('green', `Web client model · <b>${escapeHtml(modelId)}</b> · computing in this browser on the ${where}`);
+  if (stopRequested) return;
   stopper = new (transformers.InterruptableStoppingCriteria || class { constructor() { this.stop = false; } interrupt() { this.stop = true; } reset() { this.stop = false; } })();
   const streamer = new transformers.TextStreamer(pipeline.tokenizer, {
     skip_prompt: true,
@@ -674,7 +680,8 @@ async function send({ draft, again = false } = {}) {
   busy = true;
   if (mode === 'master') { problem = null; interrupted = false; }
   showRecovery();
-  els.send.disabled = mode !== 'master';
+  stopRequested = false;
+  els.send.disabled = false; // it is the Stop button now
   els.send.textContent = '■';
   els.send.classList.add('stop');
   els.send.title = els.send.ariaLabel = 'Stop';
@@ -728,7 +735,8 @@ async function send({ draft, again = false } = {}) {
       setStatus('orange', 'Generating on the master…');
       await streamMaster(token => onToken(token, bubble, state));
     } else {
-      await runWebGpu(token => onToken(token, bubble, state));
+      await runWebGpu(token => onToken(token, bubble, state), () => { state.text = ''; });
+      if (stopRequested && !state.text) state.text = '⏹ stopped';
     }
   } catch (e) {
     if (aborter?.signal.aborted || e.name === 'AbortError') {
@@ -741,7 +749,6 @@ async function send({ draft, again = false } = {}) {
   if (mode === 'master') finishMaster(); else finishWebGpu();
   busy = false;
   aborter = null; stopper = null;
-  els.send.disabled = false;
   els.send.textContent = '↑';
   els.send.classList.remove('stop');
   els.send.title = els.send.ariaLabel = 'Send';
@@ -754,7 +761,10 @@ els.send.onclick = () => {
   // Stop: abort the master request (the server notices the hangup and stops
   // the model) or interrupt the WebGPU stream.
   if (aborter) aborter.abort();
+  stopRequested = true;
   if (stopper) stopper.interrupt();
+  // A model download cannot be aborted; its answer is skipped.
+  else if (mode === 'webgpu') setStatus('orange', 'Stopping once the model is loaded…');
 };
 
 els.input.addEventListener('keydown', e => {

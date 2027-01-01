@@ -506,6 +506,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       _autoconnectIdle = 0;
       _autoconnectActivity = true;
       await _refreshLinks();
+      await _reviveControlServer();
       await _restartDiscovery();
       await _probePeers();
       await _announceToMaster();
@@ -917,6 +918,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         claimedMasterId: theirMaster,
         claimedById: peer.id,
         preferredId: preferredMaster,
+        offlineIds: _offlineIds,
         claimedSinceMs: theirMaster == peer.id
             ? _nodeById(peer.id).sinceMs
             : _nodeById(theirMaster).sinceMs,
@@ -1154,6 +1156,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     if (id == nodeId && !selfHostsModel) _pendingMasterReload = true;
     _runElection(reason: 'master chosen by user');
   }
+
+  Set<String> get _offlineIds => {
+        for (final n in nodes)
+          if (n.state == NodeState.offline) n.id,
+      };
 
   String? get preferredMaster =>
       _hive.getSetting<String>('mesh_master_pref');
@@ -1465,7 +1472,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     final cport = peerControlPort ?? defaultControlPort;
     final existing = _peerMeta[rpc];
     final now = DateTime.now().millisecondsSinceEpoch;
-    final meta = MeshPeerMeta(
+    var meta = MeshPeerMeta(
       id: peerNodeId ?? existing?.id ?? 'peer-$rpc',
       name: peerName ?? existing?.name ?? rpc,
       controlEndpoint: '$host:$cport',
@@ -1473,6 +1480,12 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       pairedAtMs: existing?.pairedAtMs ?? now,
     );
     _peerMeta[rpc] = meta;
+    if (peerNodeId == null) {
+      final info = await _fetchInfo(meta.controlEndpoint);
+      if (info != null && info['unauthorized'] != true && _sameGroup(info)) {
+        meta = _learnPeerIdentity(rpc, info);
+      }
+    }
     await _savePeerMeta();
     _log('paired',
         deviceId: meta.id,
@@ -1499,6 +1512,35 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         _rebalancePending = true;
       }
     }
+  }
+
+  /// Replaces the placeholder id of a worker added by address (or the worker
+  /// service's own id) with the node id the device reports. With a wrong id
+  /// other devices can't tell who is meant by "master".
+  MeshPeerMeta _learnPeerIdentity(String rpc, Map<dynamic, dynamic> info) {
+    final meta = _peerMeta[rpc]!;
+    final id = info['id'];
+    final theirRpc = info['rpcEndpoint'];
+    if (id is! String || id.isEmpty || id == nodeId || id == meta.id) {
+      return meta;
+    }
+    // Several instances can share a host: the answer must be from this one.
+    if (theirRpc is! String || theirRpc.split(':').last != rpc.split(':').last) {
+      return meta;
+    }
+    final name = (info['name'] as String?)?.trim() ?? '';
+    final since = (info['sinceMs'] as num?)?.toInt() ?? 0;
+    final next = MeshPeerMeta(
+      id: id,
+      name: name.isEmpty ? meta.name : name,
+      controlEndpoint: meta.controlEndpoint,
+      sinceMs: since > 0 ? since : meta.sinceMs,
+      pairedAtMs: meta.pairedAtMs,
+    );
+    _peerMeta[rpc] = next;
+    if (masterId.value == meta.id) _followMaster(id);
+    if (preferredMaster == meta.id) _hive.setSetting('mesh_master_pref', id);
+    return next;
   }
 
   Future<void> onPeerRemoved(String rpcEndpoint) async {
@@ -1628,6 +1670,10 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     final peers = nodes.where((n) => n.id != nodeId).toList();
     if (peers.isNotEmpty) {
       await Future.wait(peers.map(_probePeer));
+      if (_peerIdsChanged) {
+        _peerIdsChanged = false;
+        _rebuildNodes(); // before an election sees the old ids
+      }
       nodes.refresh();
     }
     // Measuring our own latency to the master for the UI.
@@ -1712,6 +1758,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       return;
     }
     if (info == null || unauthorized) return;
+    final known = rpc == null ? null : _peerMeta[rpc];
+    if (known != null && !identical(_learnPeerIdentity(rpc!, info), known)) {
+      _peerIdsChanged = true;
+      unawaited(_savePeerMeta());
+    }
     _rememberLoad(node.id, node.controlEndpoint, info);
     final chatRev = info['chatRev'];
     if (chatRev is String) _peerChatRev[node.id] = chatRev;
@@ -2146,64 +2197,28 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     var hasWifi = false, hasEthernet = false, hasTailscale = false,
         hasCellular = false;
     String? lanAddress;
-    var bestScore = -1000;
-    // Pick the address other devices can actually reach: a real private LAN
-    // address beats VPN/tunnel interfaces (wg, tun, zt, 192.0.0.x …).
-    void consider(String name, String? addr) {
-      if (addr == null) return;
-      var score = 0;
-      if (_isPrivateIPv4(addr)) score += 10;
-      if (name.startsWith('wlan') || name.startsWith('wl') ||
-          (name == 'en0' && Platform.isIOS)) {
-        score += 3;
-      } else if (name.startsWith('eth') ||
-          name.startsWith('en') ||
-          name.startsWith('enp') ||
-          name.startsWith('usb')) {
-        score += 2;
-      }
-      if (_isVpnInterface(name) || addr.startsWith('100.')) score -= 20;
-      if (score > bestScore) {
-        bestScore = score;
-        lanAddress = addr;
-      }
-    }
-
     try {
-      final interfaces =
-          await NetworkInterface.list(type: InternetAddressType.IPv4);
+      final interfaces = [
+        for (final i
+            in await NetworkInterface.list(type: InternetAddressType.IPv4))
+          if (i.addresses.isNotEmpty)
+            (name: i.name, address: i.addresses.first.address),
+      ];
+      final platform = Platform.operatingSystem;
       for (final i in interfaces) {
-        final name = i.name.toLowerCase();
-        final addr = i.addresses.isEmpty ? null : i.addresses.first.address;
-        if (name.startsWith('lo')) continue;
-        if (name.startsWith('tailscale') ||
-            name.startsWith('ts') ||
-            (addr?.startsWith('100.') ?? false)) {
-          hasTailscale = true;
-          consider(name, addr);
-          continue;
-        }
-        if (name.startsWith('wlan') ||
-            name.startsWith('wl') ||
-            name.startsWith('en0') && Platform.isIOS) {
-          hasWifi = true;
-          consider(name, addr);
-        } else if (name.startsWith('eth') ||
-            name.startsWith('en') ||
-            name.startsWith('enp') ||
-            name.startsWith('usb')) {
-          hasEthernet = true;
-          consider(name, addr);
-        } else if (name.startsWith('rmnet') ||
-            name.startsWith('ccmni') ||
-            name.startsWith('pdp') ||
-            name.startsWith('wwan')) {
-          hasCellular = true;
-        } else {
-          // Unknown interface (e.g. VPN bridges) — only used as a fallback.
-          consider(name, addr);
+        switch (MeshLogic.interfaceLink(i.name, i.address, platform)) {
+          case LinkType.tailscale:
+            hasTailscale = true;
+          case LinkType.wifi:
+            hasWifi = true;
+          case LinkType.ethernet:
+            hasEthernet = true;
+          case LinkType.cellular:
+            hasCellular = true;
+          default:
         }
       }
+      lanAddress = MeshLogic.lanAddress(interfaces, platform);
     } catch (_) {}
     _ifaceHasWifi = hasWifi;
     _ifaceHasEthernet = hasEthernet;
@@ -2232,10 +2247,13 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
       localLink.value = next;
     }
     final cluster = Get.find<ClusterService>();
-    final previousAddress = cluster.wifiAddress.value;
+    // Not wifiAddress: the mesh screen updates that one as well, and the
+    // change would go unnoticed here.
+    final previousAddress = _lastLanAddress;
     final newAddress = lanAddress;
+    if (newAddress != null) cluster.wifiAddress.value = newAddress;
     if (newAddress != null && previousAddress != newAddress) {
-      cluster.wifiAddress.value = newAddress;
+      _lastLanAddress = newAddress;
       // A new Wi-Fi/VPN/hotspot means every remembered endpoint may be
       // stale: look for the mesh again right away instead of waiting for
       // the next broadcast that may never arrive.
@@ -2259,28 +2277,8 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     _noteAutoconnectActivity();
   }
 
-  /// RFC 1918 address (10/8, 172.16/12, 192.168/16): reachable on a home LAN.
-  static bool _isPrivateIPv4(String addr) {
-    final parts = addr.split('.');
-    if (parts.length != 4) return false;
-    final a = int.tryParse(parts[0]);
-    final b = int.tryParse(parts[1]);
-    if (a == null || b == null) return false;
-    return a == 10 ||
-        (a == 192 && b == 168) ||
-        (a == 172 && b >= 16 && b <= 31);
-  }
-
-  static bool _isVpnInterface(String name) {
-    final n = name.toLowerCase();
-    return n.startsWith('wg') ||
-        n.startsWith('tun') ||
-        n.startsWith('tap') ||
-        n.startsWith('zt') ||
-        n.contains('tailscale') ||
-        n.contains('zerotier') ||
-        n.contains('vpn');
-  }
+  String? _lastLanAddress;
+  bool _peerIdsChanged = false;
 
   LinkType _classifyPeerLink(String host) {
     // CGNAT range: Tailscale node addresses.
@@ -2417,6 +2415,28 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     _controlServer = server;
     server.listen(_handleControlRequest, onError: (_) {});
     _log('cluster', message: 'Control plane listening on port $controlPort');
+  }
+
+  /// iOS takes the listening socket away from a suspended app without telling
+  /// it: the server object stays, but nobody can connect any more.
+  Future<void> _reviveControlServer() async {
+    try {
+      final socket = await Socket.connect('127.0.0.1', controlPort,
+          timeout: _probeTimeout);
+      socket.destroy();
+      return;
+    } catch (_) {}
+    try {
+      await _controlServer?.close(force: true);
+    } catch (_) {}
+    _controlServer = null;
+    try {
+      await _startControlServer();
+    } catch (e) {
+      _log('error',
+          message:
+              'Control plane could not restart on port $controlPort: $e');
+    }
   }
 
   Future<void> _handleControlRequest(HttpRequest request) async {
@@ -2734,6 +2754,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         claimedMasterId: senderMaster,
         claimedById: senderId,
         preferredId: preferredMaster,
+        offlineIds: _offlineIds,
         claimedSinceMs: senderMaster == senderId
             ? senderSince
             : _nodeById(senderMaster).sinceMs,
@@ -3839,6 +3860,7 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
             claimedMasterId: theirMaster,
             claimedById: theirId,
             preferredId: preferredMaster,
+            offlineIds: _offlineIds,
             claimedSinceMs: theirMaster == theirId
                 ? theirSince
                 : _nodeById(theirMaster).sinceMs,
@@ -4135,6 +4157,34 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
         '${lastError == null ? '' : ': $lastError'}');
   }
 
+  /// How often a host is asked whether it is still there while we wait for
+  /// its answer.
+  @visibleForTesting
+  Duration hostCheckInterval = const Duration(seconds: 10);
+
+  /// Calls [onLost] when the host at [endpoint] stopped answering. A device
+  /// that was switched off sends nothing, not even an error, and a slow
+  /// answer alone doesn't tell it from a busy one.
+  Timer _watchHost(String endpoint, void Function() onLost) {
+    var misses = 0;
+    var asking = false;
+    return Timer.periodic(hostCheckInterval, (timer) async {
+      if (asking) return;
+      asking = true;
+      try {
+        await _exchange(endpoint, '/mesh/ping');
+        misses = 0;
+      } catch (_) {
+        misses++;
+      }
+      asking = false;
+      if (misses >= _failoverAfterMisses && timer.isActive) {
+        timer.cancel();
+        onLost();
+      }
+    });
+  }
+
   Stream<String> _streamChat({
     required MeshChatTarget target,
     required String prompt,
@@ -4145,6 +4195,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
   }) async* {
     final client = HttpClient();
     final unregister = handle?.onCancel(() => client.close(force: true));
+    var lost = false;
+    final watch = _watchHost(target.endpoint, () {
+      lost = true;
+      client.close(force: true);
+    });
     try {
       final req = await client
           .postUrl(Uri.parse('http://${target.endpoint}/mesh/chat'))
@@ -4173,7 +4228,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
           .timeout(const Duration(minutes: 10))) {
         yield chunk;
       }
+    } catch (_) {
+      if (lost) throw Exception('the device stopped answering');
+      rethrow;
     } finally {
+      watch.cancel();
       unregister?.call();
       client.close(force: true);
     }
@@ -4364,6 +4423,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
     required String prompt,
   }) async* {
     final client = HttpClient();
+    var lost = false;
+    final watch = _watchHost(target.endpoint, () {
+      lost = true;
+      client.close(force: true);
+    });
     try {
       final req = await client
           .postUrl(Uri.parse('http://${target.endpoint}/mesh/image'))
@@ -4389,7 +4453,11 @@ class MeshClusterService extends GetxService with WidgetsBindingObserver {
           .timeout(const Duration(minutes: 10))) {
         yield chunk;
       }
+    } catch (_) {
+      if (lost) throw Exception('the device stopped answering');
+      rethrow;
     } finally {
+      watch.cancel();
       client.close(force: true);
     }
   }

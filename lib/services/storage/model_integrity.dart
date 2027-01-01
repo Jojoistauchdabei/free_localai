@@ -61,7 +61,7 @@ String? sha256FromHfTree(Object? tree, String path) {
   return null;
 }
 
-/// Extracts a SHA-256 from an ETag/`X-Linked-Etag` header value
+/// Extracts a SHA-256 from an `X-Linked-Etag` header value
 /// (`"<hex>"` or `W/"<hex>"`), or null when it isn't a content hash.
 String? sha256FromEtag(String? etag) {
   if (etag == null) return null;
@@ -88,8 +88,7 @@ Future<String?> fetchHfSha256(String url, {String? authToken}) async {
       } catch (_) {}
     }
   }
-  // Fallback for direct links: some servers expose the hash as an ETag.
-  return sha256FromEtag(await _headEtag(url, authToken: authToken));
+  return sha256FromEtag(await _linkedEtag(url, authToken: authToken));
 }
 
 /// The lookup runs before a download starts, so a silent server must not
@@ -117,17 +116,33 @@ Future<String?> _get(Uri uri, {String? authToken}) async {
   }
 }
 
-Future<String?> _headEtag(String url, {String? authToken}) async {
+/// The `X-Linked-Etag` Hugging Face sends with its redirect to the storage
+/// server. A plain `ETag` is no content hash: the storage server's one also
+/// has 64 hex digits but names its own storage block.
+Future<String?> _linkedEtag(String url, {String? authToken}) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
   try {
-    final request = await client.headUrl(Uri.parse(url)).timeout(hashLookupTimeout);
-    if (authToken != null && authToken.isNotEmpty) {
-      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $authToken');
+    final first = Uri.parse(url);
+    var uri = first;
+    // A renamed repository redirects to its new name first.
+    for (var hop = 0; hop < 5; hop++) {
+      final request = await client.headUrl(uri).timeout(hashLookupTimeout);
+      request.followRedirects = false;
+      if (authToken != null &&
+          authToken.isNotEmpty &&
+          uri.origin == first.origin) {
+        request.headers
+            .set(HttpHeaders.authorizationHeader, 'Bearer $authToken');
+      }
+      final response = await request.close().timeout(hashLookupTimeout);
+      await response.drain<void>().timeout(hashLookupTimeout);
+      final linked = response.headers.value('x-linked-etag');
+      if (linked != null) return linked;
+      final next = response.headers.value(HttpHeaders.locationHeader);
+      if (!response.isRedirect || next == null) return null;
+      uri = uri.resolve(next);
     }
-    final response = await request.close().timeout(hashLookupTimeout);
-    await response.drain<void>().timeout(hashLookupTimeout);
-    return response.headers.value('x-linked-etag') ??
-        response.headers.value(HttpHeaders.etagHeader);
+    return null;
   } catch (_) {
     return null;
   } finally {

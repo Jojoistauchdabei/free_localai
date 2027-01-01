@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -135,6 +137,80 @@ void main() {
         'max_tokens': 8,
         'stop': ['.'],
       });
+      expect(pieces, ['A']);
+    });
+  });
+
+  group('broken streams of a real server', () {
+    const delta = 'data: {"choices":[{"index":0,"delta":{"content":"A"}}]}\n\n';
+    const end =
+        'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n';
+
+    Future<(List<String>, Object?)> read(
+      FutureOr<void> Function(HttpResponse response) answer, {
+      int status = 200,
+    }) async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        await request.drain<void>();
+        request.response
+          ..statusCode = status
+          ..bufferOutput = false
+          ..headers.contentType = ContentType('text', 'event-stream');
+        await request.response.flush();
+        await answer(request.response);
+      });
+      final client = PrivateLmClient(
+        config: PrivateLmConfig(
+          baseUrl: 'http://127.0.0.1:${server.port}',
+          requestTimeout: const Duration(milliseconds: 300),
+        ),
+      );
+      addTearDown(client.close);
+      final pieces = <String>[];
+      try {
+        await client
+            .chatTextStream([ChatMessage.user('Hi')])
+            .forEach(pieces.add)
+            .timeout(const Duration(seconds: 5));
+        return (pieces, null);
+      } catch (error) {
+        return (pieces, error);
+      }
+    }
+
+    test('silence after the headers or a delta times out', () async {
+      for (final (sent, status) in [('', 200), (delta, 200), ('', 500)]) {
+        final (pieces, error) =
+            await read((response) => response.write(sent), status: status);
+        expect(pieces, sent.isEmpty ? isEmpty : ['A']);
+        expect(error, isA<PrivateLmConnectionException>());
+        expect((error! as PrivateLmException).cause, isA<TimeoutException>());
+      }
+    });
+
+    test('an early end is an error', () async {
+      for (final sent in ['', delta, '${delta}data: {"choi']) {
+        final (pieces, error) = await read((response) {
+          response.write(sent);
+          return response.close();
+        });
+        expect(pieces, sent.isEmpty ? isEmpty : ['A']);
+        expect(error, isA<PrivateLmConnectionException>(), reason: sent);
+      }
+    });
+
+    test('keepalives and a missing [DONE] after the end are fine', () async {
+      final (pieces, error) = await read((response) async {
+        for (var i = 0; i < 6; i++) {
+          response.write(': waiting\n\n');
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        response.write(delta + end);
+        await response.close();
+      });
+      expect(error, isNull);
       expect(pieces, ['A']);
     });
   });

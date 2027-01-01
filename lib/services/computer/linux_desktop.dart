@@ -61,6 +61,7 @@ class LinuxDesktop implements Desktop {
   UinputDevice? _input;
   Directory? _temp;
   Process? _command;
+  int _cancels = 0;
   String _layout = 'us';
 
   static bool get isSupported => Platform.isLinux;
@@ -223,7 +224,7 @@ class LinuxDesktop implements Desktop {
 
   /// Pastes instead of pressing keys: umlauts, emoji and every keyboard
   /// layout work. Shift+Insert also pastes in terminals, where ctrl+v would
-  /// not. The previous clipboard is put back afterwards.
+  /// not. Both previous clipboards are put back afterwards.
   @override
   Future<void> type(String text) async {
     // Stop closes the device but cannot interrupt this method. Holding on to
@@ -238,6 +239,8 @@ class LinuxDesktop implements Desktop {
     if (body.isNotEmpty) {
       final previous = await _readClipboard();
       checkRunning();
+      final selection = await _readClipboard(primary: true);
+      checkRunning();
       try {
         await _writeClipboard(utf8.encode(body), primary: true);
         checkRunning();
@@ -247,8 +250,15 @@ class LinuxDesktop implements Desktop {
         await device.pressChord(parseKeyChord('shift+insert'));
         await Future<void>.delayed(const Duration(milliseconds: 500));
       } finally {
-        if (previous != null) {
-          await _writeClipboard(previous.$2, type: previous.$1);
+        try {
+          if (selection != null) {
+            await _writeClipboard(selection.$2,
+                type: selection.$1, primary: true);
+          }
+        } finally {
+          if (previous != null) {
+            await _writeClipboard(previous.$2, type: previous.$1);
+          }
         }
       }
     }
@@ -256,13 +266,17 @@ class LinuxDesktop implements Desktop {
     if (submit) await device.pressChord(parseKeyChord('enter'));
   }
 
-  Future<(String, List<int>)?> _readClipboard() async {
+  Future<(String, List<int>)?> _readClipboard(
+      {bool primary = false}) async {
+    final source = _wayland
+        ? [if (primary) '--primary']
+        : ['-selection', primary ? 'primary' : 'clipboard'];
     try {
       final types = await _run(
           _wayland ? 'wl-paste' : 'xclip',
           _wayland
-              ? ['--list-types']
-              : ['-selection', 'clipboard', '-t', 'TARGETS', '-o']);
+              ? [...source, '--list-types']
+              : [...source, '-t', 'TARGETS', '-o']);
       final offered = (types.stdout as String).split('\n');
       for (final type in const [
         'image/png',
@@ -273,8 +287,8 @@ class LinuxDesktop implements Desktop {
         final data = await _run(
             _wayland ? 'wl-paste' : 'xclip',
             _wayland
-                ? ['--no-newline', '--type', type]
-                : ['-selection', 'clipboard', '-t', type, '-o'],
+                ? [...source, '--no-newline', '--type', type]
+                : [...source, '-t', type, '-o'],
             output: null);
         if (data.exitCode == 0) return (type, data.stdout as List<int>);
       }
@@ -324,6 +338,7 @@ class LinuxDesktop implements Desktop {
 
   @override
   Future<String> open(String target) async {
+    final started = _cancels;
     final value = target.trim();
     final home = _env['HOME'] ?? '';
     final path = value.startsWith('~') ? home + value.substring(1) : value;
@@ -333,19 +348,33 @@ class LinuxDesktop implements Desktop {
           FileSystemEntity.typeSync(path) == FileSystemEntityType.notFound) {
         return 'Not found: $path';
       }
-      return _launch('xdg-open', [path], value);
+      return _launch('xdg-open', [path], value, started);
     }
     final id = await _findApplication(value);
     if (id == null) {
       return 'No installed application matches "$value". Use "shell" to '
           'search or start it.';
     }
-    return _launch('gtk-launch', [id], id);
+    return _launch('gtk-launch', [id], id, started);
   }
 
-  Future<String> _launch(String tool, List<String> args, String label) async {
+  /// A stop while the process is being started finds nothing to end yet.
+  /// [started] is the value of [_cancels] when the step began.
+  void _endIfCancelled(Process process, int started) {
+    if (started == _cancels) return;
+    process.kill();
+    unawaited(process.stdin.close().catchError((_) {}));
+    unawaited(process.stdout.drain<void>());
+    unawaited(process.stderr.drain<void>());
+    throw StateError('The step was stopped.');
+  }
+
+  Future<String> _launch(
+      String tool, List<String> args, String label, int started) async {
+    if (started != _cancels) throw StateError('The step was stopped.');
     final process = await Process.start(tool, args,
         environment: _env, includeParentEnvironment: false);
+    _endIfCancelled(process, started);
     unawaited(process.stdout.drain<void>());
     final error = StringBuffer();
     process.stderr
@@ -408,6 +437,7 @@ class LinuxDesktop implements Desktop {
 
   @override
   Future<String> shell(String command) async {
+    final started = _cancels;
     // `timeout` runs the command in its own process group and forwards our
     // signal to it, so Stop also ends everything the command started.
     final process = await Process.start('timeout',
@@ -415,6 +445,7 @@ class LinuxDesktop implements Desktop {
         workingDirectory: _env['HOME'],
         environment: _env,
         includeParentEnvironment: false);
+    _endIfCancelled(process, started);
     _command = process;
     await process.stdin.close();
     final output = _BoundedOutput();
@@ -439,7 +470,10 @@ class LinuxDesktop implements Desktop {
   }
 
   @override
-  void cancel() => _command?.kill();
+  void cancel() {
+    _cancels++;
+    _command?.kill();
+  }
 }
 
 /// Keeps the beginning and end of long output without buffering all of it.

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:get/get.dart';
 import 'package:uuid/uuid.dart';
 
@@ -87,9 +88,13 @@ class AgentMeshService extends GetxService {
       host.port,
       timeout: timeout,
     );
+    var trusted = true;
     final client = SSHClient(
       socket,
       username: host.user,
+      // Asked before the password is sent.
+      onVerifyHostKey: (_, fingerprint) async => trusted =
+          await trustHostKey(Get.find<HiveService>(), host, utf8.decode(fingerprint)),
       onPasswordRequest: () => host.password,
     );
     try {
@@ -98,8 +103,32 @@ class AgentMeshService extends GetxService {
     } catch (_) {
       // An authentication timeout/failure must not leave the socket alive.
       socket.destroy();
+      if (!trusted) {
+        throw StateError(
+          'Agent Mesh: The SSH host key of ${host.host}:${host.port} has '
+          'changed. Someone may be intercepting the connection. If the server '
+          'was reinstalled, remove the host here and add it again.',
+        );
+      }
       rethrow;
     }
+  }
+
+  static String _hostKeySetting(AgentMeshHost host) =>
+      'agent_mesh_hostkey_${host.host}:${host.port}';
+
+  /// Trust on first use: remembers the key of an unknown server and accepts
+  /// only that one from then on.
+  @visibleForTesting
+  static Future<bool> trustHostKey(
+    HiveService hive,
+    AgentMeshHost host,
+    String fingerprint,
+  ) async {
+    final known = hive.getSetting<String>(_hostKeySetting(host));
+    if (known != null && known.isNotEmpty) return known == fingerprint;
+    await hive.setSetting(_hostKeySetting(host), fingerprint);
+    return true;
   }
 
   final HiveService _hive = Get.find<HiveService>();
@@ -186,7 +215,13 @@ class AgentMeshService extends GetxService {
     if (currentHostId.value == id) {
       await setCurrentHost(null);
     }
+    final removed = _hostById(id);
     await _hive.agentMeshHostsBox.delete(id);
+    // Adding the host again is how the user accepts a new key.
+    if (removed != null &&
+        !hosts.any((h) => h.host == removed.host && h.port == removed.port)) {
+      await _hive.setSetting(_hostKeySetting(removed), null);
+    }
   }
 
   Future<void> setCurrentHost(String? id) async {

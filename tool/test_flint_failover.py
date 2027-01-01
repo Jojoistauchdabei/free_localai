@@ -24,6 +24,7 @@ def free_port():
 
 class MockReplica(BaseHTTPRequestHandler):
     fail_inference = False
+    status = 503
     requests = 0
 
     def log_message(self, *_args):
@@ -45,7 +46,7 @@ class MockReplica(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         self.rfile.read(length)
         if type(self).fail_inference:
-            self.send_response(503)
+            self.send_response(type(self).status)
             data = b'{"error":"mock replica unavailable"}'
         else:
             self.send_response(200)
@@ -129,6 +130,17 @@ class RouterFailoverTest(unittest.TestCase):
         self.assertEqual(headers["x-flint-attempts"], "2")
         self.assertEqual(self.servers[0].RequestHandlerClass.requests, 1)
         self.assertEqual(self.servers[1].RequestHandlerClass.requests, 1)
+
+    def test_node_timeout_is_final(self):
+        self.servers[0].RequestHandlerClass.status = 504
+        request = urllib.request.Request(
+            self.base + "/v1/chat/completions", data=b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(request, timeout=3)
+        with raised.exception as error:
+            self.assertEqual(error.code, 504)
+        self.assertEqual(self.servers[1].RequestHandlerClass.requests, 0,
+                         "another node would need just as long")
 
 
 if __name__ == "__main__":

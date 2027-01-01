@@ -86,6 +86,14 @@ class ComfyStudioService extends GetxService {
   Future<void>? _starting;
   String? _promptId;
   bool _cancelled = false;
+
+  /// For one question about a running job, including the whole answer.
+  @visibleForTesting
+  Duration pollTimeout = const Duration(seconds: 15);
+
+  /// How long a running job may leave every question unanswered.
+  @visibleForTesting
+  Duration silenceLimit = const Duration(minutes: 5);
   final _log = <String>[];
 
   String get _app => '${root.path}/app';
@@ -260,14 +268,7 @@ class ComfyStudioService extends GetxService {
       await _asset('privatelm_amd.py', '$staged/custom_nodes/privatelm_amd.py');
     }
     await _asset('launch.py', '$staged/launch.py');
-    final app = Directory(_app);
-    if (await app.exists()) {
-      // Keep the user's own nodes, settings and workflows across updates.
-      await _run('cp', ['-rnT', '$_app/user', '$staged/user'], optional: true);
-      await _run('cp', ['-rnT', '$_app/custom_nodes', '$staged/custom_nodes']);
-      await app.delete(recursive: true);
-    }
-    await Directory(staged).rename(_app);
+    await replaceApp(staged);
 
     next('setting up Python $comfyPython');
     await _run(_uv, [
@@ -298,6 +299,61 @@ class ComfyStudioService extends GetxService {
     for (final dir in ['tmp', 'pip-cache']) {
       final d = Directory('${root.path}/$dir');
       if (await d.exists()) await d.delete(recursive: true);
+    }
+  }
+
+  /// Puts the new ComfyUI in [staged] in place of the old one and keeps the
+  /// user's own nodes, settings and workflows. The old folder is only deleted
+  /// once the new one, with everything copied, has taken its place.
+  @visibleForTesting
+  Future<void> replaceApp(String staged) async {
+    final app = Directory(_app);
+    final old = Directory('$_app.old');
+    try {
+      if (await old.exists()) {
+        // An earlier update was interrupted between or after the renames.
+        await app.exists()
+            ? await old.delete(recursive: true)
+            : await old.rename(_app);
+      }
+      final update = await app.exists();
+      if (update) {
+        for (final dir in const ['user', 'custom_nodes']) {
+          await _copyMissing('$_app/$dir', '$staged/$dir');
+        }
+        await app.rename(old.path);
+      }
+      try {
+        await Directory(staged).rename(_app);
+      } on FileSystemException {
+        if (update) await old.rename(_app);
+        rethrow;
+      }
+      if (update) await old.delete(recursive: true);
+    } on FileSystemException catch (e) {
+      throw StudioException('ComfyUI was not replaced cleanly. Your workflows '
+          'and settings were not deleted.\n$e');
+    }
+  }
+
+  /// Copies what does not exist at [to] yet. Not `cp -n`: some versions of it
+  /// report skipped files as a failure, which hides real ones.
+  Future<void> _copyMissing(String from, String to) async {
+    if (_cancelled) throw const StudioCancelled();
+    final type = await FileSystemEntity.type(from, followLinks: false);
+    final exists = await FileSystemEntity.type(to, followLinks: false) !=
+        FileSystemEntityType.notFound;
+    if (type == FileSystemEntityType.link && !exists) {
+      await Link(to).create(await Link(from).target());
+    } else if (await FileSystemEntity.isDirectory(from)) {
+      if (exists && !await FileSystemEntity.isDirectory(to)) return;
+      await Directory(to).create(recursive: true);
+      await for (final entry in Directory(from).list(followLinks: false)) {
+        final name = entry.path.split('/').last;
+        await _copyMissing('$from/$name', '$to/$name');
+      }
+    } else if (type == FileSystemEntityType.file && !exists) {
+      await File(from).copy(to);
     }
   }
 
@@ -335,7 +391,7 @@ class ComfyStudioService extends GetxService {
       };
 
   Future<void> _run(String tool, List<String> args,
-      {bool optional = false, String? failure}) async {
+      {String? failure}) async {
     if (_cancelled) throw const StudioCancelled();
     final Process process;
     try {
@@ -357,7 +413,7 @@ class ComfyStudioService extends GetxService {
     await Future.wait([_capture(process.stdout), _capture(process.stderr)]);
     final code = await process.exitCode;
     if (_cancelled) throw const StudioCancelled();
-    if (code != 0 && !optional) {
+    if (code != 0) {
       throw StudioException(failure ?? 'Installation failed.\n${_tail(6)}');
     }
   }
@@ -394,6 +450,7 @@ class ComfyStudioService extends GetxService {
         : [
             for (final d in [
               'app',
+              'app.old',
               'venv',
               'python',
               'bin',
@@ -643,28 +700,33 @@ class ComfyStudioService extends GetxService {
 
   Future<bool> _answers() async {
     try {
-      await _request('GET', '/system_stats');
+      await _request('GET', '/system_stats', timeout: pollTimeout);
       return true;
     } on Exception {
       return false;
     }
   }
 
-  Future<dynamic> _request(String method, String path, [Object? body]) async {
+  Future<dynamic> _request(String method, String path,
+      {Object? body, Duration timeout = const Duration(seconds: 60)}) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
-    try {
+    Future<dynamic> exchange() async {
       final request = await client.openUrl(method, _uri(path));
       if (body != null) {
         request.headers.contentType = ContentType.json;
         request.write(jsonEncode(body));
       }
-      final response =
-          await request.close().timeout(const Duration(seconds: 60));
+      final response = await request.close();
       final text = await response.transform(utf8.decoder).join();
       if (response.statusCode != HttpStatus.ok) {
         throw StudioException('ComfyUI rejected the request: $text');
       }
       return text.isEmpty ? null : jsonDecode(text);
+    }
+
+    try {
+      // Covers the answer's body too: a server can stall after the headers.
+      return await exchange().timeout(timeout);
     } finally {
       client.close(force: true);
     }
@@ -733,10 +795,12 @@ class ComfyStudioService extends GetxService {
       final client = 'privatelm-${DateTime.now().microsecondsSinceEpoch}';
       status.value = 'Loading ${model.title}';
       events = await WebSocket.connect(
-          'ws://127.0.0.1:${port.value}/ws?clientId=$client');
+              'ws://127.0.0.1:${port.value}/ws?clientId=$client')
+          .timeout(const Duration(seconds: 60));
       events.listen(_onEvent, onError: (_) {});
       final queued = await _request(
-          'POST', '/prompt', {'prompt': workflow, 'client_id': client});
+          'POST', '/prompt',
+          body: {'prompt': workflow, 'client_id': client});
       final id = _promptId = queued['prompt_id'] as String;
       if (_cancelled) await cancelGenerate();
       final file = await _result(id);
@@ -748,6 +812,9 @@ class ComfyStudioService extends GetxService {
       if (_cancelled) throw const StudioCancelled();
       if (e is! StudioException && _server == null) {
         throw StudioException('ComfyUI stopped unexpectedly.\n${_tail(8)}');
+      }
+      if (e is TimeoutException) {
+        throw const StudioException('ComfyUI did not answer. Try again.');
       }
       rethrow;
     } finally {
@@ -795,6 +862,7 @@ class ComfyStudioService extends GetxService {
   }
 
   Future<File> _result(String id) async {
+    final silence = Stopwatch()..start();
     while (true) {
       if (_server == null) {
         throw StudioException('ComfyUI stopped unexpectedly.\n${_tail(8)}');
@@ -810,12 +878,19 @@ class ComfyStudioService extends GetxService {
           if (_cancelled) throw const StudioCancelled();
           throw const StudioException('The run was removed in ComfyUI.');
         }
+        silence.reset();
       } on StudioCancelled {
         rethrow;
       } on StudioException {
         rethrow;
       } on Exception {
         // Busy while it moves models between RAM and VRAM.
+        if (_cancelled) throw const StudioCancelled();
+        if (silence.elapsed > silenceLimit) {
+          await stop();
+          throw StudioException('ComfyUI stopped answering and was closed. '
+              'Try again.\n${_tail(8)}');
+        }
       }
       if (entry != null) return resultFile(entry, output);
       await Future<void>.delayed(const Duration(seconds: 1));
@@ -823,10 +898,11 @@ class ComfyStudioService extends GetxService {
   }
 
   Future<Map?> _history(String id) async =>
-      ((await _request('GET', '/history/$id')) as Map)[id] as Map?;
+      ((await _request('GET', '/history/$id', timeout: pollTimeout))
+          as Map)[id] as Map?;
 
   Future<bool> _isQueued(String id) async {
-    final queue = await _request('GET', '/queue') as Map;
+    final queue = await _request('GET', '/queue', timeout: pollTimeout) as Map;
     return [...queue['queue_running'] as List, ...queue['queue_pending'] as List]
         .any((item) => (item as List)[1] == id);
   }
@@ -870,10 +946,10 @@ class ComfyStudioService extends GetxService {
     final id = _promptId;
     if (id == null || port.value == null) return;
     try {
-      await _request('POST', '/queue', {
+      await _request('POST', '/queue', body: {
         'delete': [id]
       });
-      await _request('POST', '/interrupt', {'prompt_id': id});
+      await _request('POST', '/interrupt', body: {'prompt_id': id});
     } on Exception {
       // The run may already be over.
     }

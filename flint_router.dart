@@ -119,6 +119,9 @@ class Job {
       if (accept != null) out.headers.set('accept', accept);
       out.add(body);
       final result = await out.close().timeout(answerWait);
+      if (result.statusCode == HttpStatus.gatewayTimeout) {
+        throw TimeoutException('The node gave up on the answer');
+      }
       if (result.statusCode >= 500) {
         throw UpstreamError();
       }

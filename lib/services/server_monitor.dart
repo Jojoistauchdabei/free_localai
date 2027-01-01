@@ -33,6 +33,9 @@ enum ServerEngine {
   /// LiteRT-LM hands over text chunks, not tokens.
   litert('LiteRT-LM', countsTokens: false, observable: true),
 
+  /// Hands over text chunks and may revise them.
+  localmaxxer('LocalMaxxer', countsTokens: false, observable: true),
+
   /// Gemini Nano / Apple Intelligence.
   system('System AI', countsTokens: false, observable: false),
 

@@ -1,0 +1,13 @@
+00:00 +0: loading /home/jonas/Schreibtisch/free_localai/test/tmp_audit_e85d708_test.dart
+00:00 +0: continuation and bounds
+original kept: false
+characters for 2000: 4000
+00:00 +1: redo
+[LocalMaxxer] 1 tokens, null t/s, ttftMs=null
+stream=A final=B
+00:00 +2: length
+length reply: partial
+00:00 +3: flint encoding
+encoding: Invalid argument (string): Contains invalid characters.: "data: \"Grüße — 世界\""
+[]
+00:00 +4: All tests passed!

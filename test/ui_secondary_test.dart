@@ -255,7 +255,9 @@ class _Apps extends AppsService {
   Future<String?> read(String name) async => files[name];
   @override
   Future<String?> save(String name, String html,
-      {bool overwrite = true}) async {
+      {bool overwrite = true,
+      bool Function()? isCancelled,
+      void Function()? onSaved}) async {
     files[name] = html;
     apps.removeWhere((a) => a.name == name);
     apps.insert(0, _entry(name, DateTime(2026).add(Duration(days: ++_time))));

@@ -23,6 +23,7 @@ import '../core/ui.dart';
 import 'app_log_service.dart';
 import 'hive_service.dart';
 import 'inference_linux_engine.dart';
+import 'mesh/mesh_logic.dart';
 import 'mesh_service.dart';
 import 'resources/metrics_collector.dart';
 
@@ -215,6 +216,20 @@ class LocalCpuDevice {
         logicalCores: logicalCores,
         allocatedCores: allocatedCores ?? this.allocatedCores,
       );
+}
+
+/// Free memory (MiB) a desktop can hold a model in: its RAM plus the memory
+/// of the [gpus] it may use. Integrated ones share the RAM, so together they
+/// never offer more than what is free there.
+double modelMemoryMb(LocalCpuDevice cpu, Iterable<LocalGpuDevice> gpus) {
+  var shared = cpu.usableMemoryBytes;
+  var dedicated = 0;
+  for (final gpu in gpus) {
+    gpu.isIntegrated
+        ? shared += gpu.freeMemoryBytes
+        : dedicated += gpu.freeMemoryBytes;
+  }
+  return (math.min(shared, cpu.freeMemoryBytes) + dedicated) / (1024 * 1024);
 }
 
 /// A phone the master can put layers on, for planning a load.
@@ -871,19 +886,17 @@ class ClusterService extends GetxService {
     }
   }
 
-  /// Finds this device's IPv4 address on Wi-Fi (wlan* on Android, en0 on
-  /// iOS), if any.
+  /// Finds the IPv4 address other devices reach this one at, if any. The same
+  /// choice as the mesh makes, or the two would overwrite each other.
   Future<void> refreshWifiAddress() async {
     try {
       final interfaces =
           await NetworkInterface.list(type: InternetAddressType.IPv4);
-      final wifi = Platform.isLinux || Platform.isWindows
-          ? interfaces.where((i) => !i.name.startsWith('lo'))
-          : interfaces
-              .where((i) => i.name.startsWith('wlan') || i.name == 'en0');
-      wifiAddress.value = wifi.isEmpty || wifi.first.addresses.isEmpty
-          ? null
-          : wifi.first.addresses.first.address;
+      wifiAddress.value = MeshLogic.lanAddress([
+        for (final i in interfaces)
+          if (i.addresses.isNotEmpty)
+            (name: i.name, address: i.addresses.first.address),
+      ], Platform.operatingSystem);
     } catch (_) {
       wifiAddress.value = null;
     }
@@ -1192,6 +1205,13 @@ class ClusterService extends GetxService {
       showToast('Phone cluster', 'Not reachable, loading without: $names');
     }
 
+    // Alone, the desktop engine places the model itself, also one that is
+    // larger than the free memory.
+    if (available.isEmpty && isDesktopBridge) {
+      await _clearCluster();
+      return 0;
+    }
+
     final modelMb = await File(modelPath).length() / (1024 * 1024);
     final needMb = modelMb * 1.1; // + KV cache and working buffers
     _localSpeed ??= await _cachedBenchmark()
@@ -1199,10 +1219,14 @@ class ClusterService extends GetxService {
     // Free RAM: workers report theirs when they start. The master also runs
     // the app and the KV cache, so it offers less of its own. The integrated
     // GPU's share of the same physical RAM is subtracted first.
+    // The bridge fills the selected graphics cards first, then the RAM.
+    if (isDesktopBridge) await refreshLocalGpuDevices();
     refreshLocalCpuDevice();
+    final localCpu = localCpuDevice.value;
     final localRamMb = isDesktopBridge
-        ? (localCpuDevice.value?.usableMemoryBytes.toDouble() ??
-            _linuxAvailableRamMb())
+        ? (localCpu != null
+            ? modelMemoryMb(localCpu, selectedLocalGpus)
+            : _linuxAvailableRamMb())
         : await LlamaCluster.localFreeRamMb().timeout(
             const Duration(seconds: 10), onTimeout: () => 2048);
     // Mesh contribution policy: a device on a slow link (e.g. Tailscale over

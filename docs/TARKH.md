@@ -35,8 +35,9 @@ kann die Umgebungsvariable beim Start der App auf deren Modell-Dateinamen
 gesetzt werden.
 
 Linux-Builds finden `quanta_core` beim CMake-Aufruf über PATH oder
-`~/.local/bin` und kopieren die Datei ins Bundle. Ohne diese Datei bleibt
-der Servermodus verfügbar. Für Android vor dem APK-Build Abschnitt 4 beachten.
+`~/.local/bin` und kopieren die Datei ins Bundle. Fehlt sie, baut
+`tool/package_linux_engines.sh` sie aus dem festen Tarkh-Commit. Ohne diese
+Datei bleibt der Servermodus verfügbar. Für Android vor dem APK-Build Abschnitt 4 beachten.
 Auf einem Entwicklungssystem mit SDK 37 kann der Android-Build mit
 `ORG_GRADLE_PROJECT_privatelmSdk=37` gestartet werden.
 

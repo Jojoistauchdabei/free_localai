@@ -289,6 +289,36 @@ void main() {
     });
   }
 
+  for (final json in [false, true]) {
+    test('an answer cut off at the token limit says so (json: $json)',
+        () async {
+      final server = await serve((request) async {
+        await request.drain<void>();
+        final choice = jsonEncode({
+          'choices': [
+            {
+              json ? 'message' : 'delta': {'content': 'partial'},
+              'finish_reason': 'length',
+            }
+          ]
+        });
+        request.response.headers.contentType = json
+            ? ContentType.json
+            : ContentType('text', 'event-stream', charset: 'utf-8');
+        request.response
+            .write(json ? choice : 'data: $choice\n\ndata: [DONE]\n\n');
+        await request.response.close();
+      });
+      final engine = TarkhEngine(baseUrl: 'http://127.0.0.1:${server.port}');
+      final handle = GenerationHandle();
+      final reply =
+          await engine.chat(prompt: 'x', modelId: 'm', handle: handle);
+      expect(reply, startsWith('partial\n\n⚠️'));
+      expect(reply, contains('token limit'));
+      expect(handle.truncated, isTrue);
+    });
+  }
+
   test('a queued chat gets the full timeout for its own turn', () async {
     var turn = Future<void>.value();
     final server = await serve((request) {

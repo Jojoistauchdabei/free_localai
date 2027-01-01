@@ -99,6 +99,27 @@ void main() {
     await dir.delete(recursive: true);
   });
 
+  test('a server keeps the host key of its first connection', () async {
+    final hive = Get.find<HiveService>();
+    AgentMeshHost at(int port) => AgentMeshHost(
+        id: 'host-$port', host: 'vm.lan', port: port, user: 'root');
+    Future<bool> trust(int port, String key) =>
+        AgentMeshService.trustHostKey(hive, at(port), key);
+    expect(await trust(22, 'SHA256:a'), isTrue);
+    expect(await trust(22, 'SHA256:a'), isTrue);
+    expect(await trust(22, 'SHA256:b'), isFalse);
+    expect(await trust(22, 'SHA256:a'), isTrue, reason: 'b was not stored');
+    expect(await trust(2222, 'SHA256:b'), isTrue, reason: 'another server');
+
+    await mesh.addHost(
+        host: AgentMeshHost(
+            id: 'second-user', host: 'vm.lan', port: 22, user: 'me'));
+    await mesh.removeHost('second-user');
+    expect(await trust(22, 'SHA256:b'), isFalse, reason: 'host-1 still uses it');
+    await mesh.removeHost('host-1');
+    expect(await trust(22, 'SHA256:b'), isTrue);
+  });
+
   test(
     'connect marks the host connected and sets it as current host',
     () async {

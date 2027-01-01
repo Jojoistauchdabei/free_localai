@@ -72,7 +72,9 @@ async fn main() {
                 Some("keep-both") => plm_node::sync::ConflictPolicy::KeepBoth,
                 Some("src-wins") => plm_node::sync::ConflictPolicy::SrcWins,
                 Some("dst-wins") => plm_node::sync::ConflictPolicy::DstWins,
-                _ => plm_node::sync::ConflictPolicy::NewerWins,
+                None | Some("newer-wins") => plm_node::sync::ConflictPolicy::NewerWins,
+                // A typo must not pick a policy that overwrites files.
+                Some(other) => { eprintln!("unknown conflict policy: {other}"); std::process::exit(2); }
             };
             let r = plm_node::sync::sync_bidirectional(std::path::Path::new(&src), std::path::Path::new(&dst), policy).expect("sync");
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({

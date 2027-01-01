@@ -158,6 +158,48 @@ void main() {
     expect(host.handles, hasLength(2), reason: 'a stopped chat is not retried');
   });
 
+  test('a device that vanished during an answer is noticed', () async {
+    final gone = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final open = <Socket>[];
+    gone.listen((socket) {
+      open.add(socket);
+      socket.listen((_) {}, onError: (_) {});
+      // The question arrived; from now on nothing answers any more.
+      gone.close();
+    });
+    addTearDown(() {
+      for (final socket in open) {
+        socket.destroy();
+      }
+    });
+    mesh.hostCheckInterval = const Duration(milliseconds: 100);
+    mesh.nodes.assignAll([
+      MeshNodeInfo(
+        id: 'peer',
+        name: 'Peer',
+        controlEndpoint: '127.0.0.1:${gone.port}',
+        state: NodeState.online,
+        modelLoaded: true,
+        modelName: 'modell.gguf',
+        sinceMs: 1,
+        pairedAtMs: 1,
+      ),
+    ]);
+    await expectLater(
+        ask('eins', []).timeout(const Duration(seconds: 15)),
+        throwsA(isA<Exception>().having(
+            (e) => '$e', 'text', contains('stopped answering'))));
+  });
+
+  test('a slow answer of a reachable device is waited for', () async {
+    mesh.hostCheckInterval = const Duration(milliseconds: 50);
+    final answer = ask('eins', []);
+    await until(() => host.release.containsKey('eins'));
+    await Future<void>.delayed(const Duration(seconds: 1));
+    host.release['eins']!.complete();
+    expect(await answer, 'eins ende');
+  });
+
   test('a device is remembered under the address that reached us', () async {
     final client = HttpClient();
     addTearDown(() => client.close(force: true));

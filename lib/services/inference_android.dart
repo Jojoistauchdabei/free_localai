@@ -54,7 +54,7 @@ class LoadResult {
   });
 }
 
-/// Android & iOS inference engine â€” wraps llama_flutter_android.
+/// Android & iOS inference engine — wraps llama_flutter_android.
 class InferenceEngine {
   LocalMaxxerEngine? _lmx;
   Future<LocalMaxxerEngine?> Function()? _openLmx;
@@ -131,7 +131,8 @@ class InferenceEngine {
 
   String? _liteConversationSystemPrompt;
   double? _liteConversationTemperature;
-  bool _liteConversationHasMessages = false;
+  // What that conversation holds, without the model's latest reply.
+  List<Map<String, String>> _liteConversationTurns = const [];
   // Which chat or caller the native LiteRT conversation belongs to.
   // A different one must never continue another's conversation.
   String? _liteConversationOwner;
@@ -216,7 +217,7 @@ class InferenceEngine {
       }
     } catch (_) {}
 
-    // â”€â”€ GPU Detection â”€â”€
+    // ── GPU Detection ──
     int gpuLayers = 0;
     String gpuNameStr = '';
     int freeRamBytes = 0;
@@ -239,7 +240,7 @@ class InferenceEngine {
         // On phones the GPU shares system RAM, and offloading copies the
         // weights into GPU buffers (CPU mode maps the file instead). If the
         // model + vision file won't fit in free RAM with that copy, Android's
-        // low-memory killer closes the app â€” so stay on the CPU.
+        // low-memory killer closes the app — so stay on the CPU.
         final modelBytes = await _fileLength(modelPath);
         final visionBytes =
             mmprojPath == null ? 0 : await _fileLength(mmprojPath);
@@ -247,18 +248,18 @@ class InferenceEngine {
         final free = gpu.freeRamBytes;
         if (free > 0 && needed > free) {
           print('[Inference] Model needs ~${needed ~/ (1024 * 1024)}MB for GPU '
-              'offload but only ${free ~/ (1024 * 1024)}MB is free â€” using CPU');
+              'offload but only ${free ~/ (1024 * 1024)}MB is free — using CPU');
         } else {
           gpuLayers = gpu.recommendedGpuLayers;
           print(
-              '[Inference] âœ“ GPU offload: $gpuLayers layers on ${gpu.gpuName}');
+              '[Inference] ✓ GPU offload: $gpuLayers layers on ${gpu.gpuName}');
         }
       }
     } catch (e) {
-      print('[Inference] GPU detection failed: $e â€” CPU fallback');
+      print('[Inference] GPU detection failed: $e — CPU fallback');
     }
 
-    // â”€â”€ Thread Tuning â”€â”€
+    // ── Thread Tuning ──
     int threads = Platform.numberOfProcessors.clamp(1, 256);
     // The cluster view's CPU allocation wins when set; otherwise keep every
     // logical core (the old default). Swept on the Pixel 8 Pro.
@@ -278,7 +279,7 @@ class InferenceEngine {
     if (isTensorSoC && modelName.contains('gemma')) {
       threads = 1;
       print(
-          '[Inference] Tensor SoC + Gemma detected â€” forcing single-threaded inference');
+          '[Inference] Tensor SoC + Gemma detected — forcing single-threaded inference');
     }
 
     if (allowGgufGpu) {
@@ -299,7 +300,7 @@ class InferenceEngine {
       threads = choice.threads;
     }
 
-    // â”€â”€ Load Progress â”€â”€
+    // ── Load Progress ──
     await _loadProgressSub?.cancel();
     _loadProgressSub = null;
     try {
@@ -308,7 +309,7 @@ class InferenceEngine {
       });
     } catch (_) {}
 
-    // â”€â”€ Load â”€â”€
+    // ── Load ──
     // Tuning overrides stay user-tunable through Hive settings (no UI needed):
     // tps_n_batch, tps_n_ubatch, tps_threads_batch, tps_flash_attn,
     // tps_kv_cache_type, tps_kv_cache_type_k/_v.
@@ -367,7 +368,7 @@ class InferenceEngine {
     final accel = gpuLayers > 0
         ? 'GPU ($gpuLayers layers, $gpuNameStr)'
         : 'CPU ($threads threads)';
-    print('[Inference] âœ“ Model loaded: $accel, ctx=$contextSize, ubatch $nUbatch, flash_attn $flashAttn, kv $kvType');
+    print('[Inference] ✓ Model loaded: $accel, ctx=$contextSize, ubatch $nUbatch, flash_attn $flashAttn, kv $kvType');
 
     return LoadResult(
       success: true,
@@ -546,7 +547,7 @@ class InferenceEngine {
         : '';
     final accel = gpus.isEmpty ? 'CPU' : 'GPU $gpus';
     print(
-        '[Inference] âœ“ Model loaded: $accel ($threads threads, ubatch $nUbatch, '
+        '[Inference] ✓ Model loaded: $accel ($threads threads, ubatch $nUbatch, '
         'flash_attn $flashAttn, kv $kvType), ctx=$contextSize');
     return LoadResult(
       success: true,
@@ -726,6 +727,8 @@ class InferenceEngine {
         unregister?.call();
       }
     }
+    // API clients decide themselves what belongs to the conversation.
+    final fromServer = conversationKey.startsWith('server:');
     final turbo = _lmx;
     if (turbo != null) {
       if ((imagePath ?? '').isNotEmpty || (audioPath ?? '').isNotEmpty) {
@@ -733,7 +736,6 @@ class InferenceEngine {
       }
       final history = [...?conversationHistory];
       // The UI can include the current prompt. Server history excludes it.
-      final fromServer = conversationKey.startsWith('server:');
       if (!fromServer && history.isNotEmpty &&
           history.last['role'] == 'user' && history.last['content'] == prompt) {
         history.removeLast();
@@ -769,6 +771,7 @@ class InferenceEngine {
       imagePath: imagePath,
       audioPath: audioPath,
       jsonSchema: jsonSchema,
+      fullHistory: fromServer,
       handle: handle,
       onToken: onToken,
     );
@@ -811,6 +814,7 @@ class InferenceEngine {
       return 'GGUF audio input is not available in this build yet. Text files can be read when their content is attached, but audio needs a model/runtime path that supports audio input.';
     }
 
+    final fullHistory = conversationKey.startsWith('server:');
     final completer = Completer<String>();
     final buffer = StringBuffer();
     bool completed = false;
@@ -820,12 +824,12 @@ class InferenceEngine {
 
     // Timeouts and stop must halt the native engine too; cancelling the Dart
     // subscription alone leaves llama.cpp generating in the background.
-    void finish(String result, {bool stopNative = true}) {
+    void finish(String result, {bool stopNative = true, bool cut = false}) {
       if (!completed && !_disposed) {
         completed = true;
         hardTimer?.cancel();
         handle?.completionTokens = tokenCount;
-        handle?.truncated = tokenCount >= maxTokens;
+        handle?.truncated = cut || tokenCount >= maxTokens;
         _idleTimer?.cancel();
         _subscription?.cancel();
         _onStop = null;
@@ -844,12 +848,12 @@ class InferenceEngine {
       finish(buffer.toString());
     };
 
-    // â”€â”€ Use generateChat() for native template handling â”€â”€
+    // ── Use generateChat() for native template handling ──
     Stream<String>? stream;
     try {
       final messages = _buildChatMessages(
           prompt, conversationHistory, systemPrompt,
-          imagePath: imagePath);
+          imagePath: imagePath, fullHistory: fullHistory);
       stream = _controller!.generateChat(
         messages: messages,
         template: null,
@@ -863,7 +867,7 @@ class InferenceEngine {
       );
       print('[Inference] generateChat() started (${messages.length} messages)');
     } catch (e) {
-      print('[Inference] generateChat() failed: $e â€” fallback to generate()');
+      print('[Inference] generateChat() failed: $e — fallback to generate()');
       try {
         await _controller!.stop();
       } catch (_) {}
@@ -885,15 +889,15 @@ class InferenceEngine {
     _subscription = stream.listen(
       (token) {
         if (tokenCount == 0) {
-          print('[Inference] âœ“ FIRST TOKEN received! Prefill done.');
+          print('[Inference] ✓ FIRST TOKEN received! Prefill done.');
         }
         // Any token (even one that cleans to nothing) means the engine is
         // alive. The limit only catches a stuck engine: big models on CPU
         // can pause several seconds between tokens.
         _idleTimer?.cancel();
-        _idleTimer = Timer(_tokenStallTimeout, () {
-          print('[Inference] Idle timeout â€” $tokenCount tokens');
-          finish(buffer.toString());
+        _idleTimer = Timer(tokenStallTimeout, () {
+          print('[Inference] Idle timeout — $tokenCount tokens');
+          finish(_stalled(buffer), cut: true);
         });
         final clean = _sanitizeGemmaGarbage(token);
         if (clean.isEmpty) return;
@@ -902,18 +906,18 @@ class InferenceEngine {
         onToken?.call(clean);
       },
       onDone: () {
-        print('[Inference] Stream onDone â€” $tokenCount tokens total');
+        print('[Inference] Stream onDone — $tokenCount tokens total');
         finish(buffer.toString(), stopNative: false);
       },
       onError: (error) {
         print('[Inference] Stream error: $error');
-        finish('ERROR: Generation failed â€” $error');
+        finish('ERROR: Generation failed — $error');
       },
     );
 
     // Once the first token arrives the per-token stall timeout takes over.
     final promptLimit =
-        _promptLimit(prompt, conversationHistory, systemPrompt);
+        _promptLimit(prompt, conversationHistory, systemPrompt, fullHistory);
     _idleTimer = Timer(promptLimit, () {
       if (tokenCount == 0) {
         finish(
@@ -927,7 +931,7 @@ class InferenceEngine {
         final partial = buffer.toString();
         finish(partial.isEmpty
             ? 'ERROR: Generation timed out.'
-            : '$partial$_timeLimitNote');
+            : '$partial$_timeLimitNote', cut: true);
       }
     });
 
@@ -1062,6 +1066,7 @@ class InferenceEngine {
     String? imagePath,
     String? audioPath,
     Map<String, dynamic>? jsonSchema,
+    required bool fullHistory,
     GenerationHandle? handle,
     void Function(String token)? onToken,
   }) async {
@@ -1080,8 +1085,9 @@ class InferenceEngine {
     if (handle?.isCancelled ?? false) return '';
 
     // Everything below is local to this answer: several run side by side.
-    final messages =
-        _buildChatMessages(prompt, conversationHistory, systemPrompt);
+    final messages = _buildChatMessages(
+        prompt, conversationHistory, systemPrompt,
+        fullHistory: fullHistory);
     final generation = hasImage || jsonSchema != null
         ? engine.generateChatJson(
             messages: [
@@ -1135,8 +1141,8 @@ class InferenceEngine {
   }
 
   /// Collects one answer of the bridge and watches over it. `complete` is
-  /// true only when the engine itself finished the answer, `cut` when the
-  /// token limit or the context ended it.
+  /// true only when the engine itself finished the answer, `cut` when a
+  /// limit, the context or a stuck engine ended it.
   Future<({String text, String? error, bool complete, bool cut})> _follow(
     LinuxGeneration generation, {
     required int maxTokens,
@@ -1152,6 +1158,7 @@ class InferenceEngine {
     Timer? watchdog;
     var lastProgress = 0;
     var lastActivity = DateTime.now();
+    DateTime? waitingSince;
     var worked = Duration.zero;
     final hardLimit =
         _hardTimeout(maxTokens, minSeconds: 180) * parallel;
@@ -1195,19 +1202,27 @@ class InferenceEngine {
     );
 
     // Other chats slow this one down, so judge it by the engine's progress on
-    // it (prompt tokens included) and never while it waits for its turn.
+    // it (prompt tokens included). While it waits for its turn, the progress of
+    // the others counts: each of them has its own watchdog.
     const step = Duration(seconds: 1);
     watchdog = Timer.periodic(step, (_) {
       final now = DateTime.now();
       final progress = generation.progress;
       if (generation.waiting) {
+        var since = waitingSince ??= now;
+        if (_engineProgressAt.isAfter(since)) since = _engineProgressAt;
+        if (now.difference(since) > queueStallTimeout) {
+          finish('ERROR: The model is stuck on an earlier answer. Load the '
+              'model again.');
+        }
         lastActivity = now;
         return;
       }
+      waitingSince = null;
       worked += step;
       if (progress != lastProgress) {
         lastProgress = progress;
-        lastActivity = now;
+        lastActivity = _engineProgressAt = now;
       }
       final partial = buffer.toString();
       if (tokenCount == 0 &&
@@ -1215,12 +1230,12 @@ class InferenceEngine {
         finish(
             'ERROR: Model did not respond. Try a smaller model or shorter conversation.');
       } else if (tokenCount > 0 &&
-          now.difference(lastActivity) > _tokenStallTimeout) {
-        finish(partial);
+          now.difference(lastActivity) > tokenStallTimeout) {
+        finish(_stalled(buffer), cut: true);
       } else if (worked > hardLimit) {
         finish(partial.isEmpty
             ? 'ERROR: Generation timed out.'
-            : '$partial$_timeLimitNote');
+            : '$partial$_timeLimitNote', cut: true);
       }
     });
 
@@ -1264,18 +1279,20 @@ class InferenceEngine {
     var tokenCount = 0;
     Timer? hardTimer;
     final promptLimit =
-        _promptLimit(prompt, conversationHistory, systemPrompt);
+        _promptLimit(prompt, conversationHistory, systemPrompt,
+            conversationKey.startsWith('server:'));
     final conversation = _liteConversation;
 
     // Unless the stream ended on its own, the native engine is still
     // generating: cancel it, otherwise it keeps running and blocks the next
     // conversation reset.
-    void finish(String result, {bool cancelNative = true}) {
+    void finish(String result,
+        {bool cancelNative = true, bool cut = false}) {
       if (!completed && !_disposed) {
         completed = true;
         hardTimer?.cancel();
         handle?.completionTokens = tokenCount;
-        handle?.truncated = tokenCount >= maxTokens;
+        handle?.truncated = cut || tokenCount >= maxTokens;
         _idleTimer?.cancel();
         _subscription?.cancel();
         _onStop = null;
@@ -1313,7 +1330,6 @@ class InferenceEngine {
           if (tokenCount == 0) {
             print('[Inference] LiteRT-LM multimodal FIRST TOKEN received');
           }
-          _liteConversationHasMessages = true;
           tokenCount++;
           buffer.write(text);
           onToken?.call(text);
@@ -1323,14 +1339,13 @@ class InferenceEngine {
             return;
           }
           _idleTimer?.cancel();
-          _idleTimer = Timer(_tokenStallTimeout, () {
+          _idleTimer = Timer(tokenStallTimeout, () {
             print(
                 '[Inference] LiteRT-LM multimodal idle timeout - $tokenCount chunks');
-            finish(buffer.toString());
+            finish(_stalled(buffer), cut: true);
           });
         },
         onDone: () {
-          _liteConversationHasMessages = true;
           print(
               '[Inference] LiteRT-LM multimodal stream done - $tokenCount chunks');
           finish(buffer.toString(), cancelNative: false);
@@ -1352,7 +1367,7 @@ class InferenceEngine {
           final partial = buffer.toString();
           finish(partial.isEmpty
               ? 'ERROR: LiteRT-LM multimodal generation timed out.'
-              : '$partial$_timeLimitNote');
+              : '$partial$_timeLimitNote', cut: true);
         }
       });
 
@@ -1373,7 +1388,6 @@ class InferenceEngine {
         if (tokenCount == 0) {
           print('[Inference] LiteRT-LM FIRST TOKEN received');
         }
-        _liteConversationHasMessages = true;
         tokenCount++;
         buffer.write(text);
         onToken?.call(text);
@@ -1383,13 +1397,12 @@ class InferenceEngine {
           return;
         }
         _idleTimer?.cancel();
-        _idleTimer = Timer(_tokenStallTimeout, () {
+        _idleTimer = Timer(tokenStallTimeout, () {
           print('[Inference] LiteRT-LM idle timeout - $tokenCount chunks');
-          finish(buffer.toString());
+          finish(_stalled(buffer), cut: true);
         });
       },
       onDone: () {
-        _liteConversationHasMessages = true;
         print('[Inference] LiteRT-LM stream done - $tokenCount chunks');
         finish(buffer.toString(), cancelNative: false);
       },
@@ -1410,11 +1423,29 @@ class InferenceEngine {
         final partial = buffer.toString();
         finish(partial.isEmpty
             ? 'ERROR: LiteRT-LM generation timed out.'
-            : '$partial$_timeLimitNote');
+            : '$partial$_timeLimitNote', cut: true);
       }
     });
 
     return completer.future;
+  }
+
+  /// Whether a native conversation that holds [turns] and the reply to them
+  /// can go on with [history]. Not after an answer was generated anew or an
+  /// earlier message changed: the model would still see the old ones.
+  static bool continuesConversation(
+      List<Map<String, String>> turns, List<Map<String, String>> history) {
+    if (history.length != turns.length + 1 ||
+        history.last['role'] != 'assistant') {
+      return false;
+    }
+    for (var i = 0; i < turns.length; i++) {
+      if (turns[i]['role'] != history[i]['role'] ||
+          turns[i]['content'] != history[i]['content']) {
+        return false;
+      }
+    }
+    return true;
   }
 
   Future<void> _ensureLiteRtConversation({
@@ -1424,8 +1455,12 @@ class InferenceEngine {
     required double temperature,
     required String owner,
   }) async {
-    final hasIncomingHistory = conversationHistory != null &&
-        conversationHistory.any((msg) => (msg['content'] ?? '').isNotEmpty);
+    final history = _withoutPrompt(conversationHistory ?? const [], prompt);
+    final continues = continuesConversation(_liteConversationTurns, history);
+    _liteConversationTurns = [
+      ...history,
+      {'role': 'user', 'content': prompt},
+    ];
     // Server requests are stateless: each one carries its own history, so it
     // always gets a fresh conversation and never sees chat context.
     final shouldReset = _liteConversation == null ||
@@ -1433,19 +1468,21 @@ class InferenceEngine {
         _liteConversationOwner != owner ||
         _liteConversationSystemPrompt != systemPrompt ||
         _liteConversationTemperature != temperature ||
-        (_liteConversationHasMessages && !hasIncomingHistory);
+        !continues;
 
     if (!shouldReset) return;
 
     try {
       await _liteConversation?.dispose();
     } catch (_) {}
+    _liteConversation = null; // Creating the next one can fail.
 
     _liteConversation = await _liteEngine!.createConversation(
       LiteLmConversationConfig(
         systemInstruction: systemPrompt,
         initialMessages:
-            _buildLiteRtInitialMessages(prompt, conversationHistory),
+            _buildLiteRtInitialMessages(prompt, conversationHistory,
+                full: owner.startsWith('server:')),
         samplerConfig: LiteLmSamplerConfig(
           temperature: temperature,
           topK: 64,
@@ -1455,7 +1492,6 @@ class InferenceEngine {
     );
     _liteConversationSystemPrompt = systemPrompt;
     _liteConversationTemperature = temperature;
-    _liteConversationHasMessages = hasIncomingHistory;
     _liteConversationOwner = owner;
   }
 
@@ -1469,7 +1505,6 @@ class InferenceEngine {
     unawaited(_subscription?.cancel() ?? Future<void>.value());
     if (_linux != null) return; // each answer is stopped by its handle
     if (_isLiteRt) {
-      _liteConversationHasMessages = true;
       try {
         await _liteConversation?.cancel();
       } catch (_) {}
@@ -1491,10 +1526,10 @@ class InferenceEngine {
       _liteConversation = null;
       _liteConversationSystemPrompt = null;
       _liteConversationTemperature = null;
-      _liteConversationHasMessages = false;
+      _liteConversationTurns = const [];
       _liteConversationOwner = null;
     }
-    // llama.cpp (GGUF) is stateless per-generation â€” no native
+    // llama.cpp (GGUF) is stateless per-generation — no native
     // conversation object to reset.
   }
 
@@ -1561,10 +1596,10 @@ class InferenceEngine {
     _hasLoadedModel = false;
     _liteConversationSystemPrompt = null;
     _liteConversationTemperature = null;
-    _liteConversationHasMessages = false;
+    _liteConversationTurns = const [];
   }
 
-  // â”€â”€ Helpers â”€â”€
+  // ── Helpers ──
 
   /// Safety cap on a single generation. It scales with the token budget
   /// (allowing ~1 token/s) so slow phones aren't cut off mid-answer; the idle
@@ -1583,18 +1618,16 @@ class InferenceEngine {
   /// How long the engine may read the prompt before its first token. Slow
   /// phones read about 5 tokens per second, and nothing reports progress.
   static Duration _promptLimit(String prompt,
-      List<Map<String, String>>? history, String systemPrompt) {
+      List<Map<String, String>>? history, String systemPrompt, bool full) {
     var chars = prompt.length + systemPrompt.length;
-    final messages = history ?? const <Map<String, String>>[];
-    // Only the last 16 messages are sent.
-    for (final m in messages.skip(max(0, messages.length - 16))) {
+    for (final m in _sentHistory(history, prompt, full: full)) {
       chars += (m['content'] ?? '').length;
     }
     return Duration(seconds: (chars ~/ 3 ~/ 5).clamp(180, 1800));
   }
 
   static const _timeLimitNote =
-      '\n\nâš ï¸ Stopped: this reply hit the time limit for one response.';
+      '\n\n⚠️ Stopped: this reply hit the time limit for one response.';
 
   String _runtimeFor(String modelPath, String? modelRuntime) {
     final runtime = modelRuntime?.toLowerCase();
@@ -1606,22 +1639,31 @@ class InferenceEngine {
     return 'llama';
   }
 
+  /// The part of [history] that goes to the model next to [prompt]. The UI
+  /// can include the current prompt and is limited to the last 16 messages;
+  /// the [full] history of an API client is sent as it is.
+  static List<Map<String, String>> _sentHistory(
+      List<Map<String, String>>? history, String prompt,
+      {required bool full}) {
+    if (history == null || full) return history ?? const [];
+    return _withoutPrompt(
+        history.sublist(max(0, history.length - 16)), prompt);
+  }
+
+  static List<Map<String, String>> _withoutPrompt(
+          List<Map<String, String>> history, String prompt) =>
+      history.isNotEmpty &&
+              history.last['role'] == 'user' &&
+              history.last['content'] == prompt
+          ? history.sublist(0, history.length - 1)
+          : history;
+
   List<LiteLmMessage> _buildLiteRtInitialMessages(
     String prompt,
-    List<Map<String, String>>? history,
-  ) {
-    if (history == null || history.isEmpty) return const [];
-
-    var recent = history.length > 16
-        ? history.sublist(history.length - 16)
-        : List<Map<String, String>>.from(history);
-    if (recent.isNotEmpty &&
-        recent.last['role'] == 'user' &&
-        recent.last['content'] == prompt) {
-      recent = recent.sublist(0, recent.length - 1);
-    }
-
-    return recent
+    List<Map<String, String>>? history, {
+    required bool full,
+  }) {
+    return _sentHistory(history, prompt, full: full)
         .where((msg) => (msg['content'] ?? '').trim().isNotEmpty)
         .map((msg) {
       final content = msg['content'] ?? '';
@@ -1647,7 +1689,7 @@ class InferenceEngine {
 
   /// Strip Gemma garbage tokens that leak when Q4_K_M dequant is corrupt
   /// on Google Tensor SoC. Harmless on devices that don't produce them.
-  /// NOTE: Do NOT trim() â€” SentencePiece tokens rely on leading spaces.
+  /// NOTE: Do NOT trim() — SentencePiece tokens rely on leading spaces.
   Future<int> _fileLength(String path) async {
     try {
       return await File(path).length();
@@ -1657,8 +1699,21 @@ class InferenceEngine {
   }
 
   /// How long generation may go without a new token before it's treated as
-  /// stuck and ended.
-  static const _tokenStallTimeout = Duration(seconds: 30);
+  /// stuck and ended. Only tests change this.
+  static Duration tokenStallTimeout = const Duration(seconds: 30);
+
+  /// How long an answer waits in line while the engine makes no progress on
+  /// any other. Longer than every limit that frees the engine. Only tests
+  /// change this.
+  static Duration queueStallTimeout = const Duration(minutes: 5);
+
+  /// When the desktop engine last worked on any answer.
+  DateTime _engineProgressAt = DateTime(0);
+
+  /// The reply of an engine that stopped responding, marked as incomplete.
+  static String _stalled(StringBuffer partial) => partial.isEmpty
+      ? 'ERROR: The model stopped responding.'
+      : '$partial\n\n⚠️ Stopped: the model stopped responding.';
 
   String _sanitizeGemmaGarbage(String text) {
     return text
@@ -1692,24 +1747,14 @@ class InferenceEngine {
     List<Map<String, String>>? history,
     String systemPrompt, {
     String? imagePath,
+    bool fullHistory = false,
   }) {
     final messages = <ChatMessage>[];
     messages.add(ChatMessage(role: 'system', content: systemPrompt));
 
-    if (history != null && history.isNotEmpty) {
-      var recent = history.length > 16
-          ? history.sublist(history.length - 16)
-          : List.of(history);
-      if (recent.isNotEmpty &&
-          recent.last['role'] == 'user' &&
-          recent.last['content'] == prompt) {
-        recent = recent.sublist(0, recent.length - 1);
-      }
-      for (final msg in recent) {
-        final content = msg['content'] ?? '';
-        messages
-            .add(ChatMessage(role: msg['role'] ?? 'user', content: content));
-      }
+    for (final msg in _sentHistory(history, prompt, full: fullHistory)) {
+      messages.add(ChatMessage(
+          role: msg['role'] ?? 'user', content: msg['content'] ?? ''));
     }
 
     messages

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:get/get.dart';
@@ -152,6 +153,28 @@ class TarkhAppleEngineService extends GetxService {
     return bindings == null ? '' : bindings.readCString(bindings.version());
   }
 
+  /// The native engine exists once per process, and loading it runs beside the
+  /// UI: starts and stops have to take turns.
+  static Future<void> _last = Future.value();
+
+  static Future<T> _inTurn<T>(Future<T> Function() action) {
+    final result = _last.then((_) => action());
+    _last = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  /// Loading takes long enough to freeze the UI, so it needs its own isolate.
+  static Future<(int, String)> _startNative(int config) =>
+      Isolate.run(() {
+        final bindings = _bindings()!;
+        final bound = bindings
+            .start(Pointer<_QuantaEmbeddedConfigC>.fromAddress(config));
+        return (
+          bound,
+          bound > 0 ? '' : bindings.readCString(bindings.lastError())
+        );
+      });
+
   /// Starts the embedded server and returns its loopback port.
   Future<int?> start({
     required String modelPath,
@@ -159,6 +182,20 @@ class TarkhAppleEngineService extends GetxService {
     String? draftPath,
     int threads = 4,
     int maxCtx = 4096,
+  }) =>
+      _inTurn(() => _start(
+          modelPath: modelPath,
+          plePath: plePath,
+          draftPath: draftPath,
+          threads: threads,
+          maxCtx: maxCtx));
+
+  Future<int?> _start({
+    required String modelPath,
+    required String? plePath,
+    required String? draftPath,
+    required int threads,
+    required int maxCtx,
   }) async {
     final bindings = _bindings();
     if (bindings == null) {
@@ -199,9 +236,8 @@ class TarkhAppleEngineService extends GetxService {
       cfg.draftConf = 0.35;
       cfg.kvSparseK = 0;
 
-      final bound = bindings.start(cfgMem.cast<_QuantaEmbeddedConfigC>());
+      final (bound, error) = await _startNative(cfgMem.address);
       if (bound <= 0) {
-        final error = bindings.readCString(bindings.lastError());
         throw StateError(
             error.isEmpty ? 'Embedded Tarkh server failed to start.' : error);
       }
@@ -221,7 +257,12 @@ class TarkhAppleEngineService extends GetxService {
     }
   }
 
+  /// Without an engine there is nothing to wait for.
   Future<void> stop() async {
+    if (_bindings() != null) await _inTurn(_stop);
+  }
+
+  Future<void> _stop() async {
     final bindings = _bindings();
     if (bindings == null) return;
     try {

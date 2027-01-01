@@ -15,7 +15,10 @@ static llama_context*      g_ctx      = nullptr;
 static const llama_vocab*  g_vocab    = nullptr;
 static llama_sampler*      g_sampler  = nullptr;
 static std::atomic<bool>   g_stop_flag{false};
-static int                 g_n_past   = 0;
+// Read by the main thread while a generation runs on the inference queue.
+static std::atomic<int>    g_n_past{0};
+// Exactly the tokens held in the KV cache (sequence 0), in order.
+static std::vector<llama_token> g_cached_tokens;
 static int                 g_system_prompt_length = 0;
 
 // UTF-8 helpers (identical logic to jni_wrapper.cpp)
@@ -73,6 +76,17 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
     return result;
 }
 
+// Drops everything after the first n_keep tokens from the KV cache. Hybrid and
+// recurrent models can't go back to an earlier position: they start over.
+static void keepCachedTokens(size_t n_keep) {
+    if (!llama_memory_seq_rm(llama_get_memory(g_ctx), 0, (llama_pos)n_keep, -1)) {
+        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
+        n_keep = 0;
+    }
+    g_cached_tokens.resize(n_keep);
+    g_n_past = (int)n_keep;
+}
+
 @implementation LlamaIosWrapper
 
 - (void)loadModelAtPath:(NSString*)path
@@ -116,6 +130,7 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
     }
 
     g_n_past = 0;
+    g_cached_tokens.clear();
     LOGI("Model loaded successfully");
     if (progressCallback) progressCallback(1.0);
 }
@@ -142,8 +157,6 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
         [NSException raise:@"LlamaStateError" format:@"Model not loaded"];
     }
 
-    g_stop_flag = false;
-
     const char* prompt_str = [prompt UTF8String];
     const int prompt_len = (int)strlen(prompt_str);
     std::string sanitized = sanitizeUTF8(prompt_str, prompt_len);
@@ -163,36 +176,58 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
 
     const int n_ctx = llama_n_ctx(g_ctx);
 
-    // Sliding window KV cache (mirrors Android: discard oldest 25%)
-    if (g_n_past + (int)tokens.size() > n_ctx) {
-        const int n_discard = n_ctx / 4;
-        LOGI("Context full, shifting KV cache by %d tokens", n_discard);
-        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, n_discard);
-        llama_memory_seq_add(llama_get_memory(g_ctx), 0, n_discard, -1, -n_discard);
-        g_n_past = std::max(0, g_n_past - n_discard);
+    // Leave room for the reply. If the conversation is longer than that, keep
+    // its start (system prompt) and its most recent part, dropping the middle
+    // (same as jni_wrapper.cpp).
+    const int reserve = std::min(std::max(maxTokens, 64), n_ctx / 2);
+    const int budget = n_ctx - reserve;
+    if ((int)tokens.size() > budget) {
+        const int head = std::min(256, budget / 4);
+        std::vector<llama_token> trimmed(tokens.begin(), tokens.begin() + head);
+        trimmed.insert(trimmed.end(), tokens.end() - (budget - head), tokens.end());
+        LOGI("Prompt of %d tokens trimmed to %d", (int)tokens.size(), budget);
+        tokens.swap(trimmed);
     }
+
+    // Each prompt holds the whole conversation: keep only the part the cache
+    // shares with it. At least one token must be decoded to get logits.
+    size_t n_keep = 0;
+    while (n_keep < g_cached_tokens.size() && n_keep < tokens.size() &&
+           g_cached_tokens[n_keep] == tokens[n_keep]) {
+        n_keep++;
+    }
+    if (n_keep >= tokens.size()) n_keep = tokens.size() - 1;
+    keepCachedTokens(n_keep);
 
     // Decode prompt in batches
     {
         llama_batch batch = llama_batch_init(512, 0, 1);
-        int i = 0;
+        int i = g_n_past;
         while (i < (int)tokens.size()) {
+            if (g_stop_flag) {
+                llama_batch_free(batch);
+                return;
+            }
+            const int batch_start = i;
             batch.n_tokens = 0;
             while (batch.n_tokens < 512 && i < (int)tokens.size()) {
                 batch.token[batch.n_tokens]     = tokens[i];
-                batch.pos[batch.n_tokens]       = g_n_past + i;
+                batch.pos[batch.n_tokens]       = i;
                 batch.n_seq_id[batch.n_tokens]  = 1;
                 batch.seq_id[batch.n_tokens][0] = 0;
                 batch.logits[batch.n_tokens]    = (i == (int)tokens.size() - 1) ? 1 : 0;
                 batch.n_tokens++;
                 i++;
             }
-            if (llama_decode(g_ctx, batch) != 0) {
+            const int status = llama_decode(g_ctx, batch);
+            if (status != 0) {
                 llama_batch_free(batch);
-                [NSException raise:@"LlamaDecodeError" format:@"llama_decode failed during prompt evaluation"];
+                keepCachedTokens(0);
+                [NSException raise:@"LlamaDecodeError" format:@"llama_decode failed during prompt evaluation (%d)", status];
             }
+            g_cached_tokens.insert(g_cached_tokens.end(), tokens.begin() + batch_start, tokens.begin() + i);
+            g_n_past = i;
         }
-        g_n_past += (int)tokens.size();
         llama_batch_free(batch);
     }
 
@@ -270,6 +305,9 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
         }
 
         // Advance KV cache
+        if (g_n_past >= n_ctx) {
+            [NSException raise:@"LlamaContextFull" format:@"context full (%d tokens)", n_ctx];
+        }
         llama_batch next_batch = llama_batch_init(1, 0, 1);
         next_batch.token[0]     = token_id;
         next_batch.pos[0]       = g_n_past;
@@ -277,11 +315,13 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
         next_batch.seq_id[0][0] = 0;
         next_batch.logits[0]    = 1;
         next_batch.n_tokens     = 1;
-        if (llama_decode(g_ctx, next_batch) != 0) {
-            llama_batch_free(next_batch);
-            break;
-        }
+        const int status = llama_decode(g_ctx, next_batch);
         llama_batch_free(next_batch);
+        if (status != 0) {
+            keepCachedTokens(0);
+            [NSException raise:@"LlamaDecodeError" format:@"llama_decode failed while generating (%d)", status];
+        }
+        g_cached_tokens.push_back(token_id);
         g_n_past++;
     }
 
@@ -297,12 +337,17 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
     g_stop_flag = true;
 }
 
+- (void)resetStop {
+    g_stop_flag = false;
+}
+
 - (void)freeModel {
     if (g_sampler) { llama_sampler_free(g_sampler); g_sampler = nullptr; }
     if (g_ctx)     { llama_free(g_ctx);              g_ctx     = nullptr; }
     if (g_model)   { llama_model_free(g_model);      g_model   = nullptr; }
     g_vocab  = nullptr;
     g_n_past = 0;
+    g_cached_tokens.clear();
 }
 
 - (BOOL)isModelLoaded {
@@ -320,9 +365,8 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
 
 - (void)clearContext {
     if (g_ctx) {
-        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, g_system_prompt_length, -1);
-        g_n_past = g_system_prompt_length;
-        LOGI("Context cleared, keeping %d system prompt tokens", g_system_prompt_length);
+        keepCachedTokens(std::min((size_t)std::max(0, g_system_prompt_length), g_cached_tokens.size()));
+        LOGI("Context cleared, keeping %d system prompt tokens", g_n_past.load());
     }
 }
 

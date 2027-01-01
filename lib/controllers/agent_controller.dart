@@ -17,6 +17,7 @@ import '../services/runtimes/engines/tarkh_engine.dart';
 import '../services/execution_service.dart';
 import '../services/inference_service.dart';
 import '../services/system_ai_service.dart';
+import '../services/tarkh_context.dart';
 import '../services/unkernel_shell.dart';
 import '../services/agent_sandbox.dart';
 import '../utils/thought_parser.dart';
@@ -126,6 +127,9 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   /// The step that is running, so a stop can leave a trace of it.
   String? _runningStep;
 
+  /// Set once the running step has changed something a stop cannot undo.
+  String? _runningStepOutput;
+
   @override
   void onInit() {
     super.onInit();
@@ -143,9 +147,22 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   }
 
   void _save() {
-    final from = math.max(0, messages.length - _maxStoredMessages);
+    var from = math.max(0, messages.length - _maxStoredMessages);
+    // "continue" still needs the goal after a restart.
+    final goal = _unfinishedGoal();
+    final keepGoal = goal != null && goal < from;
+    if (keepGoal) {
+      from++;
+      // [_unfinishedGoal] recognizes the goal by the step that follows it.
+      while (from < messages.length && !messages[from].isCommand) {
+        from++;
+      }
+    }
     final stored = [
-      for (final message in messages.skip(from))
+      for (final message in [
+        if (keepGoal) messages[goal],
+        ...messages.skip(from),
+      ])
         {
           ...message.toMap(),
           if (message.cmdOutput != null)
@@ -285,7 +302,9 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     _generationSerial++;
     _denyPendingCommand();
     final step = _runningStep;
+    final output = _runningStepOutput;
     _runningStep = null;
+    _runningStepOutput = null;
     if (step != null) {
       resetSandbox();
       _shell?.cancelCommand();
@@ -295,7 +314,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
         role: 'assistant',
         content: step,
         isCommand: true,
-        cmdOutput: 'Stopped by the user.',
+        cmdOutput: output ?? 'Stopped by the user.',
       ));
     }
     final partial = streamingResponse.value.trim();
@@ -339,7 +358,11 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     try {
       final execution = ExecutionService.ensure();
       execution.setCommandRunner(_runShellCommand);
-      final history = _history();
+      // After the step limit or a stop, "continue" says nothing by itself and
+      // the steps push the goal out of the history.
+      final unfinished = _unfinishedGoal();
+      final history = _history(skip: unfinished);
+      final openGoal = unfinished == null ? '' : messages[unfinished].content;
       // Commit the user's turn before any asynchronous WebView work. On
       // Android, opening a URL can take a while while the native WebView
       // starts; the Agent tab should still show what it is working on.
@@ -358,7 +381,16 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
       final urlContext = ExecutionService.extractUrls(input).isEmpty
           ? ''
           : await _openPromptUrls(input, _webview());
-      final userTurn = urlContext.isEmpty ? input : '$input\n\n$urlContext';
+      final userTurn = [
+        if (openGoal.isNotEmpty)
+          'Earlier goal, not finished yet:\n$openGoal\n\nNew message:',
+        input,
+        if (urlContext.isNotEmpty) urlContext,
+      ].join(openGoal.isEmpty ? '\n\n' : '\n');
+
+      if (Get.find<SettingsController>().inferenceMode.value == 'tarkh') {
+        await TarkhContext.refresh();
+      }
 
       if (generationId != _generationSerial) return;
 
@@ -385,9 +417,23 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
 
         if (_stopRequested || generationId != _generationSerial) break;
 
+        if ((_answer?.truncated ?? false) && _hasStep(execution, answer)) {
+          // Half a command or app can do something else than the whole one.
+          messages.add(ChatMessage(
+            id: _uuid.v4(),
+            chatId: '',
+            role: 'assistant',
+            content: '⚠️ The answer was cut off, so its step was not run. '
+                'Raise the token limit or ask for a smaller step.',
+          ));
+          committedAssistant = true;
+          break;
+        }
+
         final step = await _executeReplyStep(execution, answer);
         if (generationId != _generationSerial) break;
         _runningStep = null;
+        _runningStepOutput = null;
         if (step == null) {
           // Final answer — no executable step in it.
           messages.add(ChatMessage(
@@ -449,22 +495,45 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
         }
         streamingResponse.value = '';
         _runningStep = null;
+        _runningStepOutput = null;
         _save();
         _scrollAfterBuild();
       }
     }
   }
 
-  /// The conversation so far as model turns. Errors are only for the user.
-  List<Map<String, String>> _history() {
-    final turns = <Map<String, String>>[];
-    for (final message in messages) {
-      final isUser = message.role == 'user';
-      if (!isUser &&
-          !message.isCommand &&
-          RegExp(r'^\s*(ERROR:|❌|⚠️)').hasMatch(message.content)) {
-        continue;
+  static bool _isNotice(ChatMessage message) =>
+      message.role != 'user' &&
+      !message.isCommand &&
+      RegExp(r'^\s*(ERROR:|❌|⚠️)').hasMatch(message.content);
+
+  /// Index of the user message whose task ended in a step instead of an
+  /// answer, going back through every "continue". Null when nothing is open.
+  int? _unfinishedGoal() {
+    int? goal;
+    var i = messages.length - 1;
+    // A message that was just sent does not have any steps yet.
+    if (i >= 0 && messages[i].role == 'user') i--;
+    while (true) {
+      while (i >= 0 && _isNotice(messages[i])) {
+        i--;
       }
+      if (i < 0 || !messages[i].isCommand) return goal;
+      while (i >= 0 && messages[i].role != 'user') {
+        i--;
+      }
+      if (i < 0) return goal;
+      goal = i--;
+    }
+  }
+
+  /// The conversation so far as model turns, without the message at [skip].
+  /// Errors are only for the user.
+  List<Map<String, String>> _history({int? skip}) {
+    final turns = <Map<String, String>>[];
+    for (final (index, message) in messages.indexed) {
+      if (index == skip || _isNotice(message)) continue;
+      final isUser = message.role == 'user';
       final text = (isUser
               ? message.content
               : splitThoughtTags(message.content).answer)
@@ -491,8 +560,25 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   /// The engines keep at most 16 turns; cutting here keeps the goal in.
   static const _maxTurns = 15;
 
+  /// Shortens [text] to at most [max] characters. The end stays as well: it
+  /// holds the newest message of a goal and the errors of a command.
+  static String _clip(String text, int max) {
+    if (text.length <= max) return text;
+    final note = '\n[... ${text.length - max} or more characters left out ...]\n';
+    if (max <= note.length) return '';
+    final room = max - note.length;
+    var head = room ~/ 2;
+    var tail = text.length - (room - head);
+    // Never split a surrogate pair.
+    bool lowAt(int i) =>
+        i < text.length && (text.codeUnitAt(i) & 0xFC00) == 0xDC00;
+    if (lowAt(head)) head--;
+    if (lowAt(tail)) tail++;
+    return '${text.substring(0, head)}$note${text.substring(tail)}';
+  }
+
   /// Fits history, goal and steps into [budget] characters. The oldest turns
-  /// go first; the goal and the latest step always stay.
+  /// go first; the goal and the latest step always stay, shortened if needed.
   @visibleForTesting
   static List<Map<String, String>> fitTurns(
     List<Map<String, String>> history,
@@ -500,16 +586,21 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     List<Map<String, String>> steps,
     int budget,
   ) {
+    // Two more for the blank line between merged turns.
     int size(Iterable<Map<String, String>> turns) =>
-        turns.fold(0, (sum, turn) => sum + turn['content']!.length);
-    final work = [
-      for (final turn in steps)
-        {
-          ...turn,
-          'content': ExecutionService.truncateOutput(turn['content']!,
-              max: math.max(400, budget ~/ 2)),
-        }
-    ];
+        turns.fold(0, (sum, turn) => sum + turn['content']!.length + 2);
+    Map<String, String> clip(Map<String, String> turn, int max) =>
+        {...turn, 'content': _clip(turn['content']!, max)};
+    final work = [for (final turn in steps) clip(turn, budget ~/ 2)];
+    final latest = work.length < 2 ? 0 : work.length - 2;
+    goal = clip(goal,
+        math.max(budget ~/ 2, budget - size(work.skip(latest))) - 2);
+    if (work.isNotEmpty) {
+      final room = budget - size([goal]) - 2 * (work.length - latest);
+      work[latest] = clip(work[latest],
+          math.max(room ~/ 2, room - work.last['content']!.length));
+      work.last = clip(work.last, room - work[latest]['content']!.length);
+    }
     var used = size([goal, ...work]);
     while (work.length > 2 && (used > budget || work.length + 1 > _maxTurns)) {
       used -= size(work.take(2));
@@ -517,7 +608,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     }
     final kept = <Map<String, String>>[];
     for (final turn in history.reversed) {
-      used += turn['content']!.length;
+      used += size([turn]);
       if (used > budget || kept.length + work.length + 2 > _maxTurns) break;
       kept.insert(0, turn);
     }
@@ -544,8 +635,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
         final loaded = Get.find<InferenceService>().contextTokensTotal.value;
         return loaded > 0 ? loaded : settings.contextSize.value;
       case 'tarkh':
-        // The engine inside the app runs with 4096, a server by default 2048.
-        return TarkhEngine.localServerUrl.value.isEmpty ? 2048 : 4096;
+        return TarkhContext.tokens;
       case 'system':
         return 4096;
       default:
@@ -553,13 +643,22 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     }
   }
 
+  /// Shortest reply the agent can work with.
+  static const _minReplyTokens = 256;
+
   /// Characters left for the conversation, at about 3 per token.
   int get _historyBudget {
     final context = _contextTokens;
+    final prompt = agentSystemPrompt.length;
     final reply = math.min(
         Get.find<SettingsController>().maxTokens.value, context ~/ 4);
-    return math.max(
-        1200, (context - reply) * 3 - agentSystemPrompt.length);
+    // A tight window gives up reply length before the conversation.
+    final most = (context - _minReplyTokens) * 3 - prompt;
+    if (most < 400) {
+      throw StateError('A context of $context tokens is too small for the '
+          'agent. Load the model with a larger context.');
+    }
+    return math.min(most, math.max(1200, (context - reply) * 3 - prompt));
   }
 
   /// Opens the first URL of [input] in the WebView (a no-op without a URL)
@@ -591,6 +690,11 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     return buffer.toString().trim();
   }
 
+  static bool _hasStep(ExecutionService execution, String reply) =>
+      execution.extractWebDirective(reply) != null ||
+      execution.extractAppSave(reply) != null ||
+      execution.extractCommand(reply) != null;
+
   /// Runs one parsed step from [reply]. Returns null when the reply is a
   /// final answer (no WEB:, APP: or CMD: step).
   Future<_AgentStepResult?> _executeReplyStep(
@@ -618,13 +722,18 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
               'complete app.',
         );
       }
-      final error = await AppsService.ensure().save(appName, html);
-      return _AgentStepResult(
-        label: 'APP: save $appName',
-        output: error ??
-            'Saved app "$appName" (${html.length} chars). Use '
-                '"WEB: open app:$appName" to preview it.',
+      final label = 'APP: save $appName';
+      final saved = 'Saved app "$appName" (${html.length} chars). Use '
+          '"WEB: open app:$appName" to preview it.';
+      final generationId = _generationSerial;
+      _runningStep = label;
+      final error = await AppsService.ensure().save(
+        appName,
+        html,
+        isCancelled: () => generationId != _generationSerial,
+        onSaved: () => _runningStepOutput = saved,
       );
+      return _AgentStepResult(label: label, output: error ?? saved);
     }
 
     final command = execution.extractCommand(reply);
@@ -695,7 +804,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     final promptChars = conversation.fold(agentSystemPrompt.length,
         (sum, turn) => sum + turn['content']!.length);
     final maxTokens = math.min(settings.maxTokens.value,
-        math.max(256, _contextTokens - promptChars ~/ 3));
+        math.max(_minReplyTokens, _contextTokens - (promptChars / 3).ceil()));
     final stopSequences = settings.stopSequences.toList();
 
     final handle = _answer = GenerationHandle();

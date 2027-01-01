@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:privatelm/services/lan_model_share_service.dart';
 import 'package:privatelm/services/storage/model_integrity.dart';
@@ -64,6 +66,40 @@ void main() {
       expect(sha256FromEtag('"$hash"junk'), isNull);
       expect(sha256FromEtag('"$hash'), isNull);
       expect(sha256FromEtag(null), isNull);
+    });
+  });
+
+  group('hash lookup', () {
+    late HttpServer server;
+    late Map<String, void Function(HttpResponse)> routes;
+    setUp(() async {
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        routes[request.uri.path]!(request.response);
+        await request.response.close();
+      });
+    });
+    tearDown(() => server.close(force: true));
+    Future<String?> lookup(String path) =>
+        fetchHfSha256('http://127.0.0.1:${server.port}$path');
+    void Function(HttpResponse) redirect(String to, [String? linked]) => (r) {
+          r.statusCode = HttpStatus.found;
+          r.headers.set('location', to);
+          if (linked != null) r.headers.set('x-linked-etag', '"$linked"');
+        };
+
+    test('the storage server\'s ETag is not taken for the content hash',
+        () async {
+      routes = {
+        '/old': redirect('/new'),
+        '/new': redirect('/storage', 'a' * 64),
+        '/plain': redirect('/storage'),
+        '/storage': (r) => r.headers.set('etag', '"${'b' * 64}"'),
+      };
+      expect(await lookup('/new'), 'a' * 64);
+      expect(await lookup('/old'), 'a' * 64, reason: 'renamed repository');
+      expect(await lookup('/plain'), isNull);
+      expect(await lookup('/storage'), isNull);
     });
   });
 

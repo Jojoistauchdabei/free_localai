@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/ui.dart';
+import 'open_external.dart';
 
 /// Native implementation: an embedded WebView with JavaScript enabled.
 ///
@@ -74,12 +75,10 @@ class _BrowserFallback extends StatelessWidget {
         '${dir.path}/artifact_preview_${DateTime.now().millisecondsSinceEpoch}.html',
       );
       await file.writeAsString(html);
-      final command = Platform.isMacOS
-          ? 'open'
-          : Platform.isWindows
-              ? 'explorer'
-              : 'xdg-open';
-      await Process.run(command, [file.path]);
+      final error = await openExternally(file.path);
+      if (error != null) {
+        showToast('Preview failed', error, tone: ToastTone.error);
+      }
     } catch (e) {
       showToast('Preview failed', '$e', tone: ToastTone.error);
     }

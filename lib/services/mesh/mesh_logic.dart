@@ -631,6 +631,84 @@ class MeshLogic {
     return hasTailscale || hasCellular;
   }
 
+  /// What kind of network an interface belongs to; unknown for virtual and
+  /// unrecognized ones. Windows uses display names ("Wi-Fi", "Ethernet 2"),
+  /// which are translated and can be renamed by the user.
+  static LinkType interfaceLink(String name, String? address, String platform) {
+    final n = name.toLowerCase();
+    bool starts(List<String> prefixes) => prefixes.any(n.startsWith);
+    bool has(List<String> parts) => parts.any(n.contains);
+    if (starts(['tailscale', 'ts']) || (address?.startsWith('100.') ?? false)) {
+      return LinkType.tailscale;
+    }
+    if (isVpnInterface(n)) return LinkType.unknown;
+    if (starts(['rmnet', 'ccmni', 'pdp', 'wwan'])) return LinkType.cellular;
+    if (platform == 'windows') {
+      if (has(['cellular', 'mobil'])) return LinkType.cellular;
+      if (has(['vethernet', 'virtual', 'vmware', 'loopback', 'bluetooth'])) {
+        return LinkType.unknown;
+      }
+      if (has(['wi-fi', 'wifi', 'wireless', 'wlan', 'drahtlos'])) {
+        return LinkType.wifi;
+      }
+      // Whatever a cable connection is called, it has a LAN address.
+      if (starts(['eth']) || (address != null && isPrivateIPv4(address))) {
+        return LinkType.ethernet;
+      }
+      return LinkType.unknown;
+    }
+    if (starts(['wl']) || (platform == 'ios' && n.startsWith('en0'))) {
+      return LinkType.wifi;
+    }
+    if (starts(['en', 'eth', 'usb'])) return LinkType.ethernet;
+    return LinkType.unknown;
+  }
+
+  /// RFC 1918 address (10/8, 172.16/12, 192.168/16): reachable on a home LAN.
+  static bool isPrivateIPv4(String addr) {
+    final parts = addr.split('.');
+    if (parts.length != 4) return false;
+    final a = int.tryParse(parts[0]);
+    final b = int.tryParse(parts[1]);
+    if (a == null || b == null) return false;
+    return a == 10 ||
+        (a == 192 && b == 168) ||
+        (a == 172 && b >= 16 && b <= 31);
+  }
+
+  static bool isVpnInterface(String name) {
+    final n = name.toLowerCase();
+    return n.startsWith('wg') ||
+        n.startsWith('tun') ||
+        n.startsWith('tap') ||
+        n.startsWith('zt') ||
+        n.contains('tailscale') ||
+        n.contains('zerotier') ||
+        n.contains('vpn');
+  }
+
+  /// The address other devices can actually reach: a real private LAN address
+  /// beats VPN, tunnel and container interfaces (wg, tun, zt, docker …).
+  static String? lanAddress(
+      Iterable<({String name, String address})> interfaces, String platform) {
+    String? best;
+    var bestScore = -1000;
+    for (final i in interfaces) {
+      if (i.address.startsWith('127.')) continue;
+      final link = interfaceLink(i.name, i.address, platform);
+      if (link == LinkType.cellular) continue;
+      var score = isPrivateIPv4(i.address) ? 10 : 0;
+      if (link == LinkType.wifi) score += 3;
+      if (link == LinkType.ethernet) score += 2;
+      if (link == LinkType.tailscale || isVpnInterface(i.name)) score -= 20;
+      if (score > bestScore) {
+        bestScore = score;
+        best = i.address;
+      }
+    }
+    return best;
+  }
+
   /// Policy for this device's own contribution.
   static LocalPolicy localPolicy({
     required bool mobileLink,
@@ -695,6 +773,10 @@ class MeshLogic {
   /// other is the master. Claims are therefore compared with the same
   /// deterministic order on every device:
   ///
+  /// A master in [offlineIds] is never followed: the election would replace it
+  /// at once, and the next claim would bring it back. Only its own
+  /// announcement proves that it is there again.
+  ///
   /// 1. A user-chosen master wins.
   /// 2. A device follows whatever its current master itself follows (this
   ///    also breaks "A follows B while B follows A").
@@ -713,11 +795,15 @@ class MeshLogic {
     String? preferredId,
     int claimedSinceMs = 0,
     int currentSinceMs = 0,
+    Set<String> offlineIds = const {},
   }) {
     final claimed = (claimedMasterId ?? '').trim();
-    if (preferredId != null && preferredId.isNotEmpty) return preferredId;
+    bool gone(String id) => id != claimedById && offlineIds.contains(id);
+    if (preferredId != null && preferredId.isNotEmpty && !gone(preferredId)) {
+      return preferredId;
+    }
     final current = (currentMasterId ?? '').trim();
-    if (claimed.isEmpty) return current.isEmpty ? null : current;
+    if (claimed.isEmpty || gone(claimed)) return current.isEmpty ? null : current;
     if (claimed == current) return claimed;
     // Our master moved on (or handed over): follow where it points, even if
     // that is us. Prevents two devices from following each other forever.

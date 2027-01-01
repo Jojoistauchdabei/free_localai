@@ -14,6 +14,7 @@
 //   FLINT_CLUSTER_WEIGHTS=w1,w2     (per-worker tensor split weights)
 //   FLINT_LOCAL_WEIGHT=1.0          (local share multiplier; bridge-patched)
 //   FLINT_REQUIRE_CLUSTER=1         ("works only decentralized": require >=1 reachable worker)
+//   FLINT_GENERATION_SECONDS (120), FLINT_RELOAD_SECONDS (30; retry after a failed load)
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
@@ -106,6 +107,12 @@ class Bridge {
 
 // ── configuration ──────────────────────────────────────────────────────────
 late final FlintConfig config;
+final generationLimit = _seconds('FLINT_GENERATION_SECONDS', 120);
+final reloadInterval = _seconds('FLINT_RELOAD_SECONDS', 30);
+
+/// How long a stopped generation may take to really end: the engine checks
+/// for a stop between batches.
+const _stopGrace = Duration(seconds: 30);
 bool generating = false;
 late final Bridge bridge;
 bool loaded = false;
@@ -113,6 +120,14 @@ bool recovering = false;
 List<String> activeWorkers = []; // currently-reachable workers
 int recoveries = 0;
 final _generationQueue = _GenerationQueue(maxPending: 32);
+
+Duration _seconds(String key, int fallback) {
+  final value = int.tryParse(Platform.environment[key] ?? '$fallback');
+  if (value == null || value < 1) {
+    throw FormatException('$key must be a positive number of seconds');
+  }
+  return Duration(seconds: value);
+}
 
 // ── cluster helpers ────────────────────────────────────────────────────────
 Future<bool> reachable(String endpoint,
@@ -215,6 +230,19 @@ Future<bool> recover() async {
   }
 }
 
+/// Keeps trying while no model is loaded (a worker or disk was missing). No
+/// request would do it: the router sends none to a node that is not ready.
+Future<void> reloadIfNeeded() async {
+  if (loaded || recovering || generating || bridge.genState() == 1) return;
+  final state = bridge.loadState();
+  if (state == 1) return; // a slow load is still running; don't restart it
+  if (state == 2) {
+    loaded = true;
+    return;
+  }
+  await recover();
+}
+
 // ── generation ──────────────────────────────────────────────────────────────
 class GenResult {
   final bool ok;
@@ -222,8 +250,10 @@ class GenResult {
   final int promptTokens;
   final int completionTokens;
   final String error;
+  final bool timedOut;
   GenResult(
-      this.ok, this.text, this.promptTokens, this.completionTokens, this.error);
+      this.ok, this.text, this.promptTokens, this.completionTokens, this.error,
+      {this.timedOut = false});
 }
 
 Future<GenResult> generate(List<Map<String, String>> msgs, int maxTokens,
@@ -258,32 +288,40 @@ Future<GenResult> generate(List<Map<String, String>> msgs, int maxTokens,
   final out = calloc<Uint8>(8192);
   // One character can be split across tokens, so decode only the whole answer.
   final pieces = BytesBuilder();
-  // FIX: never spin forever if the native generation stalls; hard timeout.
-  const maxGenMs = 120000;
+  // Never spin forever if the native generation stalls.
   final sw = Stopwatch()..start();
+  Duration? stoppedAt;
   while (true) {
+    // Only -1 means finished and drained. The state can change after an empty
+    // take, when the last piece has just arrived.
     final len = bridge.genTake(out.cast<Utf8>(), 8192);
+    if (len < 0) break;
+    if (stoppedAt == null && sw.elapsed > generationLimit) {
+      bridge.plmStop();
+      stoppedAt = sw.elapsed;
+    }
     if (len > 0) {
       pieces.add(out.asTypedList(len));
       continue;
     }
-    if (len < 0) break;
-    if (bridge.genState() != 1) break; // done (2) or failed (3)
-    if (sw.elapsedMilliseconds > maxGenMs) {
-      bridge.plmStop();
-      break;
-    }
+    // Stopping is asynchronous: wait, so the next request finds a free engine.
+    if (stoppedAt != null && sw.elapsed - stoppedAt > _stopGrace) break;
     await Future.delayed(const Duration(milliseconds: 10));
   }
   calloc.free(out);
-  final text = ThinkFilter.split(
-          utf8.decode(pieces.takeBytes(), allowMalformed: true))
-      .answer;
+  final text =
+      ThinkFilter.split(utf8.decode(pieces.takeBytes(), allowMalformed: true))
+          .answer;
   final genTokens = bridge.genTokens();
   final st = bridge.genState();
   final err = s(bridge.genError());
   final used = bridge.tokensUsed();
   final prompt = used - genTokens;
+  if (stoppedAt != null) {
+    return GenResult(false, text, 0, genTokens,
+        'timed out after ${generationLimit.inSeconds} s',
+        timedOut: true);
+  }
   if (st == 3) {
     return GenResult(false, text, 0, genTokens, err);
   }
@@ -304,8 +342,8 @@ Future<GenResult> generateWithRecovery(
       topK: topK,
       minP: minP,
       repeatPenalty: repeatPenalty);
-  // Reloading can't make a prompt fit that is too long.
-  if (!r.ok && !r.error.contains('context full')) {
+  // Reloading can't make a prompt fit that is too long, or a slow answer fast.
+  if (!r.ok && !r.timedOut && !r.error.contains('context full')) {
     stderr
         .writeln('[flint-server] generation failed (${r.error}); recovering…');
     final ok = await recover();
@@ -334,6 +372,9 @@ Future<void> main(List<String> arguments) async {
       return;
     }
     config.checkModel();
+    stdout.writeln(
+        '[flint-server] limits: answer ${generationLimit.inSeconds} s, '
+        'reload every ${reloadInterval.inSeconds} s');
     await _start();
   } on FormatException catch (error) {
     stderr.writeln('flint-server: ${error.message}. See --help');
@@ -358,6 +399,7 @@ Future<void> _start() async {
       'requireCluster=${config.requireCluster} localWeight=${config.localWeight}');
   await recover(); // initial load (+cluster), through same recover path
 
+  Timer.periodic(reloadInterval, (_) => unawaited(reloadIfNeeded()));
   final server = await HttpServer.bind(config.host, config.port);
   stdout.writeln(
       '[flint-server] listening on ${Uri(scheme: 'http', host: config.host, port: config.port, path: '/v1')} '
@@ -460,10 +502,12 @@ Future<void> _handle(HttpRequest req) async {
       final msgs = rawMsgs
           .map((m) => {
                 'role': '${(m as Map)['role'] ?? 'user'}',
-                'content': '${m['content'] ?? ''}',
+                'content': _textContent(m['content']),
               })
           .toList();
-      final maxTokens = (body['max_tokens'] as int?) ?? 512;
+      final maxTokens =
+          ((body['max_completion_tokens'] ?? body['max_tokens']) as int?) ??
+              512;
       final stream = (body['stream'] as bool?) ?? false;
       final temperature = ((body['temperature'] as num?)?.toDouble()) ?? 0.7;
       final topP = ((body['top_p'] as num?)?.toDouble()) ?? 0.95;
@@ -515,6 +559,10 @@ Future<void> _handle(HttpRequest req) async {
         return;
       }
 
+      if (r.timedOut) {
+        await _json(req, 504, {'error': 'generation ${r.error}'});
+        return;
+      }
       if (!r.ok) {
         await _json(req, 503, {'error': 'generation failed: ${r.error}'});
         return;
@@ -538,7 +586,7 @@ Future<void> _handle(HttpRequest req) async {
       };
       if (stream) {
         req.response.headers.contentType =
-            ContentType.parse('text/event-stream');
+            ContentType('text', 'event-stream', charset: 'utf-8');
         req.response.write('data: ${jsonEncode({
               'id': 'chatcmpl-flint',
               'object': 'chat.completion.chunk',
@@ -582,6 +630,8 @@ Future<void> _handle(HttpRequest req) async {
     await _json(req, 404, {'error': 'not found'});
   } on TimeoutException {
     await _json(req, 408, {'error': 'Request timed out'});
+  } on _UnsupportedContent catch (e) {
+    await _json(req, 400, {'error': 'Unsupported content part: ${e.type}'});
   } on FormatException {
     await _json(req, 400, {'error': 'Invalid JSON'});
   } on TypeError {
@@ -600,22 +650,51 @@ Future<void> _json(
   await req.response.close(); // FIX: await close so response is flushed
 }
 
+/// Message content is a string or a list of parts. Only text can be passed on.
+String _textContent(Object? content) {
+  if (content == null) return '';
+  if (content is String) return content;
+  return [
+    for (final part in content as List)
+      if (part is Map && part['type'] == 'text')
+        part['text'] as String
+      else
+        throw _UnsupportedContent('${part is Map ? part['type'] : part}'),
+  ].join('\n');
+}
+
+class _UnsupportedContent implements Exception {
+  const _UnsupportedContent(this.type);
+  final String type;
+}
+
+const _wrapperTags = 'analysis|answer|assistant';
+final _onlyMarkup = RegExp(
+    '</?(?:think|message|channel|$_wrapperTags)(?:>|\$)|<\\|[^|\\s]*\\|>',
+    caseSensitive: false);
+final _leadingWrapper = RegExp('^</?(?:$_wrapperTags)>');
+final _trailingClose = RegExp('</(think|$_wrapperTags)>?\$');
+final _trailingTokens = RegExp(r'(?:<\|[\w.-]+\|>\s*)+$');
+final _controlMarks = RegExp(r'</?think>|<\|[\w.-]+\|>');
+final _wrapperMarks = RegExp('</?(?:$_wrapperTags)>');
+final _code = RegExp(r'```[\s\S]*?(?:```|$)|`[^`\n]+`');
+
+/// Removes control marks a model leaked into its answer. Code and ordinary
+/// tags such as `List<Message>` or `<summary>` belong to the answer.
 String _assistantVisibleText(String text) {
-  var visible = text.trim();
-  final leakedMarkup = RegExp(
-          r'<\/?(?:think|analysis|answer|assistant|message|channel|thread|time|key|summary)\b|<\|',
-          caseSensitive: false)
-      .hasMatch(visible);
-  if (leakedMarkup) {
-    visible = visible
-        .replaceAll(
-            RegExp(
-                r'<\/?(?:think|analysis|answer|assistant|message|channel|thread|time|key|summary)\b[^>]*(?:>|$)',
-                caseSensitive: false),
-            '')
-        .replaceAll(RegExp(r'<\|[^|]*\|>'), '');
+  if (text.replaceAll(_onlyMarkup, '').trim().isEmpty) return '';
+  var visible = text.trim().replaceFirst(_trailingTokens, '').trim();
+  // The opening tag may have been part of the prompt.
+  final close = _trailingClose.firstMatch(visible);
+  if (close != null && !visible.contains('<${close[1]}')) {
+    visible = visible.substring(0, close.start);
   }
-  return visible.trim();
+  final wrapped =
+      _leadingWrapper.hasMatch(visible.replaceAll(_controlMarks, '').trim());
+  return visible.splitMapJoin(_code, onNonMatch: (prose) {
+    final cleaned = prose.replaceAll(_controlMarks, '');
+    return wrapped ? cleaned.replaceAll(_wrapperMarks, '') : cleaned;
+  }).trim();
 }
 
 /// Serializes calls to the legacy single-generation bridge API. A bounded

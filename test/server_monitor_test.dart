@@ -78,6 +78,7 @@ void main() {
   test('reports nothing it cannot measure', () {
     for (final engine in [
       ServerEngine.litert,
+      ServerEngine.localmaxxer,
       ServerEngine.system,
       ServerEngine.mesh
     ]) {

@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:path_provider/path_provider.dart';
 import '../services/download_service.dart';
 import '../services/gguf_metadata.dart';
 import '../services/model_finder.dart';
@@ -19,10 +21,29 @@ import '../core/ui.dart';
 import '../services/cluster_service.dart';
 import '../services/localmaxxer_engine.dart';
 import '../services/runtimes/engines/tarkh_engine.dart';
+import '../services/storage/multi_source_downloader.dart'
+    show resumablePartSuffix;
 import '../services/tarkh_apple_engine_service.dart';
 import '../services/tarkh_local_engine_service.dart';
 import '../services/tarkh_model_files.dart';
 import 'settings_controller.dart';
+
+/// Copies [source] into [target], waiting for every write: a stream that is
+/// faster than the disk would otherwise pile up in memory.
+Future<void> copyStreamToFile(Stream<List<int>> source, File target,
+    void Function(int copied) onProgress) async {
+  final out = await target.open(mode: FileMode.write);
+  try {
+    var copied = 0;
+    await for (final chunk in source) {
+      await out.writeFrom(chunk);
+      onProgress(copied += chunk.length);
+    }
+    await out.flush();
+  } finally {
+    await out.close();
+  }
+}
 
 enum TarkhLoadPhase { preparing, waiting, cancelling, activating }
 
@@ -379,8 +400,10 @@ class ModelController extends GetxController {
   }
 
   /// The model's vision file is on disk, so images can be used once loaded.
+  /// A model found on another drive can have it next to itself.
   bool isVisionFileReady(AiModel model) =>
-      model.hasVisionProjector && visionFiles.contains(model.mmprojFilename);
+      foundModels[model.filename]?.mmprojPath != null ||
+      (model.hasVisionProjector && visionFiles.contains(model.mmprojFilename));
 
   /// Size of a model's vision file from the catalogue ("986 MB"), if known.
   String visionFileSizeLabel(AiModel model) {
@@ -566,8 +589,51 @@ class ModelController extends GetxController {
     }
   }
 
+  /// iOS has no Downloads folder an app can write to, and the macOS app has
+  /// no permission for it (com.apple.security.files.downloads.read-write).
+  bool get canSaveToDownloads =>
+      Platform.isAndroid || Platform.isLinux || Platform.isWindows;
+
+  @protected
+  Future<Directory?> downloadsFolder() => getDownloadsDirectory();
+
+  /// For desktops; Android copies natively. Returns the name of the copy.
+  @visibleForTesting
+  Future<String> copyToDownloads(String path, String name) async {
+    final folder = await downloadsFolder();
+    if (folder == null) {
+      throw const FileSystemException('No Downloads folder found');
+    }
+    await folder.create(recursive: true);
+    final dot = name.lastIndexOf('.');
+    var target = File('${folder.path}/$name');
+    for (var i = 1; await target.exists(); i++) {
+      target = File('${folder.path}/${name.substring(0, dot)} ($i)'
+          '${name.substring(dot)}');
+    }
+    final progress = DownloadProgress(filename: 'save:$name')
+      ..totalBytes.value = await File(path).length();
+    final part = File('${target.path}.part');
+    activeDownloads['save:$name'] = progress;
+    try {
+      await copyStreamToFile(File(path).openRead(), part, (copied) {
+        progress.downloadedBytes.value = copied;
+        progress.progress.value = copied / progress.totalBytes.value;
+        final ms = DateTime.now().difference(progress.startedAt).inMilliseconds;
+        if (ms > 0) progress.bytesPerSecond.value = copied * 1000 / ms;
+      });
+      await part.rename(target.path);
+    } catch (_) {
+      if (await part.exists()) await part.delete();
+      rethrow;
+    } finally {
+      activeDownloads.remove('save:$name');
+    }
+    return target.uri.pathSegments.last;
+  }
+
   /// Copies a downloaded model (and its vision file, if any) from app
-  /// storage to the phone's public Downloads folder.
+  /// storage to the public Downloads folder.
   Future<void> saveToDownloads(AiModel model) async {
     final files = [
       model.filename,
@@ -582,12 +648,20 @@ class ModelController extends GetxController {
       if (activeDownloads.containsKey('save:$name')) continue;
       try {
         final path = await _download.modelPath(name);
-        final result = await _androidImportChannel.invokeMethod<String>(
-            'saveToDownloads', {'path': path, 'name': name});
+        final result = Platform.isAndroid
+            ? await _androidImportChannel.invokeMethod<String>(
+                'saveToDownloads', {'path': path, 'name': name})
+            : await copyToDownloads(path, name);
         if (result != null) saved.add(result);
-      } on PlatformException catch (e) {
+      } catch (e) {
         Get.find<AppLogService>().error('Save to Downloads failed', details: e);
-        showToast('Not saved', e.message ?? 'Could not save $name.',
+        final reason = switch (e) {
+          PlatformException(:final message) => message,
+          FileSystemException(:final message, :final osError) =>
+            osError?.message ?? message,
+          _ => null,
+        };
+        showToast('Not saved', reason ?? 'Could not save $name.',
             tone: ToastTone.error);
         return;
       }
@@ -738,16 +812,68 @@ class ModelController extends GetxController {
       await refreshDownloaded();
       return;
     }
-    final model = availableModels.firstWhereOrNull(
-      (m) => m.filename == filename,
-    );
-    if (model != null && model.hasVisionProjector) {
-      try {
-        await _download.deleteModel(model.mmprojFilename);
-      } catch (_) {}
-    }
+    final companions = await unsharedCompanions(filename);
     await _download.deleteModel(filename);
+    for (final name in companions.keys) {
+      try {
+        if (isDownloadingModel(name)) pauseDownload(name);
+        await _download.deleteModel(name);
+      } catch (e) {
+        Get.find<AppLogService>()
+            .error('Companion file not deleted: $name', details: e);
+        showToast('Not deleted', 'Could not delete $name.',
+            tone: ToastTone.error);
+      }
+    }
     await refreshDownloaded();
+  }
+
+  /// Files in the app's folder that only [filename] uses, with their size
+  /// (0 while not fully downloaded). They are hidden from the list, so
+  /// deleting just the model would leave them behind for good.
+  Future<Map<String, int>> unsharedCompanions(String filename) async {
+    if (foundModels.containsKey(filename)) return const {};
+    final onDisk = [
+      await for (final entry in Directory(await _download.modelsDir).list())
+        entry.uri.pathSegments.last,
+    ];
+    Set<String> uses(String name) {
+      final tarkh = name.toLowerCase().endsWith('.tarkh') || name != filename
+          ? TarkhModelFiles.resolve(modelPath: name, siblingPaths: onDisk)
+          : null;
+      return {
+        for (final m in availableModels)
+          if (m.filename == name) ...[m.mmprojFilename, m.extraShardFilename],
+        if (tarkh?.plePath case final ple?) ple,
+        if (tarkh?.draftPath case final draft?) draft,
+      }..remove('');
+    }
+
+    final own = uses(filename)..remove(filename);
+    final others = {
+      ...await _download.getDownloadedModels(),
+      ...downloadedFiles,
+      ...activeDownloads.keys,
+    }
+        .where((name) => name != filename && !_isAuxiliaryImageFile(name))
+        .toSet();
+    for (final other in others) {
+      own.removeAll(uses(other));
+      // Another build of the model works with the same Engram file, even one
+      // the catalogue doesn't know.
+      own.removeWhere((name) {
+        final model = RegExp(r'^engram-(.+)-[^-]+\.gguf$')
+            .firstMatch(name.toLowerCase())
+            ?.group(1);
+        return model != null && other.toLowerCase().contains(model);
+      });
+    }
+    return {
+      for (final name in own)
+        name: await _download.isModelDownloaded(name)
+            ? await _download.getModelSize(name)
+            : 0,
+    };
   }
 
   /// [askEngine] false reuses the engine chosen for this model last time, if
@@ -997,7 +1123,7 @@ class ModelController extends GetxController {
           !localMaxxer) {
         if (await _download.isModelDownloaded(model.mmprojFilename)) {
           mmprojPath = await _download.modelPath(model.mmprojFilename);
-        } else {
+        } else if (found?.mmprojPath == null) {
           visionNote = ' Vision file is still downloading, so images will '
               'work after you reload the model.';
           if (model.mmprojUrl.isNotEmpty &&
@@ -1204,10 +1330,13 @@ class ModelController extends GetxController {
     if (TarkhLocalEngineService.supported) {
       final local = Get.find<TarkhLocalEngineService>();
       local.onExit = () => unawaited(_onTarkhExit());
-      port = await local.start(
-        modelPath: path,
-        plePath: resolved.plePath,
-        draftPath: resolved.draftPath,
+      port = await _endWhenCancelled(
+        local,
+        local.start(
+          modelPath: path,
+          plePath: resolved.plePath,
+          draftPath: resolved.draftPath,
+        ),
       );
       startError = local.lastError.value;
     } else if (TarkhAppleEngineService.supported) {
@@ -1401,6 +1530,27 @@ class ModelController extends GetxController {
         TarkhEngine.localModelId.value = '';
         TarkhEngine.loadedModelName.value = '';
       }
+    }
+  }
+
+  /// On Linux a start can contain the whole LocalMaxxer load of up to ten
+  /// minutes; stopping the service ends it. Repeated until the start returns,
+  /// because a stop before the engine process exists reaches nothing.
+  Future<int?> _endWhenCancelled(
+      TarkhLocalEngineService local, Future<int?> starting) async {
+    if (defaultTargetPlatform != TargetPlatform.linux) return starting;
+    var pending = true;
+    final stopping = _cancelLoad.future.then((_) async {
+      while (pending) {
+        await local.stop();
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+    });
+    try {
+      return await starting;
+    } finally {
+      pending = false;
+      if (_cancelLoad.isCompleted) await stopping;
     }
   }
 
@@ -1965,12 +2115,10 @@ class ModelController extends GetxController {
         partialImportPath = partPath;
         final destFile = File(destPath);
         final partFile = File(partPath);
-        var shouldReplace = false;
 
         if (await destFile.exists()) {
           final replace = await _confirmReplace(filename);
           if (!replace) return;
-          shouldReplace = true;
         }
 
         isImporting.value = true;
@@ -1984,11 +2132,13 @@ class ModelController extends GetxController {
           await partFile.delete();
         }
 
-        await _copyWithProgress(sourceStream, partFile);
-        if (shouldReplace && await destFile.exists()) {
-          await destFile.delete();
-        }
-        await partFile.rename(destPath);
+        final startedAt = DateTime.now();
+        await copyStreamToFile(sourceStream, partFile, (copied) {
+          importCopiedBytes.value = copied;
+          final ms = DateTime.now().difference(startedAt).inMilliseconds;
+          if (ms > 0) importBytesPerSecond.value = copied * 1000 / ms;
+        });
+        await partFile.rename(destPath); // Replaces an existing file.
         fileSizes[filename] = await File(destPath).length();
 
         await refreshDownloaded();
@@ -2145,33 +2295,6 @@ class ModelController extends GetxController {
     }
   }
 
-  Future<void> _copyWithProgress(
-    Stream<List<int>> source,
-    File destination,
-  ) async {
-    final startedAt = DateTime.now();
-    final sink = destination.openWrite();
-    try {
-      await for (final chunk in source) {
-        sink.add(chunk);
-        importCopiedBytes.value += chunk.length;
-        final elapsed =
-            DateTime.now().difference(startedAt).inMilliseconds / 1000;
-        if (elapsed > 0) {
-          importBytesPerSecond.value = importCopiedBytes.value / elapsed;
-        }
-      }
-      await sink.flush();
-      await sink.close();
-    } catch (_) {
-      await sink.close();
-      if (await destination.exists()) {
-        await destination.delete();
-      }
-      rethrow;
-    }
-  }
-
   Future<bool> _confirmReplace(String filename) async {
     final context = Get.context;
     if (context == null) return false;
@@ -2190,7 +2313,6 @@ class ModelController extends GetxController {
   /// so only delete files that no active job owns and that haven't been
   /// written to recently; deleting a live one corrupts that download.
   Future<void> _deletePartialImports() async {
-    const staleAfter = Duration(minutes: 10);
     try {
       final dir = Directory(await _download.modelsDir);
       if (!await dir.exists()) return;
@@ -2200,24 +2322,50 @@ class ModelController extends GetxController {
       };
       await for (final entity in dir.list()) {
         if (entity is! File) continue;
-        final name = entity.uri.pathSegments.last;
-        final lower = name.toLowerCase();
-        // A '.download' partial whose finished file already exists is a
-        // leftover from an interrupted download that was later restarted.
-        if (lower.endsWith('.download')) {
-          final target = name.substring(0, name.length - '.download'.length);
-          if (busy.contains(target)) continue;
-          if (await File('${dir.path}/$target').exists()) await entity.delete();
-          continue;
+        try {
+          await _deleteIfLeftover(dir, entity, busy);
+        } catch (_) {
+          // A refresh at the same time may have deleted it already.
         }
-        if (!lower.endsWith('.part')) continue;
-        final target = name.substring(0, name.length - '.part'.length);
-        if (busy.contains(target)) continue;
-        final age = DateTime.now().difference(await entity.lastModified());
-        if (age < staleAfter) continue;
-        await entity.delete();
       }
     } catch (_) {}
+  }
+
+  Future<void> _deleteIfLeftover(
+      Directory dir, File entity, Set<String> busy) async {
+    const staleAfter = Duration(minutes: 10);
+    final name = entity.uri.pathSegments.last;
+    final lower = name.toLowerCase();
+    // A '.download' partial whose finished file already exists is a
+    // leftover from an interrupted download that was later restarted.
+    if (lower.endsWith('.download')) {
+      final target = name.substring(0, name.length - '.download'.length);
+      if (busy.contains(target)) return;
+      if (await File('${dir.path}/$target').exists()) await entity.delete();
+      return;
+    }
+    // A paused transfer from several devices keeps its data and a list
+    // of finished parts. Without the list it can't be resumed.
+    final paused = lower.endsWith(resumablePartSuffix);
+    if (paused || lower.endsWith('$resumablePartSuffix.json')) {
+      final target =
+          name.substring(0, lower.lastIndexOf(resumablePartSuffix));
+      if (busy.contains(target)) return;
+      final age = DateTime.now().difference(await entity.lastModified());
+      if (await File('${dir.path}/$target').exists() ||
+          (paused &&
+              age >= staleAfter &&
+              !await File('${entity.path}.json').exists())) {
+        await entity.delete();
+      }
+      return;
+    }
+    if (!lower.endsWith('.part')) return;
+    final target = name.substring(0, name.length - '.part'.length);
+    if (busy.contains(target)) return;
+    final age = DateTime.now().difference(await entity.lastModified());
+    if (age < staleAfter) return;
+    await entity.delete();
   }
 
   /// Phone cluster errors (from ClusterService or the native cluster setup)

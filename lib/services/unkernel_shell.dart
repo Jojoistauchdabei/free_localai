@@ -30,7 +30,7 @@ class UnkernelShell {
   final void Function(int? code) onExit;
 
   static const unsupportedMessage =
-      'The shell runs on desktop (Linux, macOS, Windows), where Node can boot '
+      'The shell runs on desktop (Linux, macOS), where Node can boot '
       'unkernel.';
 
   /// Whether this platform can boot the shell at all. iPad/iPhone and Android

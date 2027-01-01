@@ -414,6 +414,8 @@ jobs:
           flutter build windows --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path 'build/windows/x64/runner/Release/privatelm.exe' -PathType Leaf)) { throw 'Windows executable missing' }
+          python tool/check_windows_bundle.py build/windows/x64/runner/Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath privatelm-windows-x64.zip -Force
 
       - name: Upload Windows package

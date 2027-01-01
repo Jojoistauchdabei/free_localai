@@ -220,11 +220,14 @@ public class FlutterLitertLmPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         }
     }
 
+    // Every event carries the id of its request, so that a late one is not
+    // taken for part of the next answer. The sink stays open between answers.
     private func handleStartMessageStream(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let args = call.arguments as? [String: Any],
+              let requestId = args["requestId"] as? String,
               let convId = args["conversationId"] as? String,
               let contents = args["contents"] as? [[String: Any]] else {
-            returnError(result, code: "BAD_ARGS", message: "conversationId or contents missing")
+            returnError(result, code: "BAD_ARGS", message: "requestId, conversationId or contents missing")
             return
         }
         let extraContext = args["extraContext"] as? String
@@ -254,22 +257,26 @@ public class FlutterLitertLmPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
                 let delta = FlutterLitertLmPlugin.extractTextDelta(fromStreamChunk: chunk)
                 DispatchQueue.main.async {
                     self?.eventSink?([
+                        "requestId": requestId,
                         "role": "model",
                         "text": delta,
                         "toolCalls": [] as [[String: Any]],
-                    ])
+                    ] as [String: Any])
                 }
             },
             onComplete: { [weak self] error in
                 DispatchQueue.main.async {
                     if let error = error {
-                        self?.eventSink?(FlutterError(
-                            code: "STREAM_ERROR",
-                            message: error.localizedDescription,
-                            details: nil
-                        ))
+                        self?.eventSink?([
+                            "requestId": requestId,
+                            "error": [
+                                "code": "STREAM_ERROR",
+                                "message": error.localizedDescription,
+                            ],
+                        ] as [String: Any])
+                    } else {
+                        self?.eventSink?(["requestId": requestId, "done": true] as [String: Any])
                     }
-                    self?.eventSink?(FlutterEndOfEventStream)
                 }
             }
         )

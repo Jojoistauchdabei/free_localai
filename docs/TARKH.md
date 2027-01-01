@@ -142,3 +142,13 @@ iPad weiterhin als Netzwerk-Client eines anderen Tarkh-Hosts.
 Ansprechen über HTTP trennt beide Werke. Wird `quanta_core` nativ in die App
 eingebettet (Android-Weg oben), entsteht ein kombiniertes Werk – dann greift
 die AGPL für die Kombination. Das ist bei einer Weitergabe zu beachten.
+
+
+## DeepSeek V4.1 unter Linux
+
+Für DeepSeek V4.1 Flash Cloudroom IQ1_S bietet die normale App bei eingerichtetem
+[LocalMaxxer-Profil](../tool/localmaxxer.md) die Auswahl „Tarkh · LocalMaxxer backend“.
+Die Tarkh-Schnittstelle der App verwendet dabei LocalMaxxer für die Berechnung.
+Beide verknüpften GGUF-Dateien und eine aktivierte Grafikkarte sind erforderlich.
+Der lokale Endpunkt unterstützt Text und Streaming. Das eigenständige
+quanta_core kann diese Gewichte weiterhin nicht laden.

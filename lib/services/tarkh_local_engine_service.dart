@@ -5,6 +5,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
+import 'cluster_service.dart';
+import 'gguf_metadata.dart';
+import 'localmaxxer_engine.dart';
+import 'tarkh_deepseek_backend.dart';
+
 /// Controls the Tarkh (quanta_core) engine bundled into the Android app.
 ///
 /// The native side runs quanta_core as a loopback OpenAI-compatible server
@@ -40,6 +45,65 @@ class TarkhLocalEngineService extends GetxService {
   }
 
   Process? _process;
+  TarkhDeepSeekBackend? _deep;
+  LocalMaxxerEngine? _opening;
+  int _epoch = 0;
+  Timer? _monitor;
+
+  static Future<bool> needsDeepSeekBackend(String path) async {
+    if (defaultTargetPlatform != TargetPlatform.linux ||
+        !path.toLowerCase().endsWith('.gguf') ||
+        !await File(path).exists()) {
+      return false;
+    }
+    final arch = await readGgufArchitecture(path);
+    if (arch == 'qwen35') {
+      throw UnsupportedError(
+          'This Tarkh build cannot load Qwen3.5 GGUF. Choose llama.cpp.');
+    }
+    if (arch != 'deepseek41') return false;
+    if (!await LocalMaxxerEngine.available(path)) {
+      throw UnsupportedError(
+          'DeepSeek V4.1 requires the LocalMaxxer profile and both matching shards.');
+    }
+    return true;
+  }
+
+  Future<int> _startDeepSeek(String path) async {
+    await stop();
+    final epoch = _epoch;
+    final hardware = await LocalMaxxerHardware.resolve(
+        Get.isRegistered<ClusterService>()
+            ? Get.find<ClusterService>().localGpuDevices.toList()
+            : const []);
+    if (epoch != _epoch) throw StateError('Load cancelled');
+    final backend = await TarkhDeepSeekBackend.open(path, hardware, (engine) {
+      if (epoch != _epoch) {
+        unawaited(engine.close());
+      } else {
+        _opening = engine;
+      }
+    }).whenComplete(() {
+      if (epoch == _epoch) _opening = null;
+    });
+    if (epoch != _epoch) {
+      await backend.close();
+      throw StateError('Load cancelled');
+    }
+    _deep = backend;
+    lastOutput.value = 'Tarkh compatibility mode · LocalMaxxer DeepSeek V4.1';
+    lastError.value = '';
+    running.value = true;
+    port.value = backend.port;
+    _monitor = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_deep == backend && backend.engine.isDead) {
+        lastError.value = 'DeepSeek backend stopped';
+        unawaited(stop());
+        onExit?.call();
+      }
+    });
+    return backend.port;
+  }
 
   Future<int> _startLinux(
       String model, String? ple, String? draft, int threads) async {
@@ -69,7 +133,9 @@ class TarkhLocalEngineService extends GetxService {
       if (draft == null)
         '--no-spec'
       else ...[
-        File(draft).uri.pathSegments.last.toLowerCase().contains('eagle3') ? '--eagle3' : '--dflash2',
+        File(draft).uri.pathSegments.last.toLowerCase().contains('eagle3')
+            ? '--eagle3'
+            : '--dflash2',
         draft,
       ],
       '--ctx',
@@ -141,10 +207,12 @@ class TarkhLocalEngineService extends GetxService {
     if (modelPath.toLowerCase().contains('qwen4') &&
         modelPath.endsWith('.tarkh') &&
         (plePath == null || !File(plePath).existsSync())) {
-      throw StateError(
-          'Import qwen4_ple.tarkh together with the model.');
+      throw StateError('Import qwen4_ple.tarkh together with the model.');
     }
     if (defaultTargetPlatform == TargetPlatform.linux) {
+      if (await needsDeepSeekBackend(modelPath)) {
+        return _startDeepSeek(modelPath);
+      }
       return _startLinux(modelPath, plePath, draftPath, threadCount);
     }
     try {
@@ -176,10 +244,19 @@ class TarkhLocalEngineService extends GetxService {
   Future<void> stop() async {
     if (!supported) return;
     if (defaultTargetPlatform == TargetPlatform.linux) {
+      _epoch++;
+      _monitor?.cancel();
+      _monitor = null;
+      final deep = _deep;
+      _deep = null;
+      final opening = _opening;
+      _opening = null;
       final proc = _process;
       _process = null;
       running.value = false;
       port.value = null;
+      await opening?.close();
+      await deep?.close();
       if (proc != null) {
         proc.kill();
         await proc.exitCode.timeout(const Duration(seconds: 3), onTimeout: () {

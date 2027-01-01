@@ -77,6 +77,13 @@ void main() {
     return f.path;
   }
 
+  test('detects DeepSeek architecture without attention metadata', () async {
+    final g = _GgufBuilder()
+      ..stringArray('tokenizer.ggml.tokens', 100)
+      ..string('general.architecture', 'deepseek41');
+    expect(await readGgufArchitecture(await write(g.build())), 'deepseek41');
+  });
+
   // Shaped like Qwen2.5-1.5B: 28 layers, 1536 dim, 12 heads, 2 KV heads.
   Uint8List qwenLike({int padTo = 0}) {
     final g = _GgufBuilder()

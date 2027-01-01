@@ -15,6 +15,7 @@
 //   FLINT_LOCAL_WEIGHT=1.0          (local share multiplier; bridge-patched)
 //   FLINT_REQUIRE_CLUSTER=1         ("works only decentralized": require >=1 reachable worker)
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -111,6 +112,7 @@ bool loaded = false;
 bool recovering = false;
 List<String> activeWorkers = []; // currently-reachable workers
 int recoveries = 0;
+final _generationQueue = _GenerationQueue(maxPending: 32);
 
 // ── cluster helpers ────────────────────────────────────────────────────────
 Future<bool> reachable(String endpoint,
@@ -471,8 +473,10 @@ Future<void> _handle(HttpRequest req) async {
         await _json(req, 400, {'error': 'messages must not be empty'});
         return;
       }
-      // concurrency guard: bridge serializes generation; don't recover into a live run
-      if (generating || recovering || bridge.genState() == 1) {
+      // Recovery mutates the bridge and cannot overlap a live inference. Text
+      // requests, however, are serialized through a bounded queue so OpenCode
+      // agent calls don't fail merely because another answer is still running.
+      if (recovering) {
         await _json(req, 503, {'error': 'busy: another generation is running'});
         return;
       }
@@ -488,19 +492,44 @@ Future<void> _handle(HttpRequest req) async {
         await _json(req, 400, {'error': 'Invalid generation parameters'});
         return;
       }
-      generating = true;
       final GenResult r;
       try {
-        r = await generateWithRecovery(msgs, maxTokens,
-            temperature: temperature, topP: topP, topK: topK);
-      } finally {
-        generating = false;
+        r = await _generationQueue.run(() async {
+          if (recovering || bridge.genState() == 1) {
+            // A manual recovery or legacy caller owns the native bridge.
+            throw const _GenerationUnavailable();
+          }
+          generating = true;
+          try {
+            return await generateWithRecovery(msgs, maxTokens,
+                temperature: temperature, topP: topP, topK: topK);
+          } finally {
+            generating = false;
+          }
+        });
+      } on _GenerationQueueFull {
+        await _json(req, 429, {'error': 'Inference queue full'});
+        return;
+      } on _GenerationUnavailable {
+        await _json(req, 503, {'error': 'Engine is recovering'});
+        return;
       }
 
       if (!r.ok) {
         await _json(req, 503, {'error': 'generation failed: ${r.error}'});
         return;
       }
+
+      // Some small reasoning GGUFs emit an empty/incomplete <think> block.
+      // OpenCode treats a reasoning-only completion as an empty assistant turn
+      // and fails the whole session after its continuation limit. Remove the
+      // wrapper when it leaks into content and return a visible diagnostic if
+      // nothing remains, so the session stays usable and the model issue is
+      // clear to the user.
+      final visibleText = _assistantVisibleText(r.text);
+      final assistantText = visibleText.isEmpty
+          ? 'This model returned no visible answer. Please retry or choose another model.'
+          : visibleText;
 
       final usage = {
         'prompt_tokens': r.promptTokens,
@@ -517,7 +546,7 @@ Future<void> _handle(HttpRequest req) async {
               'choices': [
                 {
                   'index': 0,
-                  'delta': {'content': r.text},
+                  'delta': {'content': assistantText},
                   'finish_reason': null
                 }
               ],
@@ -541,7 +570,7 @@ Future<void> _handle(HttpRequest req) async {
           'choices': [
             {
               'index': 0,
-              'message': {'role': 'assistant', 'content': r.text},
+              'message': {'role': 'assistant', 'content': assistantText},
               'finish_reason': 'stop',
             }
           ],
@@ -569,4 +598,62 @@ Future<void> _json(
   req.response.headers.contentType = ContentType.json;
   req.response.write(jsonEncode(body));
   await req.response.close(); // FIX: await close so response is flushed
+}
+
+String _assistantVisibleText(String text) {
+  var visible = text.trim();
+  final leakedMarkup = RegExp(
+          r'<\/?(?:think|analysis|answer|assistant|message|channel|thread|time|key|summary)\b|<\|',
+          caseSensitive: false)
+      .hasMatch(visible);
+  if (leakedMarkup) {
+    visible = visible
+        .replaceAll(
+            RegExp(
+                r'<\/?(?:think|analysis|answer|assistant|message|channel|thread|time|key|summary)\b[^>]*(?:>|$)',
+                caseSensitive: false),
+            '')
+        .replaceAll(RegExp(r'<\|[^|]*\|>'), '');
+  }
+  return visible.trim();
+}
+
+/// Serializes calls to the legacy single-generation bridge API. A bounded
+/// waiting list absorbs ordinary agent overlap while protecting the process
+/// from unbounded request accumulation.
+class _GenerationQueue {
+  _GenerationQueue({required this.maxPending});
+
+  final int maxPending;
+  final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
+  bool _active = false;
+
+  Future<T> run<T>(Future<T> Function() operation) async {
+    if (_active) {
+      if (_waiters.length >= maxPending) throw const _GenerationQueueFull();
+      final turn = Completer<void>();
+      _waiters.addLast(turn);
+      await turn.future;
+    } else {
+      _active = true;
+    }
+
+    try {
+      return await operation();
+    } finally {
+      if (_waiters.isEmpty) {
+        _active = false;
+      } else {
+        _waiters.removeFirst().complete();
+      }
+    }
+  }
+}
+
+class _GenerationQueueFull implements Exception {
+  const _GenerationQueueFull();
+}
+
+class _GenerationUnavailable implements Exception {
+  const _GenerationUnavailable();
 }

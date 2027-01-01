@@ -817,7 +817,9 @@ class ModelController extends GetxController {
     final engineChoice =
         imageModel ? 'sd' : await _chooseEngineFor(filename, path, askEngine);
     if (engineChoice == 'cancel') return;
-    final localMaxxer = engineChoice == 'localmaxxer';
+    final localMaxxer = engineChoice == 'localmaxxer' ||
+        (engineChoice == 'tarkh' && TarkhLocalEngineService.supported &&
+         LocalMaxxerEngine.profiles[File(path).uri.pathSegments.last] == 'lean');
     String? extraShardPath;
     // LocalMaxxer finds its second file by itself.
     if (!localMaxxer &&
@@ -1112,7 +1114,8 @@ class ModelController extends GetxController {
               title: Text(switch (option) {
                 'llama' => 'llama.cpp',
                 'localmaxxer' => 'LocalMaxxer Turbo',
-                _ => 'Tarkh',
+                _ => canLmx && LocalMaxxerEngine.profiles[File(path).uri.pathSegments.last] == 'lean'
+                    ? 'Tarkh · LocalMaxxer backend' : 'Tarkh',
               }),
               subtitle: Text([
                 switch (option) {
@@ -1174,6 +1177,8 @@ class ModelController extends GetxController {
             tone: ToastTone.warning);
         return;
       }
+      await TarkhLocalEngineService.needsDeepSeekBackend(path);
+      if (_cancelLoad.isCompleted) return;
       if (_inference.isModelLoaded.value) await _inference.unloadModel();
       if (_cancelLoad.isCompleted) return;
       if (!await _unloadImageModel()) return;

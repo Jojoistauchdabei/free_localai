@@ -6,6 +6,40 @@ import 'package:privatelm/services/runtimes/engines/tarkh_engine.dart';
 import 'package:privatelm/controllers/agent_controller.dart';
 
 void main() {
+  const deep = String.fromEnvironment('TARKH_DEEPSEEK_GGUF');
+  test('Tarkh DeepSeek backend serves agent turns and unloads', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final local = TarkhLocalEngineService();
+    addTearDown(local.stop);
+    final port = await local.start(modelPath: deep);
+    expect(port, isNotNull);
+    final engine = TarkhEngine(baseUrl: 'http://127.0.0.1:$port', apiKey: '');
+    expect((await engine.checkAvailability()).available, isTrue);
+    final id = (await engine.models()).single;
+    expect(id, File(deep).uri.pathSegments.last);
+    TarkhEngine.localServerUrl.value = engine.baseUrl;
+    TarkhEngine.localModelId.value = id;
+    addTearDown(() {
+      TarkhEngine.localServerUrl.value = '';
+      TarkhEngine.localModelId.value = '';
+    });
+    final output = StringBuffer();
+    final reply = await AgentController().askTarkh([
+      {'role': 'user', 'content': 'Reply exactly READY.'}
+    ], maxTokens: 64, onToken: output.write);
+    expect(reply.trim(), isNotEmpty);
+    expect(output.toString(), isNotEmpty);
+    print('DeepSeek ready at $port');
+    const hold = int.fromEnvironment('TARKH_SOAK_SECONDS');
+    if (hold > 0) await Future<void>.delayed(const Duration(seconds: hold));
+    await local.stop();
+    expect(local.running.value, isFalse);
+    expect(local.port.value, isNull);
+  },
+      skip: !Platform.isLinux || deep.isEmpty,
+      timeout: const Timeout(Duration(minutes: 12)));
+
   const dir = String.fromEnvironment('QWEN4_MODELS');
   const appEndpoint = String.fromEnvironment('TARKH_LIVE_URL');
   test('Embedded Qwen4 responds to the PrivateLM agent prompt', () async {

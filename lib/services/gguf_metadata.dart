@@ -96,6 +96,17 @@ Future<GgufInfo?> readGgufInfo(String path) async {
   }
 }
 
+/// Read only the architecture, even for models without attention metadata.
+Future<String?> readGgufArchitecture(String path) async {
+  final file = await File(path).open();
+  try {
+    final reader = _GgufReader(file, await file.length());
+    return await reader.architecture();
+  } finally {
+    await file.close();
+  }
+}
+
 class _GgufReader {
   _GgufReader(this._raf, this._fileLength);
 
@@ -232,7 +243,7 @@ class _GgufReader {
     }
   }
 
-  Future<GgufInfo?> read() async {
+  Future<int?> _header() async {
     final magic = await _bytes(4);
     if (utf8.decode(magic.buffer.asUint8List(magic.offsetInBytes, 4)) !=
         'GGUF') {
@@ -241,7 +252,26 @@ class _GgufReader {
     final version = await _u32();
     if (version < 2) return null; // v1 used 32-bit counts
     await _u64(); // tensor count
-    final kvCount = await _u64();
+    return _u64();
+  }
+
+  Future<String?> architecture() async {
+    final count = await _header();
+    if (count == null) return null;
+    for (var i = 0; i < count; i++) {
+      final key = await _string();
+      final type = await _u32();
+      if (key == 'general.architecture') {
+        return type == 8 ? await _string() : null;
+      }
+      await _value(type, keep: false);
+    }
+    return null;
+  }
+
+  Future<GgufInfo?> read() async {
+    final kvCount = await _header();
+    if (kvCount == null) return null;
 
     final values = <String, Object?>{};
     for (var i = 0; i < kvCount; i++) {

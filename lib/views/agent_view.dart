@@ -1,3 +1,5 @@
+import 'dart:io';
+import '../services/agent_sandbox.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -52,6 +54,34 @@ class AgentView extends GetView<AgentController> {
                   ? () => _confirmNew(context)
                   : null,
             ),
+            if (shellSupported && selected == 1)
+              DropdownButton<AgentBackend>(
+                value: controller.backend.value,
+                items: [
+                  for (final option in AgentBackend.values)
+                    if (option != AgentBackend.bubblewrap || Platform.isLinux)
+                      DropdownMenuItem(value: option, child: Text(option.label)),
+                ],
+                onChanged: controller.isRunning.value ? null : (option) async {
+                  if (option == null || option == controller.backend.value) return;
+                  final confirmed = await showDialog<bool>(
+                    context: context,
+                    builder: (ctx) => AlertDialog(
+                      title: Text(option.label),
+                      content: Text('Switch agent commands? Temporary sandbox files will be discarded. The Shell tab stays on Alpine.'
+                        '\n\n${option == AgentBackend.bloodhut ? "Requires a trusted local Bloodhut server on port 7474. Experimental, not security reviewed." : option == AgentBackend.alpine ? "Your home directory is accessible under /host." : "Requires /usr/bin/bwrap. Only /work persists between commands. No network."}'),
+                      actions: [
+                        TextButton(onPressed: () => Navigator.pop(ctx,false), child: const Text('Cancel')),
+                        TextButton(onPressed: () => Navigator.pop(ctx,true), child: const Text('Switch')),
+                      ],
+                    ),
+                  );
+                  if (confirmed == true && !controller.isRunning.value && context.mounted) {
+                    controller.resetSandbox();
+                    controller.backend.value = option;
+                  }
+                },
+              ),
             Expanded(
               child: IndexedStack(
                 index: index,

@@ -18,6 +18,7 @@ import '../services/execution_service.dart';
 import '../services/inference_service.dart';
 import '../services/system_ai_service.dart';
 import '../services/unkernel_shell.dart';
+import '../services/agent_sandbox.dart';
 import '../utils/thought_parser.dart';
 
 /// A command the model wants to run and the user has to decide on.
@@ -41,7 +42,7 @@ class AgentController extends GetxController {
 
 Tools
 - WebView: open web pages or saved app files, run JavaScript, read the browser console and the visible page text.
-- Shell: run commands in a small Alpine Linux sandbox. It only exists on desktop; on phones use the WebView instead. Reading commands run at once, the user has to allow all others.
+- Shell: run commands in ${backend.value == AgentBackend.alpine ? 'an Alpine Linux sandbox' : 'a temporary Linux sandbox in /work without network or host home. Files persist across commands, use absolute paths'}. It only exists on desktop; on phones use the WebView instead. Reading commands run at once, the user has to allow all others.
 
 Reply format
 A step is the FIRST line of your reply, exactly one step per reply:
@@ -81,6 +82,15 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   final shellStatus = 'Booting'.obs;
   final shellExited = false.obs;
   final shellExitCode = 0.obs;
+
+  final backend = AgentBackend.alpine.obs;
+  AgentSandbox? _sandbox;
+
+  void resetSandbox() {
+    final previous = _sandbox;
+    _sandbox = null;
+    if (previous != null) unawaited(previous.close());
+  }
 
   UnkernelShell? _shell;
   int _shellCols = 80;
@@ -156,6 +166,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   /// Forgets everything said so far.
   void newConversation() {
     stop();
+    resetSandbox();
     messages.clear();
     _conversationId = _uuid.v4();
     _followStreaming = true;
@@ -194,6 +205,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     _answer?.cancel();
     _generationSerial++;
     _denyPendingCommand();
+    resetSandbox();
     unawaited(stopShell());
     super.onClose();
   }
@@ -275,6 +287,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
     final step = _runningStep;
     _runningStep = null;
     if (step != null) {
+      resetSandbox();
       _shell?.cancelCommand();
       messages.add(ChatMessage(
         id: _uuid.v4(),
@@ -757,7 +770,7 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
 
   Future<String> _executeAgentCommand(String command) async {
     if (!UnkernelShell.isSupported) return 'This device has no shell.';
-    if (_shell == null) return 'Shell is not running.';
+    if (backend.value == AgentBackend.alpine && _shell == null) return 'Shell is not running.';
     final cloud =
         Get.find<SettingsController>().inferenceMode.value == 'cloud';
     var approved = false;
@@ -776,6 +789,9 @@ ${shell ? '' : '\nThis device has no shell: do not use CMD: steps.'}${webview ? 
   }
 
   Future<String> _runShellCommand(String command) async {
+    if (backend.value != AgentBackend.alpine) {
+      return (_sandbox ??= AgentSandbox(backend.value)).run(command);
+    }
     final shell = _shell;
     if (shell == null) return 'Shell is not running.';
     return shell.execute(command);
